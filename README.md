@@ -1,4 +1,4 @@
-# Köppen World Builder
+# GeoMaker
 
 A worldbuilding tool that connects mountains and climate. It works in both directions:
 
