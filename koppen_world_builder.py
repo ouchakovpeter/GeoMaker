@@ -1,0 +1,2525 @@
+"""
+KÖPPEN WORLD BUILDER
+
+Two modes:
+  Climate to mountains: paint the Köppen climates you want. The program simulates the planet
+(temperature, winds, rain, seasons, ocean currents) and works out which mountain
+ranges, high ground or currents would really cause those climates. If nothing
+could, it refuses and explains why.
+  Faults to climate: draw tectonic faults as curves, or let the program suggest them
+from your coastlines. It raises mountains, rifts and island arcs along them and
+shows which climates and biomes follow.
+
+Install:  python -m pip install pillow numpy
+Run:      python koppen_world_builder.py
+It opens in your web browser but runs only on your own computer.
+
+This is a simplified climate model for worldbuilding, not a scientific one.
+"""
+
+import math
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
+
+# ===========================================================================
+# 1. KÖPPEN CLASSES
+# ===========================================================================
+CLASSES = [  # code, name, colour, plain-language requirement
+    ("Af", "Tropical rainforest", (0, 0, 254), "every month at least 18 °C and at least 60 mm of rain"),
+    ("Am", "Tropical monsoon", (0, 119, 255), "every month at least 18 °C, a short dry season, very wet overall"),
+    ("Aw", "Tropical savanna", (70, 169, 250), "every month at least 18 °C with a clear dry season"),
+    ("BWh", "Hot desert", (254, 0, 0), "very little rain, yearly average 18 °C or more"),
+    ("BWk", "Cold desert", (254, 150, 149), "very little rain, yearly average under 18 °C, a month above 10 °C"),
+    ("BSh", "Hot steppe", (245, 163, 1), "low rain, yearly average 18 °C or more"),
+    ("BSk", "Cold steppe", (255, 219, 99), "low rain, yearly average under 18 °C, a month above 10 °C"),
+    ("Csa", "Mediterranean, hot summer", (255, 255, 0), "coldest month 0-18 °C, dry summer, hottest month 22 °C or more"),
+    ("Csb", "Mediterranean, warm summer", (198, 199, 0), "coldest month 0-18 °C, dry summer, hottest month under 22 °C"),
+    ("Csc", "Mediterranean, cold summer", (150, 150, 0), "coldest month 0-18 °C, dry and short cool summer"),
+    ("Cwa", "Subtropical, dry winter", (150, 255, 150), "coldest month 0-18 °C, dry winter, hottest month 22 °C or more"),
+    ("Cwb", "Subtropical highland", (99, 199, 100), "coldest month 0-18 °C, dry winter, hottest month under 22 °C"),
+    ("Cwc", "Cold subtropical highland", (50, 150, 51), "coldest month 0-18 °C, dry winter, short cool summer"),
+    ("Cfa", "Humid subtropical", (198, 255, 78), "coldest month 0-18 °C, no dry season, hottest month 22 °C or more"),
+    ("Cfb", "Oceanic", (102, 255, 51), "coldest month 0-18 °C, no dry season, hottest month under 22 °C"),
+    ("Cfc", "Subpolar oceanic", (51, 199, 1), "coldest month 0-18 °C, no dry season, only 1-3 months above 10 °C"),
+    ("Dsa", "Continental, dry hot summer", (255, 0, 254), "coldest month below 0 °C, dry summer, hottest month 22 °C or more"),
+    ("Dsb", "Continental, dry warm summer", (198, 0, 199), "coldest month below 0 °C, dry summer, hottest month under 22 °C"),
+    ("Dsc", "Subarctic, dry summer", (150, 50, 149), "coldest month below 0 °C, dry summer, only 1-3 months above 10 °C"),
+    ("Dsd", "Extreme subarctic, dry summer", (150, 100, 149), "coldest month below -38 °C, dry summer"),
+    ("Dwa", "Continental, dry winter, hot summer", (171, 177, 255), "coldest month below 0 °C, dry winter, hottest month 22 °C or more"),
+    ("Dwb", "Continental, dry winter, warm summer", (90, 119, 219), "coldest month below 0 °C, dry winter, hottest month under 22 °C"),
+    ("Dwc", "Subarctic, dry winter", (76, 81, 181), "coldest month below 0 °C, dry winter, only 1-3 months above 10 °C"),
+    ("Dwd", "Extreme subarctic, dry winter", (50, 0, 135), "coldest month below -38 °C, dry winter"),
+    ("Dfa", "Humid continental, hot summer", (0, 255, 255), "coldest month below 0 °C, no dry season, hottest month 22 °C or more"),
+    ("Dfb", "Humid continental, warm summer", (56, 199, 255), "coldest month below 0 °C, no dry season, hottest month under 22 °C"),
+    ("Dfc", "Subarctic / taiga", (0, 126, 125), "coldest month below 0 °C, no dry season, only 1-3 months above 10 °C"),
+    ("Dfd", "Extreme subarctic", (0, 69, 94), "coldest month below -38 °C, no dry season"),
+    ("ET", "Tundra", (178, 178, 178), "hottest month between 0 and 10 °C"),
+    ("EF", "Ice cap", (104, 104, 104), "every month below 0 °C"),
+]
+CODES = [c[0] for c in CLASSES]
+IDX = {c: i for i, c in enumerate(CODES)}
+COLOURS = np.array([c[2] for c in CLASSES], dtype=np.uint8)
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+
+
+def koppen(T, P, north):
+    """Classify monthly temperature (°C) and rain (mm). T, P: (12, ...); north: (...) bool."""
+    warm = np.zeros((12,) + (1,) * (T.ndim - 1), bool)
+    warm[3:9] = True                                   # Apr-Sep
+    summer = np.where(north, warm, ~warm)
+    MAT, MAP = T.mean(0), P.sum(0)
+    Th, Tc = T.max(0), T.min(0)
+    n10 = (T > 10).sum(0)
+    Ps = np.where(summer, P, 0).sum(0)
+    big = 1e9
+    sdry, wdry = np.where(summer, P, big).min(0), np.where(summer, big, P).min(0)
+    swet, wwet = np.where(summer, P, 0).max(0), np.where(summer, 0, P).max(0)
+    Pdry = P.min(0)
+    share = Ps / np.maximum(MAP, 1e-6)
+    thr = 20 * MAT + np.where(share >= .7, 280, np.where(share <= .3, 0, 140))
+    out = np.full(MAT.shape, -1, np.int16)
+
+    E = Th <= 10
+    out[E & (Th > 0)] = IDX["ET"]
+    out[E & (Th <= 0)] = IDX["EF"]
+    B = ~E & (MAP < thr)
+    desert, hot = MAP < thr * .5, MAT >= 18
+    out[B] = np.where(desert, np.where(hot, IDX["BWh"], IDX["BWk"]),
+                      np.where(hot, IDX["BSh"], IDX["BSk"]))[B]
+    A = ~E & ~B & (Tc >= 18)
+    out[A] = np.where(Pdry >= 60, IDX["Af"],
+                      np.where(Pdry >= 100 - MAP / 25, IDX["Am"], IDX["Aw"]))[A]
+    CD = ~E & ~B & ~A
+    s = (sdry < 40) & (sdry < wwet / 3)
+    w = wdry < swet / 10
+    both = s & w
+    s, w = s & ~(both & (share > .5)), w & ~(both & (share <= .5))
+    season = np.where(s, 0, np.where(w, 1, 2))
+    sub = np.where(Th >= 22, 0, np.where(n10 >= 4, 1, 2))
+    C = CD & (Tc > 0)
+    out[C] = (IDX["Csa"] + season * 3 + sub)[C]
+    D = CD & (Tc <= 0)
+    subd = np.where((sub == 2) & (Tc < -38), 3, sub)
+    out[D] = (IDX["Dsa"] + season * 4 + subd)[D]
+    return out
+
+
+# ===========================================================================
+# 2. SMALL GRID HELPERS (numpy only)
+# ===========================================================================
+def blur(a, sigma):
+    r = max(1, int(3 * sigma))
+    k = np.exp(-.5 * (np.arange(-r, r + 1) / sigma) ** 2)
+    k /= k.sum()
+    p = np.pad(a.astype(float), r, mode="edge")
+    p = sum(k[i] * p[i:p.shape[0] - 2 * r + i, :] for i in range(2 * r + 1))
+    return sum(k[i] * p[:, i:p.shape[1] - 2 * r + i] for i in range(2 * r + 1))
+
+
+def label(mask, wrap=False):
+    """8-connected components. Returns label array (0 = none) and count."""
+    h, w = mask.shape
+    lab = np.zeros((h, w), int)
+    n = 0
+    m = mask.tolist()
+    seen = [[False] * w for _ in range(h)]
+    for y in range(h):
+        for x in range(w):
+            if m[y][x] and not seen[y][x]:
+                n += 1
+                seen[y][x] = True
+                stack, cells = [(y, x)], []
+                while stack:
+                    cy, cx = stack.pop()
+                    cells.append((cy, cx))
+                    for ny in (cy - 1, cy, cy + 1):
+                        if not 0 <= ny < h:
+                            continue
+                        for nx in (cx - 1, cx, cx + 1):
+                            if wrap:
+                                nx %= w
+                            elif not 0 <= nx < w:
+                                continue
+                            if m[ny][nx] and not seen[ny][nx]:
+                                seen[ny][nx] = True
+                                stack.append((ny, nx))
+                a = np.array(cells)
+                lab[a[:, 0], a[:, 1]] = n
+    return lab, n
+
+
+def shift(a, dy, dx, wrap, fill):
+    """Value of the neighbour at (y+dy, x+dx) for every cell."""
+    out = np.roll(a, (-dy, -dx), (0, 1))
+    if dy == 1: out[-1] = fill
+    if dy == -1: out[0] = fill
+    if not wrap:
+        if dx == 1: out[:, -1] = fill
+        if dx == -1: out[:, 0] = fill
+    return out
+
+
+NB8 = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+
+
+def bump(x, centre, width):
+    return np.exp(-((x - centre) / width) ** 2)
+
+
+# ===========================================================================
+# 3. THE CLIMATE MODEL
+#    geography in  ->  12 months of temperature and rain out
+# ===========================================================================
+LAPSE = 6.0            # °C lost per km of height
+BARRIER = 2000.0       # m of climb that squeezes out ~63 % of the moisture
+MAX_HIGH = 6000.0      # highest plateau the solver may use (Tibet is ~4500-5000)
+MAX_RIDGE = 6500.0     # highest range crest the solver may use
+
+
+class World:
+    """A land mask plus planet settings. `simulate` turns terrain into climate."""
+
+    def __init__(self, land, top=85., bottom=-85., projection="equirectangular",
+                 warming=0., tilt=23.4, max_cells=170):
+        self.top, self.bottom = float(top), float(bottom)
+        self.projection, self.warming, self.tilt = projection, float(warming), float(tilt)
+        if not -90 <= self.bottom < self.top <= 90:
+            raise ValueError("The top latitude must be larger than the bottom one (both between -90 and 90).")
+        if projection == "mercator" and max(abs(self.top), abs(self.bottom)) > 86:
+            raise ValueError("A Mercator map cannot go past 86° latitude. Use 85 and -85, or pick Equirectangular.")
+        self.land_hi = land
+        H, W = land.shape
+        s = max(1., max(W, H * 1.4) / max_cells)
+        h, w = max(4, round(H / s)), max(4, round(W / s))
+        self.h, self.w, self.H, self.W = h, w, H, W
+        self.row_of = np.minimum(np.arange(H) * h // H, h - 1)
+        self.col_of = np.minimum(np.arange(W) * w // W, w - 1)
+        self.flat_hi = (self.row_of[:, None] * w + self.col_of[None, :])
+        cnt = np.bincount(self.flat_hi.ravel(), minlength=h * w)
+        lf = np.bincount(self.flat_hi.ravel(), land.ravel().astype(float), h * w) / np.maximum(cnt, 1)
+        self.land = lf.reshape(h, w) >= .4
+        if not self.land.any():
+            self.land = lf.reshape(h, w) >= lf.max()
+
+        # Islands smaller than a cell would vanish, so each one claims its best cell.
+        f2 = lf.reshape(h, w)
+        for i in np.argsort(-f2, axis=None):
+            y, x = divmod(int(i), w)
+            if f2[y, x] < .03:
+                break
+            if not self.land[max(0, y - 1):y + 2, max(0, x - 1):x + 2].any():
+                self.land[y, x] = True
+
+        self.lat = self.row_lat((np.arange(h) + .5) / h)
+        deg = abs(np.gradient(self.lat))
+        if projection == "mercator":
+            m = lambda a: math.asinh(math.tan(math.radians(a)))
+            self.lon_span = math.degrees(m(self.top) - m(self.bottom)) * W / H
+        else:
+            self.lon_span = (self.top - self.bottom) * W / H
+        self.lon_span = min(self.lon_span, 360.)
+        self.wrap = self.lon_span > 340
+        self.dy = np.maximum(deg * 111.2, .05)
+        self.dx = np.maximum(self.lon_span / w * 111.2 * np.cos(np.radians(self.lat)), .05)
+        self.north = np.broadcast_to((self.lat >= 0)[:, None], (h, w))
+        self.geography()
+        self.winds()
+
+    def row_lat(self, f):
+        """Latitude at fraction f (0 = top, 1 = bottom) of the map height."""
+        if self.projection == "mercator":
+            m = lambda a: math.asinh(math.tan(math.radians(a)))
+            return np.degrees(np.arctan(np.sinh(m(self.top) + (m(self.bottom) - m(self.top)) * np.asarray(f))))
+        return self.top + (self.bottom - self.top) * np.asarray(f, float)
+
+    # -- fixed facts about the coastline ------------------------------------
+    def geography(self):
+        h, w, land = self.h, self.w, self.land
+        # Lakes and small enclosed seas do not carry ocean currents.
+        lab, n = label(~land, self.wrap)
+        sea = np.zeros((h, w), bool)
+        area = self.dx * self.dy
+        for i in range(1, n + 1):
+            m = lab == i
+            edge = m[0].any() or m[-1].any() or (not self.wrap and (m[:, 0].any() or m[:, -1].any()))
+            if edge or (m.sum(1) * area).sum() > 1.5e6:
+                sea |= m
+        self.sea = sea if sea.any() else ~land
+        big = 2e4
+        def run(rev):      # km to the sea looking west (or east, when rev)
+            s = self.sea[:, ::-1] if rev else self.sea
+            d = np.zeros((h, w))
+            cur = np.full(h, big if self.wrap else 0.)
+            for _ in range(2 if self.wrap else 1):
+                for x in range(w):
+                    cur = np.where(s[:, x], 0, cur + self.dx)
+                    d[:, x] = cur
+            return np.minimum(d[:, ::-1] if rev else d, big)
+        self.d_west, self.d_east = run(False), run(True)
+
+        # Straight-line distance to the nearest water.
+        coast = np.zeros((h, w), bool)
+        for dy, dx in NB8:
+            coast |= ~land & shift(land, dy, dx, self.wrap, False)
+        cy, cx = np.nonzero(coast)
+        ly, lx = np.nonzero(land)
+        dist = np.zeros((h, w))
+        if len(cy):
+            for i in range(0, len(ly), 1500):
+                a, b = ly[i:i + 1500, None], lx[i:i + 1500, None]
+                ddx = np.abs(b - cx)
+                if self.wrap:
+                    ddx = np.minimum(ddx, w - ddx)
+                ew = ddx * (self.dx[a] + self.dx[cy]) / 2
+                ns = np.abs(self.lat[a] - self.lat[cy]) * 111.2
+                dist[ly[i:i + 1500], lx[i:i + 1500]] = np.sqrt(ew ** 2 + ns ** 2).min(1)
+        else:
+            dist[land] = 3000
+        if not self.wrap:   # beyond the edge of the map is assumed to be ocean
+            ex = np.minimum(np.arange(w) + 1, w - np.arange(w)) * self.dx[:, None]
+            dist = np.where(land, np.minimum(dist, ex), 0)
+        self.dist = dist
+
+        L = np.abs(self.lat)[:, None]
+        west_wind = np.clip(np.minimum((L - 28) / 8, (68 - L) / 8), 0, 1)
+        upwind = west_wind * self.d_west + (1 - west_wind) * self.d_east
+        self.cont = np.where(land, 1 - np.exp(-(.55 * dist + .22 * upwind) / 900), 0)
+
+        # Default ocean currents, from the usual gyre pattern.
+        Wn, En = np.exp(-self.d_west / 450), np.exp(-self.d_east / 450)
+        Wf = np.exp(-self.d_west / 1500)
+        cold_w = bump(L, 23, 11) * Wn * (1 - En)
+        warm_w = bump(L, 59, 13) * Wf
+        warm_e = bump(L, 28, 10) * En
+        cold_e = bump(L, 53, 9) * En * (1 - Wn)
+        self.current = np.where(land, -4.5 * cold_w + 8.5 * warm_w + 1.5 * warm_e - 4.0 * cold_e, 0)
+        self.dry_coast = np.where(land, cold_w, 0)
+        # Summer sea winds (monsoons) reach land from the east and from the equator side.
+        d_eq = np.zeros((h, w))
+        for y in sorted(range(h), key=lambda i: abs(self.lat[i])):
+            p = y + (1 if self.lat[y] >= 0 else -1)
+            crossed = not 0 <= p < h or self.lat[p] * self.lat[y] < 0
+            before = 3000. if crossed else d_eq[p]
+            d_eq[y] = np.where(self.sea[y], 0, before + self.dy[y])
+        reach = np.maximum(np.exp(-self.d_east / 1700), .8 * np.exp(-d_eq / 1100))
+        self.east_side = np.where(land, reach * (1 - .65 * Wn * (1 - En)), 0)
+        # The dry-summer pattern needs a continent downwind; open-ocean islands get less of it.
+        lf = land.astype(float)
+        cols = np.maximum(1, np.minimum(np.round(2500 / self.dx), w - 1)).astype(int)
+        ext = np.concatenate([np.zeros((h, 1)), np.cumsum(np.concatenate(
+            [lf, lf if self.wrap else np.zeros((h, w))], 1), 1)], 1)
+        ahead = np.arange(w)[None, :] + 1 + cols[:, None]
+        ahead = (np.take_along_axis(ext, ahead, 1) - ext[:, 1:w + 1]) / cols[:, None]
+        self.west_side = np.where(land, np.exp(-self.d_west / 1000) * np.clip(1.8 * ahead, .4, 1), 0)
+        self.shore = np.where(land, np.exp(-dist / 450), 0)
+
+        # Temperature before terrain.
+        zl = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90]
+        mean = np.interp(L, zl, [26.8, 27, 25.3, 20.5, 14, 7, -.5, -10, -18, -23])
+        sea_amp = np.interp(L, zl, [.5, 1.2, 2.8, 4.8, 6, 5.5, 6, 9, 13, 15])
+        land_amp = np.interp(L, zl, [1, 2.5, 8, 13, 16.5, 20, 27, 24, 20, 18])
+        # The downwind half of a mid-latitude continent has the harshest winters.
+        far = bump(L, 52, 13) * self.cont * (1 - np.exp(-self.d_west / 3000))
+        mean, land_amp = mean - 6 * far, land_amp + 5 * far
+        t = self.tilt / 23.4
+        amp = (sea_amp + (land_amp - sea_amp) * self.cont) * np.clip(t, 0, 3.2)
+        # A more tilted planet has warmer poles and a cooler equator on average.
+        mean = mean + (self.tilt - 23.4) * .45 * (np.sin(np.radians(L)) ** 2 - 1 / 3)
+        mean = mean + self.warming * (.75 + .6 * np.sin(np.radians(L)) ** 2)   # polar amplification
+        hot_sub = 3.0 * bump(L, 20, 9) * self.cont - 3.0 * bump(L, 65, 14) * self.cont
+        mo = np.cos(2 * np.pi * (np.arange(12) - 6.3) / 12)[:, None, None]
+        # At low latitudes the year has little rhythm, so hemispheres blend smoothly.
+        hemi = np.tanh(self.lat / 4)[:, None]
+        self.T0 = mean + hot_sub + self.current + amp * hemi * mo
+        self.warm_season = np.clip(.5 + .5 * hemi * mo, 0, 1)
+        # Winter outbreaks of continental air reach far into the subtropics on east coasts.
+        self.T0 = self.T0 - 6 * bump(L, 27, 8) * np.exp(-self.d_east / 2000) * (1 - self.warm_season) * self.land
+
+    # -- seasonal winds and rain belts ---------------------------------------
+    def winds(self):
+        h, w, lat = self.h, self.w, self.lat[:, None]
+        t = np.clip(self.tilt / 23.4, 0, 2.5)
+        swing = t * (5.5 + 3.5 * self.cont)
+        ph = np.cos(2 * np.pi * (np.arange(12) - 6.8) / 12)[:, None, None]
+        y = lat - swing * ph                      # latitude relative to the thermal equator
+        ay = np.abs(y)
+        moist = 235 * np.exp(-(ay / 11.5) ** 2) + 92 * bump(ay, 50, 15) + 6
+        L = np.abs(lat)
+        # Summer high pressure parks over west coasts near 35 deg: the Mediterranean pattern.
+        west = bump(L, 36, 8) * self.west_side ** .7
+        med = np.clip(1 - 1.35 * west * self.warm_season, .04, 1) * (1 + .5 * west * (1 - self.warm_season))
+        self.belt = moist * (1 - .75 * self.dry_coast) * med
+        # Afternoon storms over warm mid-latitude interiors.
+        self.belt = self.belt + 62 * bump(L, 53, 17) * self.cont * self.warm_season * med
+        self.monsoon = 215 * bump(L, 22, 12) * self.east_side * self.warm_season ** 1.5
+        # winter storms of the humid subtropical east coasts
+        self.monsoon = self.monsoon + 62 * bump(L, 33, 8) * np.exp(-self.d_east / 900) * self.land
+        self.monsoon = self.monsoon * np.minimum(med, 1)
+        self.season = []
+        for m in (0, 6):
+            yy = lat - swing * ph[m]
+            a = np.abs(yy)
+            u = np.interp(a, [0, 10, 24, 31, 38, 58, 66, 90], [-.8, -1, -.8, 0, 1, 1, 0, -.8])
+            v = np.interp(a, [0, 8, 24, 31, 38, 58, 66, 90], [0, -.6, -.6, .1, .4, .5, 0, -.4])
+            vn = np.sign(yy) * v
+            crossed = (yy * lat < 0)             # monsoon westerlies past the equator
+            u = np.where(crossed, .6, u)
+            sm = self.warm_season[m] * bump(L, 25, 13) * self.east_side
+            u = u - 1.6 * sm
+            vn = vn + 1.3 * sm * np.sign(lat)
+            n = np.hypot(u, vn)
+            u, vn = np.where(n < .05, 1, u / np.maximum(n, .05)), np.where(n < .05, 0, vn / np.maximum(n, .05))
+            self.season.append(self.stencil(u, vn))
+        ph12 = np.cos(2 * np.pi * (np.arange(12) - 6.5) / 12)
+        self.jul_w = (.5 + .5 * ph12)[:, None, None]
+        self.wind_turn = (self.season[0]["u"] * self.season[1]["u"]
+                          + self.season[0]["v"] * self.season[1]["v"]) < .75
+
+    def stencil(self, u, v):
+        """Pre-compute where the air in each cell came from (three slightly spread paths)."""
+        h, w = self.h, self.w
+        yy, xx = np.mgrid[:h, :w].astype(float)
+        out = {"u": u, "v": v, "up": []}
+        for ang, wt in ((0, .5), (40, .25), (-40, .25)):
+            c, s = math.cos(math.radians(ang)), math.sin(math.radians(ang))
+            uu, vv = u * c - v * s, u * s + v * c
+            gx, gy = uu / self.dx[:, None], -vv / self.dy[:, None]   # cells per km
+            k = 1 / np.maximum(np.abs(gx), np.abs(gy))               # km to move one cell
+            out["up"].append((wt, self.gather(yy - gy * k, xx - gx * k), k))
+            if ang == 0:
+                out["down"] = (self.gather(yy + gy * k, xx + gx * k), k)
+        return out
+
+    def gather(self, y, x):
+        h, w = self.h, self.w
+        off = (y < -.5) | (y > h - .5)
+        if not self.wrap:
+            off |= (x < -.5) | (x > w - .5)
+            x = np.clip(x, 0, w - 1)
+        y = np.clip(y, 0, h - 1)
+        y0, x0 = np.floor(y).astype(int), np.floor(x).astype(int)
+        fy, fx = y - y0, x - x0
+        y1 = np.minimum(y0 + 1, h - 1)
+        x1 = (x0 + 1) % w if self.wrap else np.minimum(x0 + 1, w - 1)
+        x0 = x0 % w
+        return ((y0 * w + x0, (1 - fy) * (1 - fx)), (y0 * w + x1, (1 - fy) * fx),
+                (y1 * w + x0, fy * (1 - fx)), (y1 * w + x1, fy * fx)), off
+
+    @staticmethod
+    def pull(a, g, outside):
+        f = a.ravel()
+        v = sum(f[i] * k for i, k in g[0])
+        return np.where(g[1], outside, v)
+
+    # -- terrain in, climate out ---------------------------------------------
+    def simulate(self, high=None, ridge=None, cur=None, warm=None):
+        """high: ground height (m); ridge: extra crest height (m); cur: current anomaly (°C)."""
+        z = np.zeros((self.h, self.w))
+        high = z if high is None else high
+        ridge = z if ridge is None else ridge
+        cur = z if cur is None else cur
+        wall = high + ridge
+        L = np.abs(self.lat)[:, None]
+        keep = np.interp(L, [0, 12, 25, 45, 90], [6000, 5000, 2300, 2800, 2800])
+        res = {"high": high, "ridge": ridge, "cur": cur, "M": [], "lift": [], "lee": []}
+        for s, st in enumerate(self.season):
+            paths = []
+            for wt, g, km in st["up"]:
+                climb = np.maximum(0, wall - self.pull(wall, g, 0.))
+                # Rugged ground keeps wringing rain out of the air as it passes.
+                paths.append((wt, g, np.exp(-climb / BARRIER - ridge * km / (BARRIER * 700))))
+            km = st["up"][0][2]
+            gain = 1 - np.exp(-km / 500)
+            loss = np.exp(-km / keep)
+            M = warm["M"][s] if warm else np.where(self.land, .4, 1.)
+            for it in range(420):
+                n = sum(wt * self.pull(M, g, 1.) * tr for wt, g, tr in paths)
+                n = np.where(self.land, .05 + .95 * n * loss, n + (1 - n) * gain)
+                if it % 8 == 7 and np.abs(n - M).max() < .002:
+                    M = n
+                    break
+                M = n
+            # Air is forced up well before it reaches the crest, and sinks beyond it.
+            g, k = st["down"]
+            steps = int(np.clip(260 / np.median(k), 1, 45))
+            fade_f, fade_b = np.exp(-k / 170), np.exp(-km / 300)
+            front, back, behind = wall, wall, wall * 0
+            for _ in range(steps):
+                front = np.maximum(wall, fade_f * self.pull(front, g, 0.))
+                behind = fade_b * self.pull(back, st["up"][0][1], 0.)
+                back = np.maximum(wall, behind)
+            res["M"].append(M)
+            # Air that already crossed a range is not lifted again by an equal one behind it.
+            res["lift"].append(np.maximum(0, front - np.maximum(high + .3 * ridge, .85 * behind)))
+            res["lee"].append(np.maximum(0, back - wall))
+        a, j = 1 - self.jul_w, self.jul_w
+        res["Mm"] = res["M"][0] * a + res["M"][1] * j
+        res["Lm"] = res["lift"][0] * a + res["lift"][1] * j
+        res["Sm"] = res["lee"][0] * a + res["lee"][1] * j
+        res["T"] = self.T0 + cur - LAPSE * high / 1000
+        # A cold current stabilises the air above it and keeps rain away.
+        damp = np.clip(1 + .06 * np.minimum(cur, 0) + .03 * np.maximum(cur, 0), .5, 1.3)
+        res["P"] = rain(self.belt * damp + self.monsoon, res["Mm"], res["Lm"], res["Sm"], res["T"])
+        res["K"] = np.where(self.land, koppen(res["T"], res["P"], self.north), -1)
+        return res
+
+
+def rain(source, M, lift, lee, T):
+    """Monthly rain: large-scale rain plus rain forced by rising ground."""
+    vapour = np.clip(np.exp(.030 * (T - 14)), .17, 1.2)
+    return M * vapour * (source * np.exp(-lee / 4500) + .085 * np.minimum(lift, 4500))
+
+
+# ===========================================================================
+# ROUGH EARTH (sample map, also used to check the model)
+# ===========================================================================
+EARTH = [
+    # North America
+    [(-168,66),(-156,71),(-140,70),(-128,70),(-115,68),(-95,68),(-94,60),(-88,57),(-80,52),(-78,58),(-78,62),(-70,61),(-64,59),(-56,52),(-66,50),(-60,46),(-70,43),(-74,40),(-76,35),(-81,31),(-80,25),(-83,29),(-90,29),(-97,27),(-97,21),(-94,18),(-90,21),(-87,21),(-88,16),(-83,14),(-83,9),(-78,8),(-85,10),(-95,16),(-105,20),(-110,27),(-114,31),(-110,23),(-115,30),(-121,35),(-124,40),(-124,48),(-132,55),(-140,60),(-152,60),(-160,56),(-158,59),(-165,62)],
+    # Greenland, arctic islands
+    [(-73,78),(-60,82),(-30,83),(-18,77),(-22,70),(-40,65),(-44,60),(-52,65),(-55,70)],
+    [(-125,74),(-90,81),(-62,82),(-80,74),(-62,66),(-80,70),(-118,71)],
+    # South America
+    [(-78,8),(-72,12),(-62,10),(-51,4),(-48,-1),(-35,-6),(-39,-14),(-41,-22),(-48,-27),(-54,-34),(-58,-38),(-65,-42),(-68,-50),(-69,-55),(-74,-50),(-73,-40),(-71,-30),(-70,-18),(-76,-14),(-81,-5),(-79,1)],
+    # Africa
+    [(-6,35),(10,37),(11,33),(20,32),(32,31),(35,27),(38,18),(43,12),(51,12),(47,5),(40,-3),(40,-12),(35,-20),(33,-27),(27,-34),(18,-34),(15,-26),(12,-17),(13,-8),(9,0),(9,4),(-5,5),(-12,8),(-17,14),(-16,22),(-10,30)],
+    # Eurasia
+    [(-9,37),(-9,43),(-2,44),(-1,48),(-5,48),(4,52),(8,57),(12,54),(20,55),(29,60),(22,61),(25,65),(18,62),(17,57),(12,56),(6,58),(6,62),(14,68),(25,71),(40,67),(45,68),(60,69),(70,73),(105,77),(115,74),(140,73),(170,70),(180,69),(180,65),(163,60),(157,51),(156,58),(143,59),(135,54),(141,52),(130,42),(129,35),(126,35),(125,39),(118,39),(122,37),(120,33),(122,30),(118,24),(110,21),(106,20),(109,12),(105,9),(100,13),(103,2),(98,8),(97,17),(91,22),(86,20),(80,14),(80,10),(77,8),(73,17),(72,21),(67,25),(57,26),(50,30),(56,25),(59,22),(52,16),(44,13),(39,20),(35,28),(35,33),(36,36),(28,37),(27,40),(35,42),(41,42),(37,46),(31,46),(28,42),(24,40),(23,37),(20,40),(14,45),(18,40),(16,38),(9,44),(3,43),(0,39),(-5,36)],
+    # Islands
+    [(-5,50),(1,51),(1,53),(-2,56),(-3,58),(-6,57),(-3,54)], [(-10,52),(-6,52),(-6,55),(-9,54)],
+    [(-22,64),(-14,65),(-16,66),(-22,66)],
+    [(130,31),(136,34),(141,36),(142,40),(145,43),(142,45),(140,41),(137,37),(131,34)],
+    [(95,5),(100,1),(106,-5),(104,-6),(100,-2)], [(105,-6),(114,-7),(114,-8),(106,-7)],
+    [(109,1),(117,7),(119,5),(117,-3),(110,-3)], [(120,0),(125,1),(121,-5),(119,-3)],
+    [(131,-1),(141,-3),(150,-10),(140,-8),(133,-4)], [(120,18),(122,18),(126,7),(122,8),(120,14)],
+    [(44,-16),(50,-14),(47,-25),(44,-24)],
+    # Australia, Tasmania, New Zealand
+    [(114,-22),(122,-18),(130,-12),(136,-12),(140,-17),(142,-11),(146,-19),(153,-27),(150,-37),(144,-38),(138,-34),(131,-31),(123,-34),(115,-34)],
+    [(145,-41),(148,-41),(147,-43)], [(173,-35),(178,-38),(172,-44),(167,-46),(173,-41)],
+    # Antarctica
+    [(-180,-78),(-150,-77),(-120,-74),(-75,-73),(-60,-64),(-62,-75),(-35,-78),(-10,-71),(30,-69),(80,-68),(110,-66),(140,-67),(170,-72),(180,-78),(180,-90),(-180,-90)],
+]
+EARTH_HIGH = [  # lon, lat, half-widths (deg), height: broad high ground, then narrow ranges
+    ("high", [(79,34),(90,33),(100,33)], 3.4, 4600), ("high", [(-68,-17),(-70,-14)], 3, 3700),
+    ("high", [(-78,0),(-77,-8),(-72,-14),(-67,-22),(-69,-32)], 1.6, 2800), ("high", [(38,10),(36,0)], 3, 1900),
+    ("high", [(-115,42),(-108,38),(-104,24),(-99,19)], 4, 1700), ("high", [(52,33),(60,33)], 5, 1200),
+    ("high", [(24,-29),(28,-25),(30,-18)], 4, 1300), ("high", [(100,46),(108,46)], 5, 1300), ("high", [(33,39),(43,39)], 3, 1300),
+    ("high", [(-45,72),(-40,77)], 9, 2400), ("high", [(0,-80),(90,-78),(150,-80),(-120,-80)], 9, 2600),
+    ("ridge", [(74,34),(80,30),(90,28),(97,28)], 1.2, 2500), ("ridge", [(-70,-24),(-70,-33),(-72,-42),(-73,-50)], 1, 2600),
+    ("ridge", [(-122,36),(-121,44),(-122,49),(-132,57),(-148,62)], 1.2, 2600), ("ridge", [(-114,50),(-110,44),(-106,38)], 1.2, 1500),
+    ("ridge", [(7,61),(14,66)], 1, 1300), ("ridge", [(7,45),(14,47)], 1, 2500), ("ridge", [(147,-37),(151,-31),(146,-19)], 1, 900),
+    ("ridge", [(168,-45),(172,-43)], 1, 2300), ("ridge", [(47,-22),(48,-16)], 1, 1300), ("ridge", [(-6,32),(5,35)], 1, 2200),
+    ("ridge", [(74,9),(74,20)], 1, 1300),
+]
+
+
+def rough_earth(width=720):
+    W, H = width, width // 2
+    im = Image.new("L", (W, H), 0)
+    d = ImageDraw.Draw(im)
+    for p in EARTH:
+        d.polygon([((x + 180) / 360 * W, (90 - y) / 180 * H) for x, y in p], fill=255)
+    return np.asarray(im) > 127
+
+
+def rough_earth_terrain(world):
+    out = {}
+    lon = (np.arange(world.w) + .5) / world.w * 360 - 180
+    X, Y = np.meshgrid(lon, world.lat)
+    for kind, pts, wd, ht in EARTH_HIGH:
+        best = np.full(X.shape, 1e9)
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            t = np.clip(((X - x0) * (x1 - x0) + (Y - y0) * (y1 - y0)) / ((x1 - x0) ** 2 + (y1 - y0) ** 2), 0, 1)
+            best = np.minimum(best, np.hypot(X - x0 - t * (x1 - x0), Y - y0 - t * (y1 - y0)))
+        a = ht * np.clip(1.6 - best / wd * .8, 0, 1) * world.land
+        out[kind] = np.maximum(out.get(kind, 0), a)
+    return out["high"], out["ridge"]
+
+
+# ===========================================================================
+# 4. THE SOLVER
+#    wanted climates in  ->  terrain that causes them out, or a refusal
+# ===========================================================================
+NOTHING = ("none", 0, None)
+# (kind, height of range in m, which season it must act in: None = both)
+MOVES = [NOTHING] + [("shadow", h, None) for h in (800, 1500, 2400, 3500, 5000)] \
+    + [("shadow", h, s) for s in ("summer", "winter") for h in (1500, 3000, 5000)] \
+    + [("lift", h, None) for h in (800, 1600, 2600, 4000)]
+DROPS = np.arange(0, -37, -2.)                # cooling by height, 2 °C steps
+KEEP = .3                                     # below this share a region is refused outright
+TOL_T, TOL_P = 1.5, .15                       # what counts as "close enough" for this model
+
+
+def matches(T, P, north, code):
+    """Does each cell reach `code` within the model's margin of error?"""
+    ok = np.zeros(T.shape[1:], bool)
+    for dt in (0, -TOL_T, TOL_T):
+        for fp in (1, 1 - TOL_P, 1 + TOL_P):
+            ok |= koppen(T + dt, P * fp, north) == code
+    return ok
+
+
+class Emulator:
+    """Fast 'what if' for single cells: guesses the effect of terrain without a full run."""
+
+    def __init__(self, world, sim, ys, xs):
+        w = self.world = world
+        self.ys, self.xs = ys, xs
+        self.T, self.src = sim["T"][:, ys, xs], (w.belt + w.monsoon)[:, ys, xs]
+        self.M, self.L, self.S = (sim[k][:, ys, xs] for k in ("Mm", "Lm", "Sm"))
+        self.north, self.shore = w.north[ys, xs], w.shore[ys, xs]
+        self.warm = w.warm_season[:, ys, 0]
+        self.turn = w.wind_turn[ys, xs]
+
+    def rain(self, move, T, cur=0.):
+        kind, H, season = move
+        M, L, S = self.M, self.L, self.S
+        if kind == "shadow":
+            wt = 1. if season is None else (self.warm if season == "summer" else 1 - self.warm)
+            M = M * np.exp(-H * wt / BARRIER)
+            S = np.maximum(S, .6 * H * wt)
+            L = L * (1 - .8 * wt)
+        elif kind == "lift":
+            L = np.maximum(L, .7 * H)
+        damp = np.clip(1 + .06 * np.minimum(cur, 0) + .03 * np.maximum(cur, 0), .5, 1.3)
+        return rain(self.src * damp, M, L, S, T)
+
+    def usable(self, move):
+        # Blocking one season only works where the wind changes direction with the seasons.
+        return self.turn if move[2] else np.ones(len(self.ys), bool)
+
+    def table(self, move, cur=0.):
+        """Class of every cell for every cooling step -> (len(DROPS), cells)."""
+        c = cur * self.shore
+        out = np.empty((len(DROPS), len(self.ys)), np.int16)
+        for i, d in enumerate(DROPS):
+            T = self.T + c + d
+            out[i] = koppen(T, self.rain(move, T, c), self.north)
+        out[:, ~self.usable(move)] = -1
+        return out
+
+
+def feasibility(world, sim, max_cells=2600):
+    """For all classes and land cells: 0 = happens by itself, 1 = possible with terrain, 2 = impossible."""
+    ys, xs = np.nonzero(world.land)
+    st = max(1, math.ceil(math.sqrt(len(ys) / max_cells)))
+    pick = (ys % st == 0) & (xs % st == 0) if st > 1 else np.ones(len(ys), bool)
+    py, px = ys[pick], xs[pick]
+    if not len(py):
+        py, px = ys, xs
+    em = Emulator(world, sim, py, px)
+    tier = np.full((len(CLASSES), len(py)), 2, np.uint8)
+    col = np.arange(len(py))
+    for cur in (0., 5., -5.):
+        for mv in MOVES:
+            t = em.table(mv, cur)
+            for row in t:
+                good = row >= 0
+                tier[row[good], col[good]] = 1
+    for c in range(len(CLASSES)):
+        tier[c, (tier[c] == 2) & matches(em.T, sim["P"][:, py, px], em.north, c)] = 1
+    full = np.full((len(CLASSES), world.h, world.w), 2, np.uint8)
+    if st > 1:       # spread each sampled answer to its nearest cells
+        own = np.full((world.h, world.w), -1)
+        own[py, px] = col
+        near = own[ys // st * st, xs // st * st]      # same block first, then neighbours
+        own[ys, xs] = near
+        while (own[ys, xs] < 0).any():
+            before = (own < 0).sum()
+            for dy, dx in NB8:
+                n = shift(own, dy, dx, world.wrap, -1)
+                own = np.where((own < 0) & (n >= 0), n, own)
+            if (own < 0).sum() == before:
+                break
+        full[:, ys, xs] = tier[:, own[ys, xs]]
+    else:
+        full[:, py, px] = tier
+    k = sim["K"][ys, xs]
+    full[k, ys, xs] = 0
+    return full
+
+
+def limit_slope(world, h, slope=150.):
+    """No ground may rise faster than `slope` m per km from the sea or its neighbours."""
+    d = np.minimum(world.dx, world.dy)[:, None]
+    if d.min() * slope > MAX_RIDGE:
+        return h
+    h = np.where(world.land, h, 0)
+    for _ in range(int(min(80, MAX_RIDGE / (d.min() * slope) + 1))):
+        n = h
+        for dy, dx in NB8:
+            run = np.hypot(dy * world.dy, dx * world.dx)[:, None]
+            n = np.minimum(n, shift(h, dy, dx, world.wrap, 0) + slope * run)
+        if np.allclose(n, h, atol=5):
+            break
+        h = n
+    return h
+
+
+COMPASS = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"]
+
+
+class Region:
+    def __init__(self, code, ys, xs):
+        self.code, self.ys, self.xs, self.n = code, ys, xs, len(ys)
+        self.options, self.at, self.stall = [], 0, 0
+        self.move, self.H, self.cur = NOTHING, 0., 0.
+        self.high = np.zeros(self.n)
+        self.line = np.zeros((0, 2), int)
+        self.best = (-1., None)
+
+    def state(self):
+        return self.move, self.H, self.cur, self.high.copy(), self.line
+
+    def restore(self, st):
+        self.move, self.H, self.cur, self.high, self.line = st
+
+
+class Solver:
+    def __init__(self, world, high=None, ridge=None):
+        self.w = world
+        z = np.zeros((world.h, world.w))
+        self.high0 = z if high is None else high * world.land
+        self.ridge0 = z if ridge is None else ridge * world.land
+        self.base = world.simulate(self.high0, self.ridge0)
+        self.what_if = {}
+
+    # -- choosing a plan for one region ---------------------------------------
+    def plan(self, r):
+        k = np.linspace(0, r.n - 1, min(r.n, 70)).astype(int)
+        em = Emulator(self.w, self.base, r.ys[k], r.xs[k])
+        found = []
+        for cur in (0., 3., 6., -3., -6.):
+            if cur and em.shore.mean() < .25:
+                continue
+            for mv in MOVES:
+                hit = em.table(mv, cur) == r.code
+                ok = hit.any(0)
+                if not ok.any():
+                    continue
+                mean_drop = -DROPS[hit.argmax(0)][ok].mean()
+                price = .22 * mv[1] / 6500 + .22 * mean_drop / 36 + .035 * abs(cur) + (.03 if mv[2] else 0) \
+                    + (.03 if mv[1] else 0)
+                found.append((ok.mean() - price, mv, cur))
+        found.sort(key=lambda f: -f[0])
+        seen, r.options = {}, []
+        for f in found:             # keep plans that differ in kind, not just in size
+            key = (f[1][0], f[1][2], np.sign(f[2]))
+            if seen.get(key, 0) < 2:
+                seen[key] = seen.get(key, 0) + 1
+                r.options.append(f)
+        r.options = r.options[:6]
+
+    def adopt(self, r, i):
+        r.at, r.stall = i, 0
+        _, r.move, r.cur = r.options[i]
+        r.H = float(r.move[1])
+        hit = Emulator(self.w, self.base, r.ys, r.xs).table(r.move, r.cur) == r.code
+        ok = hit.any(0)
+        first = hit.argmax(0)
+        nxt = np.minimum(first + 1, len(DROPS) - 1)    # aim for the middle, not the edge
+        first = np.where((first > 0) & hit[nxt, np.arange(r.n)], nxt, first)
+        need = -DROPS[first] / LAPSE * 1000
+        r.high = np.where(ok, need, np.median(need[ok]) if ok.any() else 0)
+        r.line = self.place(r)
+
+    def place(self, r):
+        """Cells where the range must stand so that the wind has to cross it."""
+        w, kind = self.w, r.move[0]
+        if kind == "none":
+            return np.zeros((0, 2), int)
+        inside = np.zeros((w.h, w.w), bool)
+        inside[r.ys, r.xs] = True
+        mark = np.zeros((w.h, w.w), bool)
+        for s, st in enumerate(w.season):
+            if kind == "shadow" and r.move[2]:
+                summer = np.where(w.north, s == 1, s == 0)
+                active = summer if r.move[2] == "summer" else ~summer
+            else:
+                active = np.ones((w.h, w.w), bool)
+            for dy, dx in NB8:
+                flow = (-dx * st["u"] + dy * st["v"]) / math.hypot(dx, dy)
+                out = ~shift(inside, dy, dx, w.wrap, False)
+                hit = inside & out & active & ((flow > .12) if kind == "shadow" else (flow < -.3))
+                nland = shift(w.land, dy, dx, w.wrap, False)
+                mark |= hit & ~nland                            # open coast: range along the shore
+                y, x = np.nonzero(hit & nland)
+                y, x = y + dy, x + dx
+                x = x % w.w
+                mark[y, x] = True
+        if kind == "lift":
+            mark |= inside
+        return np.argwhere(mark)
+
+    # -- terrain ---------------------------------------------------------------
+    def build(self, regions):
+        w = self.w
+        high, ridge = self.high0.copy(), self.ridge0.copy()
+        cur = np.zeros((w.h, w.w))
+        fine = np.median(w.dx) < 90
+        for r in regions:
+            if r.high.any():
+                m, h = np.zeros((w.h, w.w)), np.zeros((w.h, w.w))
+                m[r.ys, r.xs], h[r.ys, r.xs] = 1, r.high
+                h = blur(h, 1.0) / np.maximum(blur(m, 1.0), 1e-6)
+                high[r.ys, r.xs] = np.maximum(high[r.ys, r.xs], h[r.ys, r.xs])
+            if r.H and len(r.line):
+                a = np.zeros((w.h, w.w))
+                a[r.line[:, 0], r.line[:, 1]] = r.H
+                if fine and r.move[0] == "shadow":
+                    b = a
+                    for dy, dx in NB8:
+                        b = np.maximum(b, .65 * shift(a, dy, dx, w.wrap, 0))
+                    a = b
+                    # On detailed maps a high range needs a wide foot, so let it widen.
+                    d = float(np.minimum(w.dx, w.dy).min())
+                    for _ in range(int(min(40, r.H / (140 * d))) if d < 25 else 0):
+                        for dy, dx in NB8:
+                            run = np.hypot(dy * w.dy, dx * w.dx)[:, None]
+                            a = np.maximum(a, shift(a, dy, dx, w.wrap, 0) - 140 * run)
+                ridge = np.maximum(ridge, a)
+            if r.cur:
+                cur[r.ys, r.xs] = r.cur * w.shore[r.ys, r.xs]
+        high = limit_slope(w, np.clip(high, 0, MAX_HIGH))
+        wall = limit_slope(w, np.clip(high + ridge, 0, 8500.))
+        return high * w.land, np.maximum(wall - high, 0) * w.land, cur * w.land
+
+    def share(self, r, sim):
+        return matches(sim["T"][:, r.ys, r.xs], sim["P"][:, r.ys, r.xs], self.w.north[r.ys, r.xs], r.code)
+
+    def adjust(self, r, sim):
+        """Compare the full simulation with the wish and correct height and range."""
+        T, P = sim["T"][:, r.ys, r.xs], sim["P"][:, r.ys, r.xs]
+        nth = self.w.north[r.ys, r.xs]
+        steps = (0, -2, 2, -4, 4, -7, 7)
+        best = None
+        for f in (1, .75, 1.35, .5, 1.9, .3, 3.):
+            hit = np.stack([koppen(T + d, P * f, nth) == r.code for d in steps])
+            sc = hit.any(0).mean() - .03 * abs(math.log(f))
+            if best is None or sc > best[0] + 1e-9:
+                best = (sc, f, hit)
+        _, f, hit = best
+        ok = hit.any(0)
+        dT = np.where(ok, np.array(steps)[hit.argmax(0)], 0)
+        r.high = np.clip(r.high - dT / LAPSE * 1000 * .9, 0, MAX_HIGH)
+        if r.move[0] == "shadow":
+            r.H = float(np.clip(r.H - 1500 * math.log(f), 300, MAX_RIDGE))
+        elif r.move[0] == "lift":
+            r.H = float(np.clip(r.H * f ** .7, 300, MAX_RIDGE))
+
+    # -- the main loop ----------------------------------------------------------
+    def solve(self, target, progress=lambda s: None):
+        """target: (h, w) class index or -1. Returns the finished world as a dict."""
+        w = self.w
+        target = np.where(w.land, target, -1)
+        regions = []
+        for c in np.unique(target[target >= 0]):
+            lab, n = label(target == c, w.wrap)
+            order = np.argsort(lab, axis=None, kind="stable")
+            for ids in np.split(order, np.searchsorted(lab.ravel()[order], np.arange(1, n + 1)))[1:]:
+                regions.append(Region(int(c), *np.unravel_index(ids, lab.shape)))
+        todo = []
+        for i, r in enumerate(regions):
+            progress(f"Planning region {i + 1} of {len(regions)}")
+            here = r.before = self.share(r, self.base).mean()
+            r.best = (here, r.state())
+            if here < .97:
+                self.plan(r)
+                if r.options:
+                    self.adopt(r, 0)
+                    todo.append(r)
+        sim = self.settle(regions, todo, self.base, 26, progress)
+        # Mountains made for one region can steal the rain of another: give those a second chance.
+        hurt = [r for r in regions if r.before >= .5 and self.share(r, sim).mean() < min(.85, r.before - .1)]
+        if hurt:
+            origin, self.base = self.base, sim
+            again = []
+            for r in hurt:
+                if r.H or r.high.any():
+                    continue
+                r.best = (self.share(r, sim).mean(), r.state())
+                self.plan(r)
+                if r.options:
+                    self.adopt(r, 0)
+                    again.append(r)
+            self.settle(regions, again, sim, 14, progress)
+            self.base = origin
+        return self.finish(regions, target, progress)
+
+    def settle(self, regions, todo, sim, turns, progress):
+        w = self.w
+        for turn in range(turns):
+            if not todo:
+                break
+            progress(f"Shaping terrain, step {turn + 1}: {len(todo)} region(s) not settled yet")
+            sim = w.simulate(*self.build(regions), warm=sim)
+            for r in list(todo):
+                got = self.share(r, sim).mean()
+                price = .04 * (r.H / 6500 + r.high.mean() / 6000) + .01 * abs(r.cur) / 6
+                if got - price > r.best[0] + .01:
+                    r.best, r.stall = (got - price, r.state()), 0
+                else:
+                    r.stall += 1
+                if got >= .97:
+                    todo.remove(r)
+                elif r.stall >= 4 or (r.move[0] == "none" and r.stall >= 3):
+                    if r.at + 1 < len(r.options):
+                        self.adopt(r, r.at + 1)
+                    else:
+                        r.restore(r.best[1])
+                        todo.remove(r)
+                else:
+                    self.adjust(r, sim)
+        for r in todo:
+            r.restore(r.best[1])
+        return w.simulate(*self.build(regions), warm=sim)
+
+    def finish(self, regions, target, progress):
+        # Regions that failed get no terrain at all; then everything is checked together once more.
+        w = self.w
+        for _ in range(3):
+            sim = w.simulate(*self.build(regions))
+            changed = False
+            for r in regions:
+                r.ok = self.share(r, sim)
+                if r.ok.mean() < KEEP and r.move is not None and (r.H or r.high.any() or r.cur):
+                    r.restore((NOTHING, 0., 0., np.zeros(r.n), np.zeros((0, 2), int)))
+                    changed = True
+            if not changed:
+                break
+        sim = w.simulate(*self.build(regions))
+        final = sim["K"].copy()
+        status = np.zeros((w.h, w.w), np.uint8)       # 0 not painted, 1 accepted, 2 refused
+        progress("Writing the explanation")
+        for r in regions:
+            r.ok = self.share(r, sim)
+            final[r.ys[r.ok], r.xs[r.ok]] = r.code
+            status[r.ys, r.xs] = np.where(r.ok, 1, 2)
+        report = [self.describe(r, sim) for r in sorted(regions, key=lambda r: -r.n)]
+        return {"sim": sim, "final": final, "status": status, "target": target, "report": report}
+
+    # -- words -------------------------------------------------------------------
+    def where(self, r):
+        lat = float(self.w.lat[r.ys].mean())
+        fx = (r.xs.mean() + .5) / self.w.w
+        side = "west" if fx < .36 else "east" if fx > .64 else "centre"
+        return f"{abs(lat):.0f}°{'N' if lat >= 0 else 'S'}, {side} of the map"
+
+    def describe(self, r, sim):
+        w = self.w
+        share = float(r.ok.mean())
+        T, P = sim["T"][:, r.ys, r.xs], sim["P"][:, r.ys, r.xs]
+        use = r.ok if r.ok.any() else np.ones(r.n, bool)
+        T, P = T[:, use].mean(1), P[:, use].mean(1)
+        built, extreme = [], False
+        ridge, high = sim["ridge"] - self.ridge0, sim["high"] - self.high0
+        if r.H and len(r.line):
+            hs = (sim["ridge"] + sim["high"])[r.line[:, 0], r.line[:, 1]]
+            crest = int(round(np.percentile(hs, 80), -2))
+            extreme |= crest > 5000
+            if r.move[0] == "shadow":
+                dx = r.line[:, 1].mean() - r.xs.mean()
+                if w.wrap and abs(dx) > w.w / 2:
+                    dx -= math.copysign(w.w, dx)
+                dy = r.ys.mean() - r.line[:, 0].mean()
+                ex, ey = r.line[:, 1] - r.xs.mean(), r.ys.mean() - r.line[:, 0]
+                if w.wrap:
+                    ex = (ex + w.w / 2) % w.w - w.w / 2
+                ln = np.maximum(np.hypot(ex, ey), 1e-6)
+                far = math.hypot((ex / ln).mean(), (ey / ln).mean()) > .5     # one side, not a ring
+                dx, dy = (ex / ln).mean(), (ey / ln).mean()
+                side = COMPASS[int(round(math.degrees(math.atan2(dx, dy)) / 45)) % 8]
+                txt = f"A mountain range about {crest:,} m high " + (f"on the {side} side" if far else "around most of it")
+                txt += {None: " blocks the moist wind and creates a rain shadow.",
+                        "summer": " blocks the summer rain-bearing wind.",
+                        "winter": " blocks the winter rain-bearing wind."}[r.move[2]]
+            else:
+                txt = f"Rugged mountains with crests of about {crest:,} m force the wind to rise and drop its rain here."
+            built.append(txt)
+        h = high[r.ys, r.xs][use]
+        if h.mean() > 150:
+            lo, hi = (int(round(np.percentile(h, q), -2)) for q in (15, 85))
+            extreme |= hi > 5000
+            span = f"about {hi:,} m" if hi - lo < 300 else f"{lo:,}-{hi:,} m"
+            built.append(f"The ground is raised to {span}, which cools it by about {h.mean() * LAPSE / 1000:.0f} °C.")
+        if r.cur:
+            extreme = True
+            built.append(f"An unusually {'warm' if r.cur > 0 else 'cold'} ocean current changes the coast by up to {abs(r.cur):.0f} °C.")
+        if share < KEEP:
+            verdict = "impossible"
+        elif share < .85:
+            verdict = "partly"
+        elif not built:
+            verdict = "natural"
+        else:
+            verdict = "unusual" if extreme else "possible"
+        why, fix = [], []
+        if share < .85:
+            bad = np.nonzero(~r.ok)[0]
+            mid = bad[np.argmin((r.ys[bad] - np.median(r.ys[bad])) ** 2 + (r.xs[bad] - np.median(r.xs[bad])) ** 2)]
+            y, x = int(r.ys[mid]), int(r.xs[mid])
+            if r.before >= .5 and share < r.before - .1:
+                why = ["This climate would exist here on its own, but the mountains needed by neighbouring regions take "
+                       "its rain. Move the regions apart, or paint fewer dry regions upwind."]
+            else:
+                why = (share >= KEEP and self.partial(r, sim, y, x)) or self.reasons(y, x, r.code)
+            if share < KEEP and r.before < .5:
+                fix = self.planet_fixes(y, x, r.code)
+        y, x = int(np.median(r.ys)), int(np.median(r.xs))
+        return {"code": CODES[r.code], "name": CLASSES[r.code][1], "colour": "#%02x%02x%02x" % CLASSES[r.code][2],
+                "where": self.where(r), "verdict": verdict, "share": round(share * 100), "built": built,
+                "why": why, "fix": fix, "cells": r.n,
+                "at": [(r.xs.mean() + .5) / w.w, (r.ys.mean() + .5) / w.h],
+                "climate": f"Coldest month {T.min():.0f} °C, hottest {T.max():.0f} °C, {P.sum():,.0f} mm of rain a year",
+                "instead": CODES[int(np.bincount(sim['K'][r.ys, r.xs][~r.ok]).argmax())] if (~r.ok).any() else ""}
+
+    def partial(self, r, sim, y, x):
+        """Why the rest of a mostly working region misses, judged from the finished terrain."""
+        name, got = CODES[r.code], CODES[sim["K"][y, x]]
+        hot, cold = sim["T"][:, y, x].max(), sim["T"][:, y, x].min()
+        mm = sim["P"][:, y, x].sum()
+        if name[:2] == "BS" and got[:2] == "BW":
+            return [f"The part closest to the mountains becomes even drier ({mm:,.0f} mm a year) and turns into desert."]
+        if name in ("ET", "EF") and hot > (10 if name == "ET" else 0):
+            return [f"The lower slopes stay too warm: the hottest month there still reaches {hot:.0f} °C, because "
+                    "ground cannot rise steeply enough at the edge."]
+        if name[0] == "B" and got[0] != "B" and got[0] != "E":
+            return [f"Moist air still gets around the mountains there and brings {mm:,.0f} mm a year."]
+        if name[0] == "C" and cold <= 0:
+            return [f"Winter there drops to {cold:.0f} °C, below the 0 °C limit."]
+        if got[0] == "B" and name[0] != "B":
+            return [f"That part gets only {mm:,.0f} mm of rain a year, because the wind has already lost its moisture."]
+        return []
+
+    def reasons(self, y, x, code):
+        """Say in plain words which physical limit stops `code` at this cell."""
+        name = CODES[code]
+        w, em = self.w, Emulator(self.w, self.base, np.array([y]), np.array([x]))
+        T, sh = em.T[:, 0], float(em.shore[0])
+        lo, hi = float(T.min()), float(T.max())
+        gap, up = hi - lo, TOL_T + 6 * sh
+        out = []
+        add = f"Even the warmest realistic ocean current adds only about {6 * sh:.0f} °C here." if sh > .25 \
+            else "It is too far inland for an ocean current to help."
+        g = name[0]
+        if g == "A" and lo + up < 18:
+            out.append(f"Too cold: the coldest month is {lo:.0f} °C and {name} needs at least 18 °C. {add}")
+        elif name != "EF" and g != "E" and hi + up <= 10:
+            out.append(f"Too cold: the hottest month is only {hi:.0f} °C and {name} needs one above 10 °C. {add}")
+        elif name == "ET" and hi + up <= 0:
+            out.append(f"Too cold: even the hottest month is {hi:.0f} °C, so the ice never melts.")
+        elif name in ("BWh", "BSh") and T.mean() + up < 18:
+            out.append(f"Too cold: the yearly average is {T.mean():.0f} °C and {name} needs 18 °C. {add}")
+        elif g == "D" and name[2] == "d" and gap < 48 - TOL_T:
+            out.append(f"The seasons are too mild: {name} needs a winter below -38 °C and a summer month above 10 °C, "
+                       f"a swing of 48 °C. Here it is {gap:.0f} °C. That only happens deep inside a large, high-latitude continent.")
+        elif g == "D" and name[2] == "a" and gap < 22 - TOL_T:
+            out.append(f"The seasons are too mild: {name} needs a freezing winter and a 22 °C summer. Here the "
+                       f"swing between them is only {gap:.0f} °C, and height cools both equally.")
+        elif g == "D" and gap < 10:
+            out.append(f"There is almost no winter and summer here: only {gap:.0f} °C between them. Height cools every month "
+                       f"equally, so freezing winters would also mean no month above 10 °C. The result would be tundra (ET), not {name}.")
+        elif g == "C" and lo + up <= 0:
+            out.append(f"Winter is too cold: the coldest month is {lo:.0f} °C and {name} needs it above 0 °C. {add}")
+        elif g == "C" and name[2] == "a" and hi + up < 22:
+            out.append(f"Summer is too cool: the hottest month is {hi:.0f} °C and {name} needs 22 °C. {add}")
+        elif g == "C" and name[2] == "a" and gap < 4 + TOL_T:
+            out.append(f"The seasons are too even: {name} needs a hottest month of 22 °C and a coldest month under 18 °C, "
+                       f"but only {gap:.0f} °C separates them here.")
+        if out:
+            return out
+        # Temperature can work, so rain is the problem.
+        P = self.base["P"][:, y, x]
+        warm = em.warm[:, 0] > .5
+        ps, pw = P[warm].sum(), P[~warm].sum()
+        tot = P.sum()
+        if g == "B":
+            out.append(f"It stays too wet: {tot:,.0f} mm a year reach this place, and no mountain range that "
+                       "fits here holds back enough of it.")
+        elif len(name) == 3 and name[1] == "s" and ps > .55 * pw:
+            out.append(f"The rain comes in the wrong season: {name} needs a dry summer, but here summer brings "
+                       f"{ps:,.0f} mm and winter {pw:,.0f} mm. Dry summers form on west coasts around 30-45° latitude.")
+        elif len(name) == 3 and name[1] == "w" and pw > .12 * ps:
+            out.append(f"The rain comes in the wrong season: {name} needs a very dry winter, but here winter still brings "
+                       f"{pw:,.0f} mm against {ps:,.0f} mm in summer. This takes a monsoon coast or a high interior.")
+        elif name in ("Af", "Am") or (len(name) == 3 and name[1] == "f") or tot < 400:
+            why = "the air has already lost its moisture before it gets here" if self.base["Mm"][:, y, x].mean() < .45 \
+                else "sinking air at this latitude stops clouds from forming" if 14 < abs(w.lat[y]) < 38 \
+                else "some months stay too dry"
+            out.append(f"Not enough steady rain: about {tot:,.0f} mm a year fall here, the driest month gets {P.min():.0f} mm, "
+                       f"and {why}. Mountains here could not wring out enough extra.")
+        else:
+            out.append(f"No terrain gives the right mix of temperature and rain. Without changes this place has "
+                       f"{lo:.0f} to {hi:.0f} °C and {tot:,.0f} mm of rain a year.")
+        return out
+
+    def planet_fixes(self, y, x, code):
+        """Re-run the whole planet with other settings to see if any would allow the climate."""
+        w, out = self.w, []
+        cls = CLASSES[code][0]
+        def works(**kw):
+            key = tuple(kw.items())
+            if key not in self.what_if:
+                a = dict(top=w.top, bottom=w.bottom, projection=w.projection, warming=w.warming, tilt=w.tilt,
+                         max_cells=min(90, max(w.w, w.h * 1.4)))
+                a.update(kw)
+                n = World(w.land_hi, **a)
+                self.what_if[key] = (n, n.simulate())
+            n, sim = self.what_if[key]
+            ny, nx = min(int((y + .5) / w.h * n.h), n.h - 1), min(int((x + .5) / w.w * n.w), n.w - 1)
+            if not n.land[ny, nx]:
+                return False
+            em = Emulator(n, sim, np.array([ny]), np.array([nx]))
+            return any((em.table(m) == code).any() for m in MOVES)
+        if works(warming=w.warming):       # terrain nearly manages it, so the planet is not the problem
+            return ["Terrain might still manage it in a smaller region, or closer to the coast or to a place where a similar climate occurs naturally."]
+        for d in (5, 10, 15, 20, 30, 40):
+            if works(warming=w.warming + d):
+                out.append(f"A planet about {d} °C warmer than your current setting might allow {cls} here.")
+                break
+        else:
+            for d in (5, 10, 15):
+                if works(warming=w.warming - d):
+                    out.append(f"A planet about {d} °C colder than your current setting might allow {cls} here.")
+                    break
+        for t in (35, 45, 60):
+            if t > w.tilt and works(tilt=float(t)):
+                out.append(f"An axial tilt of about {t}° (stronger seasons) might allow {cls} here.")
+                break
+        for t in (10, 0):
+            if t < w.tilt - 5 and works(tilt=float(t)):
+                out.append(f"An axial tilt of about {t}° (weaker seasons) might allow {cls} here.")
+                break
+        return out or ["None of the planet settings I tried (hotter, colder, more or less tilt) allows it here."]
+
+
+# ===========================================================================
+# 5. DRAWING
+# ===========================================================================
+def noise(H, W, cells, seed, octaves=4):
+    rng = np.random.default_rng(seed)
+    out, amp, tot = np.zeros((H, W)), 1., 0.
+    for _ in range(octaves):
+        n = (max(2, round(cells * H / W)) + 1, max(2, round(cells)) + 1)
+        g = Image.fromarray(rng.random(n).astype(np.float32)).resize((W, H), Image.Resampling.BICUBIC)
+        out += np.asarray(g) * amp
+        tot, amp, cells = tot + amp, amp * .5, cells * 2
+    return out / tot
+
+
+def upscale(a, W, H, how=Image.Resampling.BICUBIC):
+    return np.asarray(Image.fromarray(a.astype(np.float32)).resize((W, H), how)).astype(float)
+
+
+def ramp(v, stops):
+    x = [s[0] for s in stops]
+    return np.stack([np.interp(v, x, [s[1][i] for s in stops]) for i in range(3)], -1)
+
+
+SEA = np.array([28, 52, 74])
+GROUND = [(0, (112, 150, 98)), (400, (160, 176, 116)), (1000, (206, 192, 132)), (2000, (186, 146, 98)),
+          (3000, (146, 108, 82)), (4200, (150, 138, 134)), (5500, (228, 226, 224)), (8500, (255, 255, 255))]
+RAIN = [(0, (247, 236, 206)), (250, (226, 214, 160)), (500, (170, 208, 158)), (1000, (92, 178, 168)),
+        (2000, (40, 116, 168)), (4000, (36, 48, 120))]
+TEMP = [(-40, (62, 40, 120)), (-20, (64, 100, 190)), (0, (170, 212, 230)), (10, (214, 226, 170)),
+        (20, (240, 180, 90)), (30, (196, 62, 44))]
+
+
+def heights(world, sim):
+    """Full-resolution elevation in metres."""
+    W, H, land = world.W, world.H, world.land_hi
+    hi, ri = upscale(sim["high"], W, H), np.maximum(upscale(sim["ridge"], W, H), 0)
+    n1, n2 = noise(H, W, 26, 5), noise(H, W, 40, 9, 5)
+    # Bend and soften the outlines so plateaus do not look cut out with scissors.
+    cy, cx = H / world.h, W / world.w
+    yy = np.clip(np.arange(H)[:, None] + (noise(H, W, 34, 21) - .5) * 5 * cy, 0, H - 1).astype(int)
+    xx = np.clip(np.arange(W)[None, :] + (noise(H, W, 34, 22) - .5) * 5 * cx, 0, W - 1).astype(int)
+    hi, ri = blur(hi[yy, xx], .8 * cx), blur(ri[yy, xx], .35 * cx)
+    crest = 1 - np.abs(2 * n2 - 1) * 1.7
+    coast = np.clip(upscale(world.dist, W, H, Image.Resampling.BILINEAR) / 600, 0, 1)
+    e = 30 + (60 + 260 * coast) * n1 + np.maximum(hi, 0) * (.86 + .28 * n1) + ri * np.clip(.42 + .62 * crest, .15, 1.05)
+    return np.where(land, np.clip(e, 5, 8800), 0)
+
+
+def shade(e, px_km):
+    gy, gx = np.gradient(blur(e, .8))
+    k = 1 / (px_km * 1000) * np.clip(px_km / 1.2, 2, 14)
+    nx, ny = -gx * k, -gy * k
+    s = (nx * -.6 + ny * -.6 + .75) / np.sqrt(nx ** 2 + ny ** 2 + 1)
+    return np.clip(.25 + s, .45, 1.3)
+
+
+def draw_peaks(img, world, sim):
+    """Little mountain symbols along the generated and existing ranges."""
+    d = ImageDraw.Draw(img)
+    sx, sy = world.W / world.w, world.H / world.h
+    wall = sim["ridge"]
+    size = max(5, world.W / 110)
+    rng = np.random.default_rng(3)
+    ys, xs = np.nonzero(wall > 600)
+    used = []
+    for i in np.argsort(-wall[ys, xs] + rng.random(len(ys)) * 300):
+        px, py = (xs[i] + .5) * sx, (ys[i] + .5) * sy
+        if any(abs(px - a) < size * 1.5 and abs(py - b) < size * 1.1 for a, b in used):
+            continue
+        used.append((px, py))
+    for px, py in sorted(used, key=lambda p: p[1]):
+        h = wall[min(int(py / sy), world.h - 1), min(int(px / sx), world.w - 1)]
+        s = size * (.55 + .5 * min(h, 6000) / 6000)
+        d.polygon([(px - s, py + s * .7), (px, py - s), (px + s, py + s * .7)], fill=(74, 58, 48), outline=(30, 24, 20))
+        d.polygon([(px - s, py + s * .7), (px, py - s), (px - s * .1, py + s * .7)], fill=(150, 126, 106))
+        if h > 2800:
+            d.polygon([(px - s * .36, py - s * .38), (px, py - s), (px + s * .36, py - s * .38), (px, py - s * .2)], fill=(250, 250, 250))
+    return img
+
+
+def natural_look(world, k, seed=2):
+    """Class grid -> full-size class map with organic instead of blocky borders."""
+    W, H = world.W, world.H
+    a = (noise(H, W, 50, seed) - .5) * 2.6 + (np.arange(H)[:, None] + .5) * world.h / H
+    b = (noise(H, W, 50, seed + 1) - .5) * 2.6 + (np.arange(W)[None, :] + .5) * world.w / W
+    y, x = np.clip(a, 0, world.h - 1).astype(int), np.clip(b, 0, world.w - 1).astype(int)
+    out = k[y, x]
+    fill = k.copy()                      # shoreline pixels borrow from the nearest land cell
+    for _ in range(6):
+        for dy, dx in NB8:
+            n = shift(fill, dy, dx, world.wrap, -1)
+            fill = np.where(fill < 0, n, fill)
+    return np.where(out < 0, fill[y, x], out)
+
+
+BIOMES = [
+    ("Tropical rainforest", (25, 110, 58), "Af"), ("Tropical seasonal forest", (84, 150, 66), "Am"),
+    ("Savanna", (196, 178, 84), "Aw"), ("Desert", (232, 200, 132), "BWh BWk"),
+    ("Steppe and grassland", (188, 190, 116), "BSh BSk"), ("Mediterranean scrub", (150, 146, 78), "Csa Csb Csc"),
+    ("Subtropical forest", (72, 150, 104), "Cfa Cwa"), ("Temperate forest", (58, 122, 82), "Cfb Cfc Cwb Cwc"),
+    ("Mixed continental forest", (112, 140, 82), "Dfa Dfb Dwa Dwb"), ("Dry conifer forest", (120, 122, 92), "Dsa Dsb Dsc Dsd"),
+    ("Taiga", (62, 98, 94), "Dfc Dfd Dwc Dwd"), ("Tundra", (166, 178, 168), "ET"), ("Ice", (236, 242, 246), "EF")]
+BIOME_OF = np.array([next(i for i, b in enumerate(BIOMES) if c in b[2].split()) for c in CODES])
+
+
+def draw_all(world, res, paint):
+    """Pictures for the climate-first mode."""
+    k = natural_look(world, np.where(world.land, res["sim"]["K"], -1))
+    st, fin = res["status"].ravel()[world.flat_hi], res["target"].ravel()[world.flat_hi]
+    k = np.where((st == 1) & (paint < len(CLASSES)) & (paint == fin), paint.astype(int), k)
+    return draw_maps(world, res["sim"], k)
+
+
+def draw_maps(world, sim, k, elev=None, seafloor=None):
+    land = world.land_hi
+    e = heights(world, sim) if elev is None else elev
+    px = float(np.median(world.dy)) * world.h / world.H
+    sh = shade(e, px)[..., None]
+    k = np.where(land, np.maximum(k, 0), 0)
+    def finish(rgb, peaks=False):
+        water = SEA if seafloor is None else SEA + np.maximum(seafloor, 0)[..., None] * [22, 30, 34] \
+            + np.minimum(seafloor, 0)[..., None] * [16, 27, 34]
+        rgb = np.where(land[..., None], rgb, water)
+        im = Image.fromarray(np.uint8(np.clip(rgb, 0, 255)))
+        return draw_peaks(im, world, sim) if peaks else im
+    soft = COLOURS[k] * .82 + 40
+    imgs = {
+        "biomes": finish(np.array([b[1] for b in BIOMES])[BIOME_OF[k]] * (.3 + .7 * sh)),
+        "climate": finish(soft * (.35 + .65 * sh), True),
+        "terrain": finish(ramp(e, GROUND) * sh),
+        "rain": finish(ramp(np.where(land, upscale(sim["P"].sum(0), world.W, world.H, Image.Resampling.BILINEAR), 0), RAIN)),
+        "temp": finish(ramp(upscale(sim["T"].mean(0), world.W, world.H, Image.Resampling.BILINEAR), TEMP)),
+    }
+    height16 = Image.fromarray(np.uint16(np.round(e / 9000 * 65535)))
+    return imgs, height16, float(e.max())
+
+
+# ===========================================================================
+# 6. TECTONICS
+#    faults in  ->  mountains, plateaus, rifts, trenches and new islands out
+# ===========================================================================
+# A fault: {"type": converge|diverge|transform, "side": 1|-1, "speed": cm/yr, "age": see AGES,
+#           "pts": [{"x","y","hx","hy"}...]}   x, y as a fraction of the map; hx/hy = curve handle or None.
+# "side" is the plate that rides on top: +1 = the right-hand side when travelling along the line.
+AGES = {"active": 1.0, "recent": .72, "old": .42, "ancient": .24}
+ARC_OFFSET = 170.      # km from the trench to the volcanoes, typical for Earth
+
+
+def curve(f, n=24):
+    """Sample a fault's Bézier curve -> (m, 2) points as map fractions."""
+    p = np.array([[q["x"], q["y"]] for q in f["pts"]], float)
+    k = len(p)
+    if k < 2:
+        return p
+    hs = np.empty_like(p)
+    for i, q in enumerate(f["pts"]):
+        if q.get("hx") is not None and q.get("hy") is not None:
+            hs[i] = q["hx"], q["hy"]
+        elif i == 0:
+            hs[i] = (p[1] - p[0]) / 3
+        elif i == k - 1:
+            hs[i] = (p[-1] - p[-2]) / 3
+        else:
+            hs[i] = (p[i + 1] - p[i - 1]) / 6
+    t = np.linspace(0, 1, n, endpoint=False)[:, None]
+    out = [(1 - t) ** 3 * p[i] + 3 * (1 - t) ** 2 * t * (p[i] + hs[i]) + 3 * (1 - t) * t ** 2 * (p[i + 1] - hs[i + 1])
+           + t ** 3 * p[i + 1] for i in range(k - 1)]
+    return np.concatenate(out + [p[-1:]])
+
+
+def smooth1(a, n):
+    if len(a) < 3 or n < 1:
+        return a
+    k = np.ones(2 * n + 1) / (2 * n + 1)
+    return np.convolve(np.pad(a, n, mode="edge"), k, "valid")
+
+
+def step(x):
+    return 1 / (1 + np.exp(-np.clip(x, -40, 40)))
+
+
+class Tectonics:
+    def __init__(self, world):
+        w = self.w = world
+        self.kmx = w.lon_span * 111.2                # map width in km at the equator
+        self.gw = min(w.W, 420)
+        self.gh = max(4, round(w.H * self.gw / w.W))
+        self.glat = w.row_lat((np.arange(self.gh) + .5) / self.gh)
+        self.px_km = self.kmx * max(.2, math.cos(math.radians(float(np.mean(np.abs(w.lat)))))) / w.W
+
+    def to_km(self, xy):
+        """x in km at the equator, y in km from the equator, plus latitude."""
+        lat = np.clip(self.w.row_lat(xy[:, 1]), -89.9, 89.9)
+        return xy[:, 0] * self.kmx, -lat * 111.2, lat
+
+    def line(self, f):
+        """Evenly spaced samples along a fault with length, direction and what lies on each side."""
+        xy = curve(f)
+        if len(xy) < 2:
+            return None
+        X, Y, lat = self.to_km(xy)
+        c = np.cos(np.radians((lat[1:] + lat[:-1]) / 2))
+        d = np.hypot(np.diff(X) * c, np.diff(Y))
+        s = np.concatenate([[0], np.cumsum(d)])
+        if s[-1] < 1:
+            return None
+        n = int(np.clip(s[-1] / max(self.px_km * 1.5, 8), 12, 420))
+        at = np.linspace(0, s[-1], n)
+        xy = np.stack([np.interp(at, s, xy[:, i]) for i in (0, 1)], 1)
+        X, Y, lat = self.to_km(xy)
+        c = np.cos(np.radians(lat))
+        tx, ty = np.gradient(X) * c, np.gradient(Y)
+        m = np.maximum(np.hypot(tx, ty), 1e-9)
+        tx, ty = tx / m, ty / m
+        nx, ny = -ty * f["side"], tx * f["side"]      # towards the plate on top
+        over, under = (self.probe(X, Y, c, nx * q, ny * q, n) for q in (1, -1))
+        return {"xy": xy, "X": X, "Y": Y, "c": c, "tx": tx, "ty": ty, "nx": nx, "ny": ny, "s": at, "len": s[-1],
+                "over": over, "under": under}
+
+    def probe(self, X, Y, c, nx, ny, n):
+        """Share of land within a few hundred km on one side of the line (small islands barely count)."""
+        w = self.w
+        got = []
+        for d in (70, 140, 230, 330, 440):
+            fx = (X + nx * d / np.maximum(c, .1)) / self.kmx
+            lat = -(Y + ny * d) / 111.2
+            row = np.interp(-lat, -self.w.row_lat(np.linspace(0, 1, 400)), np.linspace(0, 1, 400))
+            col = fx * w.W
+            inside = np.abs(lat) < 90
+            if w.wrap:
+                col = col % w.W
+            else:
+                inside &= (col >= 0) & (col < w.W)
+            v = self.big[np.clip((row * w.H).astype(int), 0, w.H - 1), np.clip(col.astype(int), 0, w.W - 1)]
+            got.append(np.where(inside, v, 0.))
+        v = smooth1(np.mean(got, 0), max(1, n // 40))
+        return np.clip((v - .3) / .4, 0, 1)
+
+    def field(self, L, reach):
+        """Signed distance (km, + on the overriding side) and nearest sample for the working grid."""
+        gh, gw = self.gh, self.gw
+        dist = np.full((gh, gw), 1e6)
+        near = np.zeros((gh, gw), int)
+        ylo, yhi = L["Y"].min() - reach, L["Y"].max() + reach
+        gy = -self.glat * 111.2
+        gx = (np.arange(gw) + .5) / gw * self.kmx
+        cr = np.maximum(np.cos(np.radians(self.glat)), .03)
+        rows = np.nonzero((gy >= ylo) & (gy <= yhi))[0]
+        full = self.kmx
+        for r in rows:
+            ex = gx[:, None] - L["X"][None, :]
+            if self.w.wrap:
+                ex = (ex + full / 2) % full - full / 2
+            ex = ex * np.sqrt(cr[r] * L["c"])[None, :]
+            d2 = ex ** 2 + (gy[r] - L["Y"])[None, :] ** 2
+            j = d2.argmin(1)
+            near[r] = j
+            i = np.arange(gw)
+            dx, dy = ex[i, j], gy[r] - L["Y"][j]
+            sgn = np.where(dx * L["nx"][j] + dy * L["ny"][j] >= 0, 1., -1.)
+            dist[r] = sgn * np.sqrt(d2[i, j])
+            past = np.abs(dx * L["tx"][j] + dy * L["ty"][j]) * ((j == 0) | (j == len(L["X"]) - 1))
+            self.past[r] = past
+        return dist, near
+
+    def run(self, faults, islands=True, seed=1):
+        w = self.w
+        W, H, gw, gh = w.W, w.H, self.gw, self.gh
+        land = w.land_hi
+        # Crust map: only sizeable land counts as continent when deciding what a boundary does.
+        lab, n = label(w.land, w.wrap)
+        km2 = (w.dx * w.dy)[:, None] * np.ones((1, w.w))
+        size = np.bincount(lab.ravel(), km2.ravel(), n + 1)
+        total = size[1:].sum()
+        big = (size > min(6e5, .25 * total)) & (np.arange(n + 1) > 0)
+        near_big = big[lab]
+        for dy, dx in NB8:
+            near_big = near_big | shift(big[lab], dy, dx, w.wrap, False)
+        self.big = land & near_big.ravel()[w.flat_hi]
+        lines = [self.line(f) for f in faults]
+        ends = [(L["xy"][e], i) for i, L in enumerate(lines) if L for e in (0, -1)]
+        cells = lambda km: float(np.clip(self.kmx / km, 3, gw / 2.5))
+        n_long = (noise(gh, gw, cells(520), seed + 11, 2) - .5) * 2.6
+        n_mid = (noise(gh, gw, cells(210), seed + 12, 3) - .5) * 2.8
+        up = np.zeros((gh, gw))          # raised ground on land
+        isl = np.full((gh, gw), -1e4)    # would-be islands (above 0 = dry land)
+        sea = np.zeros((gh, gw))         # sea-floor relief, for the picture
+        rough = np.zeros((gh, gw))
+        wide = max(1., self.px_km * w.W / gw / 45)     # keep features visible on world maps
+        info = []
+        for i, (f, L) in enumerate(zip(faults, lines)):
+            if L is None:
+                info.append(None)
+                continue
+            v, age = float(np.clip(f["speed"], 1, 12)), AGES.get(f["age"], 1.)
+            worn = 1 + .9 * (1 - age)
+            self.past = np.zeros((gh, gw))
+            d, j = self.field(L, 1500)
+            # Ranges fade towards a loose end, but not where faults join or leave the map.
+            amp = np.ones(len(L["s"]))
+            for e, dd in ((0, L["s"]), (-1, L["len"] - L["s"])):
+                x, y = L["xy"][e]
+                joined = any(k != i and abs((x - q[0] + .5) % 1 - .5) < .02 and abs(y - q[1]) < .03 for q, k in ends)
+                if not joined and .01 < y < .99 and (w.wrap or .01 < x < .99):
+                    amp = amp * (.3 + .7 * np.clip(dd / min(350, L["len"] * .3), 0, 1))
+            A = amp[j] * np.exp(-(self.past / 110) ** 2) * (np.abs(d) < 1450)
+            A = A * np.clip(1 + .22 * n_long, .5, 1.4)
+            o, u = L["over"][j], L["under"][j]
+            peaks = {}
+            if f["type"] == "converge":
+                # Continent against continent: a high range with a plateau behind it.
+                pk = min(8200, 2900 + 560 * v) * age
+                span = 260 + 95 * v
+                body = np.exp(-((d - 70) / (125 * worn)) ** 2)
+                table = .60 * step((d - 20) / 45) * step((span - d) / 80) * np.clip((v - 1.5) / 3, 0, 1) * (age > .5)
+                up = np.maximum(up, np.minimum(pk * A * np.maximum(body, table), pk * 1.08) * o * u)
+                peaks["collision"] = (pk, float((L["over"] * L["under"]).mean()))
+                # Ocean floor under a continent: a volcanic range set back from the trench.
+                pk2 = min(6600, 2100 + 480 * v) * age
+                for s, on, off in ((d, o, 1 - u), (-d, u, 1 - o)):
+                    rng = np.exp(-((s - ARC_OFFSET) / (88 * worn * wide ** .4)) ** 2)
+                    back = .62 * np.exp(-((s - ARC_OFFSET - 210) / 130) ** 2) * np.clip((v - 5) / 4, 0, 1)
+                    up = np.maximum(up, np.minimum(pk2 * A * np.maximum(rng, back) * np.clip(1 + .16 * n_mid, .6, 1.4), pk2 * 1.08) * on * off)
+                    sea = np.minimum(sea, -A * on * off * np.exp(-((s + 10) / (45 * wide)) ** 2))
+                peaks["andes"] = (pk2, float((L["over"] * (1 - L["under"]) + L["under"] * (1 - L["over"])).mean()))
+                # Ocean floor under ocean floor: an arc of volcanic islands.
+                arc = (1 - o) * (1 - u)
+                rng = np.exp(-((d - ARC_OFFSET) / (48 * wide)) ** 2)
+                top = (1500 + 330 * v) * age * A * arc * rng
+                isl = np.maximum(isl, top * (1 + .95 * n_mid + .35 * n_long) - 2350)
+                up = np.maximum(up, pk2 * .5 * A * arc * np.exp(-((d - ARC_OFFSET) / (80 * wide ** .5)) ** 2))
+                sea = np.minimum(sea, -A * arc * np.exp(-(d / (45 * wide)) ** 2))
+                peaks["arc"] = (pk2 * .5, float(((1 - L["over"]) * (1 - L["under"])).mean()))
+                rough = np.maximum(rough, A * age * (np.abs(d) < 700))
+            elif f["type"] == "diverge":
+                on = np.minimum(1, o + u)
+                sh = (850 + 210 * v) * age
+                a = np.abs(d)
+                shoulders = np.exp(-((a - 95 * wide ** .5) / (62 * wide ** .5)) ** 2)
+                dome = .55 * np.exp(-(a / 260) ** 2)
+                up = np.maximum(up, sh * A * on * np.maximum(shoulders, dome) * (1 + .5 * np.maximum(n_mid, 0)))
+                oc = (1 - o) * (1 - u)
+                sea = np.maximum(sea, A * oc * np.exp(-(a / (120 * wide)) ** 2))
+                isl = np.maximum(isl, 3300 * age * A * oc * np.exp(-(a / (75 * wide)) ** 2) * np.clip(n_mid + .5 * n_long, 0, 1.3) - 2900)
+                peaks["rift"] = (sh, float(np.minimum(1, L["over"] + L["under"]).mean()))
+                rough = np.maximum(rough, .6 * A * age * (a < 350))
+            else:
+                on = np.maximum(o, u)
+                hgt = (700 + 130 * v) * age
+                bits = np.clip(.45 + .75 * n_mid, 0, 1.5)
+                up = np.maximum(up, hgt * A * on * bits * np.exp(-(np.abs(d) / (62 * wide ** .5)) ** 2))
+                peaks["slip"] = (hgt * 1.2, float(np.maximum(L["over"], L["under"]).mean()))
+                rough = np.maximum(rough, .7 * A * age * (np.abs(d) < 250))
+            info.append({"peaks": peaks, "len": L["len"], "d": d})
+        # Hide the spacing of the line samples on detailed maps.
+        gap = max([L["s"][1] - L["s"][0] for L in lines if L], default=0) / (self.px_km * W / gw)
+        if gap > 1.2:
+            up, isl = blur(up, min(gap * .8, 8)), blur(isl, min(gap * .5, 4))
+        big_up = lambda a: upscale(a, W, H, Image.Resampling.BICUBIC)
+        # Bend everything slightly so that nothing runs ruler-straight.
+        amt = min(38 / self.px_km, W * .02)
+        yy = np.clip(np.arange(H)[:, None] + (noise(H, W, cells(420), seed + 1) - .5) * 3 * amt, 0, H - 1).astype(int)
+        xx = np.arange(W)[None, :] + (noise(H, W, cells(420), seed + 2) - .5) * 3 * amt
+        xx = (xx % W if w.wrap else np.clip(xx, 0, W - 1)).astype(int)
+        up, isl, sea, rough = (big_up(a)[yy, xx] for a in (up, isl, sea, rough))
+        new = np.zeros((H, W), bool)
+        if islands:
+            fine = (noise(H, W, min(W / 5, self.kmx / 60), seed + 3, 3) - .5) * 700
+            new = (isl + fine > 0) & (isl > -900) & ~land
+        land2 = land | new
+        # Peaks and valleys. Old ranges are smoother.
+        ncell = float(np.clip(self.kmx / 130, 8, W / 7))
+        crest = 1.1 * np.exp(-np.abs(noise(H, W, ncell, seed + 5, 5) - .5) * 5.5)
+        r = .25 + .45 * np.clip(rough, 0, 1)
+        e = np.maximum(up, 0) * (1 - r + r * (.35 + .8 * crest))
+        e = np.where(new, np.maximum(e, np.clip(isl * .8, 0, 2500) + 80), e)
+        return {"land": land2, "new": new, "elev": np.where(land2, np.clip(e, 0, 8700), 0), "sea": sea, "info": info}
+
+
+def terrain_cells(world, elev, share=.75):
+    """Full-size elevation -> average ground and crest height per climate cell."""
+    n = world.h * world.w
+    on = world.land_hi.ravel()
+    idx, e = world.flat_hi.ravel()[on], elev.ravel()[on]
+    cnt = np.maximum(np.bincount(idx, minlength=n), 1)
+    mean = np.bincount(idx, e, n) / cnt
+    top = np.zeros(n)
+    np.maximum.at(top, idx, e)
+    high = (share * mean).reshape(world.h, world.w)
+    top = (.8 * top + .2 * mean).reshape(world.h, world.w)
+    return high * world.land, np.maximum(top - high, 0) * world.land
+
+
+# Simplified versions of Earth's main plate boundaries, for the sample map and for testing.
+def _ll(kind, side, speed, age, pts, note):
+    return {"type": kind, "side": side, "speed": speed, "age": age, "note": note,
+            "pts": [{"x": (x + 180) / 360, "y": (90 - y) / 180, "hx": None, "hy": None} for x, y in pts]}
+
+
+def earth_faults():
+    return [
+        _ll("converge", 1, 7, "active", [(-82,1),(-82,-6),(-76,-16),(-72,-20),(-72.5,-30),(-75,-40),(-76,-46)][::-1], "Peru-Chile trench: the Andes"),
+        _ll("converge", 1, 5, "active", [(-106,19),(-99,15.5),(-92,13),(-86,9)][::-1], "Middle America trench"),
+        _ll("converge", 1, 4, "active", [(-125,40),(-126.5,48),(-131,51)], "Cascadia"),
+        _ll("transform", 1, 5, "active", [(-125,40),(-121,35.5),(-115,32),(-109,24)], "San Andreas fault"),
+        _ll("converge", -1, 6, "active", [(-142,59),(-151,56),(-162,53),(-178,50.5)][::-1], "Alaska-Aleutian trench"),
+        _ll("converge", 1, 3, "old", [(-117,55),(-112,47),(-107,40),(-105,33)], "Rocky Mountains, no longer growing"),
+        _ll("converge", 1, 2, "ancient", [(-85,34),(-79,39),(-71,45)], "Appalachians, worn down"),
+        _ll("converge", -1, 5, "active", [(68,29),(73,34),(80,29.5),(88,27),(96,27.5)], "Himalaya: India pushing into Asia"),
+        _ll("converge", 1, 2.5, "active", [(44,37),(50,32),(57,27)][::-1], "Zagros"),
+        _ll("converge", 1, 2, "active", [(5,43),(8,45),(14,46),(17,48)], "Alps"),
+        _ll("converge", -1, 8, "active", [(163,54),(156,48),(147,42),(144,36),(141,28),(147,14)][::-1], "Kuril-Japan trench"),
+        _ll("converge", 1, 7, "active", [(127,14),(127,8),(128,2)], "Philippine trench"),
+        _ll("converge", 1, 6, "active", [(92,14),(94,4),(100,-4),(105,-9),(115,-11),(122,-10)][::-1], "Sunda trench"),
+        _ll("converge", -1, 7, "active", [(133,-1),(141,-3),(148,-7),(154,-8),(162,-11)][::-1], "New Guinea highlands"),
+        _ll("converge", 1, 4, "active", [(166,-47),(170,-43),(175,-41),(179,-37),(-175+360,-22)][::-1], "New Zealand and Tonga"),
+        _ll("diverge", 1, 2, "active", [(41,12),(38,8),(36,2),(35,-4),(35,-12)], "East African rift"),
+        _ll("diverge", 1, 2, "active", [(-10,72),(-18,65),(-32,57),(-30,45),(-38,33),(-45,22),(-40,10),(-25,0),(-13,-12),(-13,-30),(-14,-45),(-2,-54)], "Mid-Atlantic ridge"),
+        _ll("diverge", 1, 9, "active", [(-108,20),(-104,8),(-106,-10),(-113,-28),(-112,-42),(-125,-55)], "East Pacific rise"),
+        _ll("converge", 1, 2, "ancient", [(60,52),(60,60),(65,67)], "Ural mountains, worn down"),
+        _ll("converge", -1, 2, "ancient", [(6,60),(12,65),(18,69)], "Scandinavian mountains"),
+        _ll("converge", -1, 2, "ancient", [(150,-37),(152,-30),(147,-20)], "Great Dividing Range"),
+        _ll("converge", 1, 2.5, "active", [(-9,33),(0,35.5),(9,37)], "Atlas mountains"),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Suggesting faults from nothing but the coastlines
+# ---------------------------------------------------------------------------
+def _simplify(px, py, km, wanted, wrap_w=None):
+    """Smooth a jagged path and keep a few well-spaced points for the editor."""
+    n = len(px)
+    k = max(1, n // 14)
+    sx, sy = smooth1(np.asarray(px, float), k), smooth1(np.asarray(py, float), k)
+    sx[0], sy[0], sx[-1], sy[-1] = px[0], py[0], px[-1], py[-1]
+    s = np.concatenate([[0], np.cumsum(np.hypot(np.diff(sx), np.diff(sy)))])
+    m = int(np.clip(round(km / wanted) + 1, 2, 9))
+    at = np.linspace(0, s[-1], m)
+    return np.interp(at, s, sx), np.interp(at, s, sy)
+
+
+def _fault(kind, side, speed, age, xs, ys, note):
+    return {"type": kind, "side": int(side), "speed": round(float(speed), 1), "age": age, "note": note,
+            "pts": [{"x": round(float(x), 5), "y": round(float(y), 5), "hx": None, "hy": None} for x, y in zip(xs, ys)]}
+
+
+def suggest(world, seed=0):
+    """Plausible faults for this coastline. Different seeds give different, equally valid histories."""
+    width = float((world.dx * world.w).max())
+    height = float((world.dy).sum())
+    if max(width, height) < 7500:
+        return suggest_small(world, seed, width, height)
+    return suggest_plates(world, seed)
+
+
+def suggest_small(world, seed, width, height):
+    """Island-sized maps lie on one or two plates, so read the shape of the land itself."""
+    rng = np.random.default_rng(seed + 100)
+    w = world
+    ys, xs = np.nonzero(w.land)
+    X = (xs + .5) * np.median(w.dx)
+    Y = (ys + .5) * np.median(w.dy)
+    c = np.array([X.mean(), Y.mean()])
+    P = np.stack([X, Y], 1) - c
+    val, vec = np.linalg.eigh(np.cov(P.T) + np.eye(2))
+    ax = vec[:, 1]                                       # long axis of the land
+    nr = np.array([-ax[1], ax[0]])
+    u, v = P @ ax, P @ nr
+    half = max(abs(u).max(), 1.)
+    knots = np.linspace(-1.12, 1.12, 6) * half
+    mid = np.array([np.average(v, weights=np.exp(-((u - k) / (.35 * half)) ** 2) + 1e-6) for k in knots])
+    spread = np.array([math.sqrt(np.average((v - m) ** 2, weights=np.exp(-((u - k) / (.35 * half)) ** 2) + 1e-6))
+                       for k, m in zip(knots, mid)])
+    wob = rng.normal(0, .05 * half, 6)
+    span = np.array([np.median(w.dx) * w.w, np.median(w.dy) * w.h])
+    def path(off):
+        q = c + knots[:, None] * ax + (mid + wob + off)[:, None] * nr
+        return q[:, 0] / span[0], q[:, 1] / span[1]
+    out, k = [], seed % 4
+    if k in (0, 1):
+        s = 1 if k == 0 else -1
+        # The volcanic line should run through the land, so the trench lies one arc-offset away.
+        # On a wide island it stays off the coast and the range rises inland.
+        gap = np.maximum(ARC_OFFSET * .9, 2.05 * np.maximum(spread, spread.mean()) + 25) + rng.uniform(-10, 20)
+        x, y = path(-s * gap)
+        side = s                                        # nr is the right-hand side of travel along ax
+        out.append(_fault("converge", side, rng.uniform(5, 8), "active", x, y,
+                          "Sea floor sinking under the island, which raises a line of volcanoes."))
+    elif k == 2:
+        x, y = path(0)
+        out.append(_fault("diverge", 1, rng.uniform(2, 4), "active", x, y,
+                          "The land is splitting along its long axis, like Iceland."))
+    else:
+        x, y = path(-.15 * spread.mean())
+        out.append(_fault("converge", 1, rng.uniform(3, 5), "old", x, y,
+                          "An old collision along the spine of the land, like New Guinea."))
+        a = rng.uniform(.9, 1.25)
+        d = ax * math.cos(a) + nr * math.sin(a)
+        t = np.linspace(-1, 1, 4) * half * .8
+        q = c + ax * rng.uniform(-.3, .3) * half + t[:, None] * d + rng.normal(0, .03 * half, (4, 2))
+        out.append(_fault("transform", 1, rng.uniform(2, 5), "active", q[:, 0] / span[0], q[:, 1] / span[1],
+                          "A slip fault cutting across the land."))
+    return out
+
+
+def suggest_plates(world, seed):
+    """Grow plates over the globe so that they meet where coastlines hint at a boundary."""
+    import heapq
+    rng = np.random.default_rng(seed + 7)
+    w = world
+    h, W = w.h, w.w
+    dy, dx = w.dy, w.dx
+    area = (dx * dy)[:, None] * np.ones((1, W))
+    lab, n = label(w.land, w.wrap)
+    size = np.bincount(lab.ravel(), area.ravel(), n + 1)
+    order = [i for i in np.argsort(-size) if i > 0]
+    total_land = size[1:].sum()
+    cont = [i for i in order if size[i] > min(2.5e6, .3 * total_land)][:9]
+    small = w.land & ~np.isin(lab, cont) & (size[lab] < 1.2e6)
+
+    # Clue 1: strings of small islands.
+    chain = blur(small.astype(float), 2.2)
+    chain = np.clip(chain / max(chain.max(), 1e-6) * 1.6, 0, 1) if small.sum() >= 3 else chain * 0
+    # Clue 2: long narrow seas between land masses.
+    big = 1e5
+    def look(ddy, ddx):
+        d = np.where(w.land, 0, big)
+        run = np.hypot(ddy * dy, ddx * dx)[:, None]
+        for _ in range(int(min(60, 1600 / max(np.median(run), 1) + 2))):
+            d = np.where(w.land, 0, np.minimum(d, shift(d, ddy, ddx, w.wrap, big) + run))
+        return d
+    pairs = [look(a, b) + look(-a, -b) for a, b in ((0, 1), (1, 0), (1, 1), (1, -1))]
+    gap = np.min(pairs, 0)
+    narrow = np.where(w.land, 0, np.clip((1700 - gap) / 900, 0, 1))
+    # Clue 3: each continent usually has one active coast; the others are quiet.
+    active = np.zeros((h, W))
+    face = {}
+    yy, xx = np.mgrid[:h, :W]
+    offshore = blur(w.land.astype(float), 1.6)
+    band = np.where(~w.land, np.exp(-((offshore - .16) / .13) ** 2), 0) * (offshore > .02)
+    for c in cont:
+        m = lab == c
+        cy = (yy[m] * area[m]).sum() / area[m].sum()
+        ang = np.angle(np.exp(2j * np.pi * xx[m] / W).mean()) / (2 * np.pi) * W % W if w.wrap else xx[m].mean()
+        best = None
+        ex = (xx - ang + W / 2) % W - W / 2 if w.wrap else xx - ang
+        th = np.arctan2((cy - yy) * np.median(dy), ex * dx[:, None])
+        reach = blur(m.astype(float), 3) > .02
+        for t in rng.uniform(-np.pi, np.pi, 6):
+            fit = np.clip(np.cos(th - t), 0, 1) ** 1.5 * reach
+            score = 2.5 * (fit * chain).sum() / max(fit.sum(), 1) + rng.uniform(0, .25)
+            if best is None or score > best[0]:
+                best = (score, t, fit)
+        face[c] = (best[1], cy, ang)
+        active = np.maximum(active, best[2] * band)
+
+    # Seeds: one or two per continent, the rest spread over the open ocean.
+    seeds = []
+    def far_point(mask, others):
+        ys, xs = np.nonzero(mask)
+        if len(ys) > 1500:
+            k = rng.choice(len(ys), 1500, False)
+            ys, xs = ys[k], xs[k]
+        d = np.full(len(ys), 9e3)
+        for sy, sx in others:
+            e = np.abs(xs - sx)
+            e = np.minimum(e, W - e) if w.wrap else e
+            d = np.minimum(d, np.hypot(e * (dx[ys] + dx[sy]) / 2, (w.lat[ys] - w.lat[sy]) * 111))
+        i = (d * rng.uniform(.75, 1, len(d))).argmax()
+        return int(ys[i]), int(xs[i])
+    for c in cont:
+        inner = (lab == c) & (w.dist > .55 * w.dist[lab == c].max())
+        seeds.append(far_point(inner, []))
+        if size[c] > 2.4e7:
+            seeds.append(far_point((lab == c) & (w.dist > .25 * w.dist[lab == c].max()), seeds))
+    want = int(np.clip(round(area.sum() / 4.2e7), 3, 13))
+    while len(seeds) < want:
+        seeds.append(far_point(~w.land, seeds))
+
+    rough = noise(h, W, 9, seed + 3, 3)
+    cost = .55 + 1.3 * np.clip((rough - .5) * 3 + .5, 0, 1) + 7 * chain + 6 * active + 6 * narrow + .9 * w.land
+    plate = np.full((h, W), -1)
+    done = np.full((h, W), np.inf)
+    heap = [(0., y, x, i) for i, (y, x) in enumerate(seeds)]
+    heapq.heapify(heap)
+    C, DX, DY = cost.tolist(), dx.tolist(), dy.tolist()
+    while heap:
+        d, y, x, i = heapq.heappop(heap)
+        if plate[y, x] >= 0:
+            continue
+        plate[y, x] = i
+        for ay, ax in NB8:
+            ny, nx = y + ay, x + ax
+            if not 0 <= ny < h:
+                continue
+            if w.wrap:
+                nx %= W
+            elif not 0 <= nx < W:
+                continue
+            if plate[ny, nx] < 0:
+                nd = d + math.hypot(ay * DY[ny], ax * DX[ny]) * C[ny][nx]
+                if nd < done[ny, nx]:
+                    done[ny, nx] = nd
+                    heapq.heappush(heap, (nd, ny, nx, i))
+
+    chains = _trace(plate, w.wrap)
+    parts = []
+    for path in chains:
+        km = sum(math.hypot((b[1] - a[1]) * dx[min(a[0], h - 1)], (b[0] - a[0]) * dy[min(a[0], h - 1)])
+                 for a, b in zip(path, path[1:]))
+        if km < 900:
+            continue
+        cut = max(1, round(km / 6500))
+        for q in range(cut):
+            seg = path[q * (len(path) - 1) // cut:(q + 1) * (len(path) - 1) // cut + 1]
+            if len(seg) > 2:
+                parts.append((seg, km / cut))
+    feats = []
+    for seg, km in parts:
+        a = np.array(seg, float)
+        t = a[-1] - a[0]
+        r = int(np.clip(a[:, 0].mean(), 0, h - 1))
+        tx, ty = t[1] * dx[r], t[0] * dy[r]
+        m = max(math.hypot(tx, ty), 1e-6)
+        nx, ny = -ty / m, tx / m                       # right-hand side
+        votes = {}
+        hit = np.zeros(6)
+        L = R = 0.
+        for y, x in seg[1:-1] if len(seg) > 2 else seg:
+            for s in (1, -1):
+                for off in (.8, 2.2):
+                    py = int(np.clip(y + s * ny * off - .5 + .5, 0, h - 1))
+                    px = int(x + s * nx * off)
+                    px = px % W if w.wrap else min(max(px, 0), W - 1)
+                    votes.setdefault(s, []).append(plate[py, px])
+                    if s == 1: R += w.land[py, px]
+                    else: L += w.land[py, px]
+            py, px = min(int(y), h - 1), int(x) % W if w.wrap else min(int(x), W - 1)
+            hit += [chain[py, px], active[py, px], narrow[py, px], w.land[py, px], 1, 0]
+        hit = hit / max(hit[4], 1)
+        k = 2 * max(1, len(seg) - 2)
+        a_, b_ = (max(set(votes[s]), key=votes[s].count) for s in (1, -1))
+        feats.append({"seg": seg, "km": km, "n": (nx, ny), "right": a_, "left": b_, "hit": hit, "R": R / k, "L": L / k})
+
+    # Try many sets of plate motions and keep the one that explains the clues best.
+    best = None
+    for _ in range(300):
+        vel = rng.normal(0, 3.2, (len(seeds), 2))
+        sc = 0.
+        for f in feats:
+            rel = vel[f["right"]] - vel[f["left"]]
+            open_ = rel @ np.array(f["n"])                 # > 0: moving apart
+            c_, a_, n_, l_ = f["hit"][:4]
+            shut = np.tanh(-open_ / 3)
+            sea = 1 - max(f["L"], f["R"])
+            sc += f["km"] / 5000 * (1.8 * c_ * shut + 1.5 * a_ * shut - 1.0 * n_ * (1 - c_) * shut
+                                    + .5 * l_ * shut - .7 * sea * (1 - c_) * (1 - a_) * shut)
+        if best is None or sc > best[0]:
+            best = (sc, vel)
+    vel = best[1]
+    out = []
+    for f in feats:
+        rel = vel[f["right"]] - vel[f["left"]]
+        open_ = float(rel @ np.array(f["n"]))
+        along = abs(float(rel @ np.array([f["n"][1], -f["n"][0]])))
+        kind = "transform" if abs(open_) < .45 * along else "diverge" if open_ > 0 else "converge"
+        c_, a_, n_, l_ = f["hit"][:4]
+        L, R = f["L"], f["R"]
+        side = 1 if R > L + .12 else -1 if L > R + .12 else (1 if rng.random() < .5 else -1)
+        if kind == "converge":
+            note = "Follows a string of islands, typical of a volcanic arc." if c_ > .3 else                 "Two land masses pushing together." if min(L, R) > .35 or l_ > .6 else                 "Sea floor sinking under this coast." if max(L, R) > .2 else "Sea floor sinking in open ocean. Makes new islands."
+        elif kind == "diverge":
+            note = "Runs along a narrow sea that may be opening." if n_ > .35 else "Land splitting apart." if l_ > .5 else                 "Mid-ocean ridge where plates move apart."
+        else:
+            note = "Plates sliding past each other" + (" through land." if l_ > .4 else " under the sea.")
+        a = np.array(f["seg"], float)
+        xs, ys = _simplify(a[:, 1] / W, a[:, 0] / h, f["km"], 1500)
+        out.append(_fault(kind, side, np.clip(math.hypot(*rel), 1.5, 10), "active", xs, ys, note))
+
+    # Large continents usually carry the worn-down scar of an older collision on their quiet side.
+    for c in cont[:4]:
+        if size[c] < 7e6 or abs(np.interp(face[c][1], np.arange(h), w.lat)) > 65:
+            continue
+        t, cy, cx = face[c]
+        t = t + np.pi + rng.uniform(-.5, .5)
+        m = (lab == c) & (w.dist > 250)
+        ex = (xx - cx + W / 2) % W - W / 2 if w.wrap else xx - cx
+        X, Y = ex * dx[:, None], (cy - yy) * np.median(dy)
+        along, out_ = -X * np.sin(t) + Y * np.cos(t), X * np.cos(t) + Y * np.sin(t)
+        if m.sum() < 20:
+            continue
+        lim = np.percentile(np.abs(along[m]), 60)
+        pts = []
+        for q in np.linspace(-.8, .8, 5) * lim:
+            near = m & (np.abs(along - q) < .25 * lim)
+            if near.any():
+                i = np.where(near, out_, -1e9).argmax()
+                pts.append((q, out_.ravel()[i]))
+        if len(pts) < 3:
+            continue
+        q, r = np.array(pts).T
+        r = smooth1(smooth1(r, 1), 1) - 250
+        bend = np.hypot(np.diff(q), np.diff(r)).sum()
+        if bend < 900 or math.hypot(q[-1] - q[0], r[-1] - r[0]) < .75 * bend:
+            continue
+        X, Y = -q * np.sin(t) + r * np.cos(t), q * np.cos(t) + r * np.sin(t)
+        ry = np.clip(cy - Y / np.median(dy), 0, h - 1)
+        rx = cx + X / np.interp(ry, np.arange(h), dx)
+        good = w.land[ry.astype(int), rx.astype(int) % W if w.wrap else np.clip(rx.astype(int), 0, W - 1)]
+        if good.mean() < .7:
+            continue
+        out.append(_fault("converge", 1 if rng.random() < .5 else -1, rng.uniform(2, 4), "ancient", rx / W, (ry + .5) / h,
+                          "Possible old collision belt, worn down like the Appalachians."))
+    return out
+
+
+def _trace(plate, wrap):
+    """Borders between plates as chains of grid corners (x may run past the seam of a wrapped map)."""
+    h, W = plate.shape
+    links = {}
+    def add(a, b):
+        links.setdefault(a, []).append(b)
+        links.setdefault(b, []).append(a)
+    key = (lambda y, x: (y, x % W)) if wrap else (lambda y, x: (y, x))
+    for y in range(h):
+        for x in range(W if wrap else W - 1):
+            if plate[y, x] != plate[y, (x + 1) % W]:
+                add(key(y, x + 1), key(y + 1, x + 1))
+    for y in range(h - 1):
+        for x in range(W):
+            if plate[y, x] != plate[y + 1, x]:
+                add(key(y + 1, x), key(y + 1, x + 1))
+    used, chains = set(), []
+    def walk(a, b):
+        path = [a, b]
+        used.add(frozenset((a, b)))
+        while len(links[path[-1]]) == 2:
+            p, q = links[path[-1]]
+            nxt = q if p == path[-2] else p
+            e = frozenset((path[-1], nxt))
+            if e in used:
+                break
+            used.add(e)
+            path.append(nxt)
+        return path
+    starts = [k for k in links if len(links[k]) != 2] + list(links)
+    for a in starts:
+        for b in links[a]:
+            if frozenset((a, b)) not in used:
+                chains.append(walk(a, b))
+    out = []
+    for c in chains:
+        x, path = c[0][1], [c[0]]
+        for p, q in zip(c, c[1:]):
+            x += (q[1] - p[1] + W // 2) % W - W // 2 if wrap else q[1] - p[1]
+            path.append((q[0], x))
+        out.append(path)
+    return out
+
+
+# ===========================================================================
+# 7. THE LOCAL APP (runs only on this computer, opens in your browser)
+# ===========================================================================
+import argparse, base64, io, json, sys, threading, traceback, webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+b64 = lambda b: base64.b64encode(b).decode()
+
+
+def png(im):
+    f = io.BytesIO()
+    im.save(f, "PNG")
+    return b64(f.getvalue())
+
+
+def terrain_new(m):
+    """Shrink a full-size mask a little so that counting islands stays quick."""
+    k = max(1, max(m.shape) // 450)
+    h, w = m.shape[0] // k * k, m.shape[1] // k * k
+    return m[:h, :w].reshape(h // k, k, w // k, k).any((1, 3))
+
+
+class App:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.land = self.world = self.solver = None
+        self.step = ""
+
+    def load(self, q):
+        if q.get("sample") == "earth":
+            self.land = rough_earth(1400)
+        elif q.get("land"):
+            W, H = int(q["w"]), int(q["h"])
+            self.land = np.frombuffer(base64.b64decode(q["land"]), np.uint8).reshape(H, W) > 0
+        else:
+            try:
+                im = Image.open(io.BytesIO(base64.b64decode(q["image"])))
+                im.load()
+            except (OSError, SyntaxError, Image.DecompressionBombError):
+                raise ValueError("That file is not a picture I can read. Use PNG or JPG.") from None
+            if im.mode in ("RGBA", "LA", "P"):
+                im = im.convert("RGBA")
+                bg = Image.new("RGBA", im.size, (0, 0, 0, 255))
+                im = Image.alpha_composite(bg, im)
+            im = im.convert("L")
+            s = 1400 / max(im.width, im.height * 1.3)
+            im = im.resize((max(8, round(im.width * s)), max(8, round(im.height * s))),
+                           Image.Resampling.LANCZOS if s < 1 else Image.Resampling.BICUBIC)
+            self.land = np.asarray(im) > 127
+        if q.get("invert"):
+            self.land = ~self.land
+        if not self.land.any():
+            raise ValueError("I found no land. Land must be white (or light) and sea black (or dark).")
+        if self.land.all():
+            raise ValueError("The whole picture counts as land. The sea must be black (or dark).")
+        self.world = self.solver = None
+        H, W = self.land.shape
+        return {"w": W, "h": H, "land": b64(self.land.astype(np.uint8).tobytes())}
+
+    def grid(self, sim):
+        w = self.world
+        pack = lambda a: b64(np.round(a).astype("<i2").tobytes())
+        return {"k": pack(sim["K"]), "tmin": pack(sim["T"].min(0)), "tmax": pack(sim["T"].max(0)),
+                "rain": pack(np.minimum(sim["P"].sum(0), 30000)), "high": pack(sim["high"]), "ridge": pack(sim["ridge"])}
+
+    def make_world(self, q):
+        self.need_map()
+        self.step = "Simulating the climate of your map"
+        w = World(self.land, q["top"], q["bottom"], q["projection"], q["warming"], q["tilt"])
+        high = ridge = None
+        if q.get("mountains"):
+            m = np.frombuffer(base64.b64decode(q["mountains"]), np.uint8).reshape(self.land.shape) * 50.
+            n = np.maximum(np.bincount(w.flat_hi.ravel(), minlength=w.h * w.w), 1)
+            mean = (np.bincount(w.flat_hi.ravel(), m.ravel(), w.h * w.w) / n).reshape(w.h, w.w)
+            top = np.zeros(w.h * w.w)
+            np.maximum.at(top, w.flat_hi.ravel(), m.ravel())
+            if q.get("tectonic"):
+                high, ridge = terrain_cells(w, m)
+            else:
+                high = .4 * mean
+                ridge = np.maximum(top.reshape(w.h, w.w) - high, 0)
+        self.world, self.solver = w, Solver(w, high, ridge)
+        self.step = "Checking which climates can exist where"
+        tier = feasibility(w, self.solver.base)
+        km = float(w.dx[np.argmax(w.dx)] * w.w)
+        return {"gw": w.w, "gh": w.h, "tier": b64(tier.tobytes()), "grid": self.grid(self.solver.base),
+                "lat": [round(float(v), 2) for v in w.row_lat((np.arange(w.H) + .5) / w.H)],
+                "km": round(km), "lonspan": round(w.lon_span, 1)}
+
+    def suggest(self, q):
+        self.need_map()
+        n = int(q.get("seed", 0))
+        if q.get("earth"):
+            if n == 0:
+                return {"faults": earth_faults(), "title": "Earth's real plate boundaries, simplified"}
+            n -= 1
+        self.step = "Reading the coastlines for likely faults"
+        return {"faults": suggest(self.world, n), "title": f"Suggestion {n + 1}"}
+
+    def tectonics(self, q):
+        self.need_map()
+        w, faults = self.world, []
+        for f in q["faults"][:200]:
+            if f["type"] not in ("converge", "diverge", "transform") or len(f["pts"]) < 2:
+                continue
+            faults.append(dict(f, side=1 if f["side"] >= 0 else -1))
+        if not faults:
+            raise ValueError("Draw at least one fault line first, or use a suggestion.")
+        self.step = "Raising mountains along the faults"
+        r = Tectonics(w).run(faults, bool(q.get("islands", True)))
+        n = World(r["land"], w.top, w.bottom, w.projection, w.warming, w.tilt)
+        self.step = "Simulating wind, rain and seasons over the new terrain"
+        high, ridge = terrain_cells(n, r["elev"])
+        sim, flat = n.simulate(high, ridge), n.simulate()
+        self.step = "Drawing the maps"
+        W, H = n.W, n.H
+        base = 30 + (60 + 260 * np.clip(upscale(n.dist, W, H, Image.Resampling.BILINEAR) / 600, 0, 1)) * noise(H, W, 26, 5)
+        elev = np.where(n.land_hi, np.clip(base * np.clip(1 - r["elev"] / 1500, 0, 1) + r["elev"], 5, 8800), 0)
+        k = natural_look(n, np.where(n.land, sim["K"], -1))
+        imgs, h16, top = draw_maps(n, sim, k, elev, r["sea"])
+        cells = (n.dx * n.dy)[:, None] * n.land
+        tot = np.bincount(np.maximum(sim["K"], 0)[n.land], cells[n.land], len(CLASSES))
+        share = tot / tot.sum()
+        world = [{"code": CODES[i], "name": CLASSES[i][1], "colour": "#%02x%02x%02x" % CLASSES[i][2],
+                  "biome": BIOMES[BIOME_OF[i]][0], "share": round(float(share[i]) * 100, 1)}
+                 for i in np.argsort(-share) if share[i] > .001]
+        kept = [i for i, f in enumerate(q["faults"][:200]) if f["type"] in ("converge", "diverge", "transform") and len(f["pts"]) > 1]
+        return {"land": b64(n.land_hi.astype(np.uint8).tobytes()), "images": {a: png(v) for a, v in imgs.items()},
+                "height16": png(h16), "top": round(top), "grid": self.grid(sim), "final": b64(sim["K"].astype("<i2").tobytes()),
+                "mount": b64(np.uint8(np.clip(np.round(r["elev"] / 50), 0, 175)).tobytes()),
+                "islands": label(terrain_new(r["new"]), n.wrap)[1], "world": world,
+                "report": [dict(self.describe_fault(faults[j], r["info"][j], n, sim, flat, elev), index=i) for j, i in enumerate(kept)]}
+
+    def describe_fault(self, f, info, w, sim, flat, elev):
+        if info is None:
+            return {"title": "Too short", "text": ["This line is too short to do anything."]}
+        d = info["d"]
+        yy = np.minimum((np.arange(w.h) + .5) * d.shape[0] / w.h, d.shape[0] - 1).astype(int)
+        xx = np.minimum((np.arange(w.w) + .5) * d.shape[1] / w.w, d.shape[1] - 1).astype(int)
+        near = np.abs(d[yy][:, xx])
+        kind = max(info["peaks"], key=lambda p: info["peaks"][p][1])
+        some = {p: v for p, v in info["peaks"].items() if v[1] > .12}
+        a = np.minimum((np.arange(w.H) + .5) * d.shape[0] / w.H, d.shape[0] - 1).astype(int)
+        b = np.minimum((np.arange(w.W) + .5) * d.shape[1] / w.W, d.shape[1] - 1).astype(int)
+        zone = (np.abs(d[a][:, b]) < 420) & w.land_hi
+        crest = int(round(float(np.percentile(elev[zone], 98)), -2)) if zone.any() else 0
+        names = {"collision": "Continents colliding", "andes": "Sea floor sinking under land", "arc": "Island arc",
+                 "rift": "Land splitting apart", "slip": "Plates sliding past"}
+        title = names[kind] if some else {"diverge": "Mid-ocean ridge", "transform": "Slip fault under the sea"}.get(f["type"], names[kind])
+        if f["age"] in ("old", "ancient"):
+            title += " (long ago)"
+        text = []
+        what = {"collision": "a high range with a plateau behind it" if f["speed"] > 3 and f["age"] in ("active", "recent") else "a broad range",
+                "andes": "a volcanic range set back from the coast", "arc": "volcanic islands",
+                "rift": "a rift valley with raised shoulders", "slip": "short, broken ridges"}
+        if some:
+            text.append("Makes " + " and ".join(what[p] for p in sorted(some, key=lambda p: -some[p][1])[:2])
+                        + (f", with crests around {crest:,} m." if crest > 400 else "."))
+        elif f["type"] == "diverge":
+            text.append("Stays under the sea. It hardly affects the climate.")
+        else:
+            text.append("Runs under the sea and raises no land.")
+        zone = w.land & (near < 1000)
+        a, b = flat["K"], sim["K"]
+        dry = sim["P"].sum(0) / np.maximum(flat["P"].sum(0), 1)
+        high = sim["high"] > 700
+        for cond, say in ((~high & (dry < .8), "Rain shadow"), (~high & (dry > 1.2), "Extra rain"), (high, "Cooler high ground")):
+            m = zone & cond & (a != b)
+            if some and m.sum() >= max(2, .02 * zone.sum()):
+                pair = np.bincount(a[m] * 100 + b[m]).argmax()
+                text.append(f"{say}: {CODES[pair // 100]} becomes {CODES[pair % 100]}.")
+        return {"title": title, "text": text, "km": round(info["len"], -1)}
+
+    def need_map(self):
+        if self.land is None:
+            raise ValueError("Open a map first.")
+
+    def why(self, q):
+        w = self.world
+        y, x = min(int(q["y"] * w.h), w.h - 1), min(int(q["x"] * w.w), w.w - 1)
+        if not w.land[y, x]:
+            return {"why": []}
+        return {"why": self.solver.reasons(y, x, int(q["code"]))}
+
+    def solve(self, q):
+        self.need_map()
+        w = self.world
+        paint = np.frombuffer(base64.b64decode(q["paint"]), np.uint8).reshape(w.H, w.W)
+        on = (paint < len(CLASSES)) & w.land_hi
+        if not on.any():
+            raise ValueError("Paint at least one climate on the land first.")
+        n = w.h * w.w
+        cnt = np.zeros((len(CLASSES), n))
+        np.add.at(cnt, (paint[on], w.flat_hi[on]), 1)
+        landpx = np.maximum(np.bincount(w.flat_hi[w.land_hi], minlength=n), 1)
+        best = cnt.argmax(0)
+        target = np.where(cnt.sum(0) / landpx >= .4, best, -1).reshape(w.h, w.w)
+        if not (target[w.land] >= 0).any():
+            raise ValueError("The painted spots are too small for this map. Use a bigger brush.")
+        def say(s):
+            self.step = s
+        res = self.solver.solve(target, say)
+        self.step = "Drawing the maps"
+        imgs, h16, top = draw_all(w, res, paint)
+        return {"report": res["report"], "images": {k: png(v) for k, v in imgs.items()}, "height16": png(h16),
+                "top": round(top), "grid": self.grid(res["sim"]),
+                "final": b64(res["final"].astype("<i2").tobytes()), "status": b64(res["status"].tobytes())}
+
+
+APP = App()
+PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Köppen World Builder</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--ink:#1d2a33;--mut:#5d6b74;--line:#d5dadb;--bg:#eef0ee;--card:#fff;--sea:#1c344a;--acc:#0b6b62;--bad:#b3261e;--warn:#8a5a00;--ok:#1b6e3c}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:grid;grid-template:auto 1fr/250px 1fr 350px;font:14px/1.45 system-ui,"Segoe UI",sans-serif;color:var(--ink);background:var(--bg)}
+button,select,input{font:inherit;color:inherit}
+button{border:1px solid var(--line);background:#fff;border-radius:6px;padding:6px 11px;cursor:pointer}
+button:hover:not(:disabled){border-color:#8c999f}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+.main{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+header{grid-column:1/4;display:flex;gap:8px;align-items:center;padding:8px 14px;background:var(--card);border-bottom:1px solid var(--line);flex-wrap:wrap}
+header b{font-size:16px;margin-right:10px}
+header .gap{flex:1}
+aside{overflow:auto;padding:12px;background:var(--card)}
+#exp{width:104px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:#fff}
+#left{border-right:1px solid var(--line)}#right{border-left:1px solid var(--line)}
+h2{font-size:13px;margin:14px 0 6px}h2:first-child{margin-top:0}
+.grp{font-size:12px;color:var(--mut);margin:9px 0 3px}
+.cls{display:flex;align-items:center;gap:8px;width:100%;border:1px solid transparent;background:none;padding:3px 6px;text-align:left;border-radius:5px}
+.cls i{width:18px;height:18px;border-radius:3px;border:1px solid #0003;flex:none}
+.cls b{width:34px;flex:none}.cls span{font-size:12.5px;color:var(--mut);line-height:1.2}
+.cls.on{background:#e2efed;border-color:var(--acc)}.cls.on span{color:var(--ink)}
+.cls.no{opacity:.42}
+.tools{display:flex;gap:6px;margin-bottom:8px}.tools button{flex:1;padding:6px 4px}
+.on2{background:#e2efed;border-color:var(--acc);font-weight:600}
+label.r{display:flex;align-items:center;gap:8px;margin:6px 0}label.r input[type=range]{flex:1;min-width:0}
+label.r output{width:58px;text-align:right;font-variant-numeric:tabular-nums}
+label.r span{flex:none;width:86px}
+label.r select,label.r input[type=number]{flex:1;min-width:0;padding:4px 6px;border:1px solid var(--line);border-radius:5px;background:#fff}
+#mid{position:relative;display:flex;flex-direction:column;min-width:0;min-height:0}
+#tabs{display:flex;gap:4px;padding:8px 12px 0}
+#tabs button[aria-selected=true]{background:var(--ink);color:#fff;border-color:var(--ink)}
+#stage{flex:1;position:relative;min-height:0;margin:8px 12px;background:var(--sea);border-radius:6px;overflow:hidden}
+#stage canvas{position:absolute;touch-action:none}
+#over{cursor:crosshair;inset:0}
+#zoom{position:absolute;right:10px;bottom:10px;display:flex;gap:4px;align-items:center}#zoom button{min-width:34px;padding:5px 9px;font-weight:600;border-color:#0003}
+#info{padding:0 14px 10px;color:var(--mut);min-height:52px;font-variant-numeric:tabular-nums}
+#info b{color:var(--ink)}
+#strip{min-height:42px;padding:0 14px 4px}#key{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:12.5px}
+#key i{display:inline-block;width:13px;height:13px;border-radius:2px;margin:0 5px -2px 0;border:1px solid #0004}
+#msg{position:absolute;left:50%;top:14px;transform:translateX(-50%);background:#fff;border-left:4px solid var(--bad);padding:10px 14px;border-radius:5px;max-width:min(560px,90%);box-shadow:0 3px 14px #0005}
+#busy{position:absolute;inset:0;background:#1c344acc;color:#fff;display:grid;place-content:center;text-align:center;gap:10px;font-size:16px}
+#busy::before{content:"";width:34px;height:34px;border:3px solid #fff5;border-top-color:#fff;border-radius:50%;margin:auto;animation:s 1s linear infinite}
+@keyframes s{to{transform:rotate(1turn)}}@media(prefers-reduced-motion:reduce){#busy::before{animation-duration:6s}}
+#start{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:12px;color:#fff;text-align:center;padding:20px}
+#start p{max-width:430px;margin:0;color:#d4dfe6}#start h1{font-size:23px;margin:0}
+[hidden]{display:none!important}
+.seg{display:flex;border:1px solid var(--line);border-radius:7px;overflow:hidden}.seg button{border:0;border-radius:0;padding:7px 12px}
+.seg button[aria-pressed=true]{background:var(--ink);color:#fff}
+.pick{display:grid;grid-template-columns:1fr 1fr;gap:10px;max-width:560px}.pick button{padding:13px;text-align:left;background:#ffffff14;color:#fff;border-color:#ffffff40}
+.pick button b{display:block;margin-bottom:3px}.pick button[aria-pressed=true]{background:#fff;color:var(--ink)}
+.kind{display:grid;gap:5px;margin:6px 0}.kind button{text-align:left;display:flex;gap:9px;align-items:center}.kind i{width:22px;height:4px;border-radius:2px;flex:none}
+.bar{display:grid;grid-template-columns:16px 1fr 46px;gap:8px;align-items:center;margin:5px 0;font-size:13px}.bar i{width:16px;height:16px;border-radius:3px;border:1px solid #0003}.bar em{font-style:normal;text-align:right;font-variant-numeric:tabular-nums}
+@media(max-width:1500px){.wide{display:none}}header button{padding:6px 10px}
+#prop{border:1px solid var(--line);border-radius:7px;padding:10px;margin:10px 0}#prop h2{margin-top:0}
+ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help li{margin:3px 0}
+.res{border:1px solid var(--line);border-radius:7px;padding:9px 11px;margin:8px 0;cursor:pointer;background:#fff;width:100%;text-align:left;display:block}
+.res .t{display:flex;gap:7px;align-items:center}.res .t i{width:16px;height:16px;border-radius:3px;border:1px solid #0003}
+.res .v{margin-left:auto;font-weight:600;font-size:12.5px}
+.v.natural,.v.possible{color:var(--ok)}.v.unusual,.v.partly{color:var(--warn)}.v.impossible{color:var(--bad)}
+.res p{margin:5px 0 0}.res .m{color:var(--mut);font-size:12.5px}
+.res:hover,.res.on{border-color:var(--acc)}
+.mut{color:var(--mut);font-size:12.5px}
+@media(max-width:1000px){body{grid-template-columns:200px 1fr 280px}}
+</style></head><body>
+<header><b>Köppen<span class="wide"> World Builder</span></b>
+<div class="seg" role="group" aria-label="Mode"><button data-mode="paint" aria-pressed="true">Climates → mountains</button><button data-mode="fault" aria-pressed="false">Faults → climates</button></div>
+<button id="open">Open map</button><button id="earth">Sample Earth</button><button id="swap" disabled title="Use this if your land is black and your sea is white">Swap land/sea</button>
+<span class="gap"></span>
+<button id="saveP" disabled>Save project</button><button id="loadP">Load project</button>
+<select id="exp" disabled aria-label="Export"><option value="">Export…</option><option value="climate">Climate map (PNG)</option><option value="biomes">Biome map (PNG)</option><option value="terrain">Terrain map (PNG)</option><option value="height">Heightmap, 16-bit (PNG)</option><option value="rain">Rain map (PNG)</option><option value="temp">Temperature map (PNG)</option><option value="report">Report (TXT)</option></select>
+<button id="solve" class="main" disabled>Build my world</button>
+<input type="file" id="fMap" accept="image/*" hidden><input type="file" id="fPro" accept=".json" hidden></header>
+<aside id="left"><div id="paintPane"><h2>Tool</h2>
+<div class="tools"><button data-tool="paint" class="on2">Climate</button><button data-tool="erase">Erase</button><button data-tool="mount">Mountain</button></div>
+<label class="r"><span>Brush size</span><input type="range" id="size" min="3" max="90" value="26"><output></output></label>
+<label class="r" id="hRow" hidden><span>Height</span><input type="range" id="mh" min="500" max="7000" step="250" value="3000"><output></output></label>
+<div class="tools"><button id="undo" disabled>Undo</button><button id="clear" disabled>Clear all</button></div>
+<p class="mut">Scroll to zoom. Right-drag, or hold Space and drag, to move around.</p>
+<label class="mut"><input type="checkbox" id="free"> Let me paint impossible places too (they will be refused when building)</label>
+<h2>Climates</h2><div id="list"></div></div>
+<div id="faultPane" hidden><h2>Fault lines</h2>
+<div class="tools"><button data-ft="edit" class="on2">Edit</button><button data-ft="draw">Draw new</button></div>
+<div id="drawPane" hidden><p class="mut">Which way do the plates move?</p><div class="kind" id="drawKind"></div>
+<ul class="help"><li>Click to add points. Drag while clicking to bend the curve.</li><li>Press Enter or double-click to finish, Esc to cancel.</li><li>Ends snap to other faults.</li></ul></div>
+<div id="editPane"><div id="prop" hidden><h2 id="pName"></h2><div class="kind" id="propKind"></div>
+<label class="r"><span>Plate speed</span><input type="range" id="fSpeed" min="1" max="12" step="0.5"><output></output></label>
+<label class="r"><span>Age</span><select id="fAge"><option value="active">Still active</option><option value="recent">Stopped recently</option><option value="old">Old, worn</option><option value="ancient">Ancient, very worn</option></select></label>
+<div class="tools"><button id="fFlip">Flip side</button><button id="fDel">Delete fault</button></div>
+<div class="tools" id="ptTools"><button id="pAuto">Smooth point</button><button id="pDel">Remove point</button></div>
+<p class="mut" id="fNote"></p></div>
+<ul class="help"><li>Drag a point to move it, or the line to move the whole fault.</li><li>Drag the small round handles to bend the curve.</li><li>Double-click a line to add a point.</li><li>Delete removes the selected point or fault.</li><li>Scroll to zoom. Drag empty map to move around.</li></ul></div>
+<h2>Found in your coastline</h2><p class="mut" id="sugT">No suggestion loaded.</p>
+<div class="tools"><button id="sPrev">Previous</button><button id="sNext">Next</button></div>
+<p class="mut">Coastlines only hint at faults, so each suggestion is one possible history. Pick one and edit it.</p>
+<h2>Options</h2>
+<label class="mut"><input type="checkbox" id="isl" checked> Let faults add new islands</label><br>
+<label class="mut"><input type="checkbox" id="fShow"> Show fault lines on every map</label>
+<div class="tools" style="margin-top:10px"><button id="fUndo">Undo</button><button id="fClear">Remove all</button></div></div></aside>
+<div id="mid"><div id="tabs" role="tablist"></div>
+<div id="stage"><canvas id="map"></canvas><canvas id="over"></canvas>
+<div id="start"><h1>How do you want to build your world?</h1><div class="pick"><button data-mode="paint" aria-pressed="true"><b>Start from climates</b>Paint the climates you want. The program finds mountains that cause them, or refuses.</button><button data-mode="fault" aria-pressed="false"><b>Start from faults</b>Draw tectonic faults. The program raises mountains and islands and shows the climates that follow.</button></div><p>Then open a map with white land and black sea, or try the sample.</p><div><button id="open2" class="main">Open map</button> <button id="earth2" style="color:var(--ink)">Use rough Earth</button></div></div>
+<div id="zoom" role="group" aria-label="Zoom" hidden><button id="zOut" title="Zoom out (-)" aria-label="Zoom out">−</button><button id="zFit" title="Show the whole map (0)">100%</button><button id="zIn" title="Zoom in (+)" aria-label="Zoom in">+</button></div>
+<div id="msg" role="alert" hidden></div><div id="busy" hidden><span></span></div></div>
+<div id="strip"><div id="key" hidden></div></div><div id="info"></div></div>
+<aside id="right"><h2>Planet and map</h2>
+<label class="r"><span>Map shows</span><select id="preset"><option value="90,-90,equirectangular">Whole planet, 2:1 map</option><option value="85,-85,mercator">Whole planet, Mercator</option><option value="65,5,equirectangular">A continent, north</option><option value="-5,-65,equirectangular">A continent, south</option><option value="50,38,equirectangular">Large island, temperate</option><option value="20,8,equirectangular">Large island, tropical</option><option value="custom">Custom latitudes</option></select></label>
+<label class="r"><span>Top latitude</span><input type="number" id="top" min="-90" max="90" value="90"></label>
+<label class="r"><span>Bottom</span><input type="number" id="bottom" min="-90" max="90" value="-90"></label>
+<label class="r"><span>Projection</span><select id="projection"><option value="equirectangular">Equirectangular</option><option value="mercator">Mercator</option></select></label>
+<label class="r"><span>Warming</span><input type="range" id="warming" min="-15" max="40" value="0"><output></output></label>
+<label class="r"><span>Axial tilt</span><input type="range" id="tilt" min="0" max="60" step="0.1" value="23.4"><output></output></label>
+<p class="mut" id="scale">South latitudes are negative. Earth has 0 °C warming and 23.4° tilt.</p>
+<h2>Result</h2><div id="report"><p class="mut">Paint some climates, then press “Build my world”.</p></div></aside>
+<script>
+const C=/*CLASSES*/, B=/*BIOMES*/, $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+let mode="paint",store={},tect=false,faults=[],fUndo=[],fEdited=false,fSel=-1,pSel=-1,fTool="edit",drawKind="converge",draft=null,drag=null,seed=0,isEarth=false;
+let W=0,H=0,land,paint,mount,world=null,result=null,view="paint",tool="paint",sel=0,undo=[],scale=1,imgs={},mark=null,mouse=null,busy=0,dirty=false;
+const map=$("#map"),over=$("#over"),mc=map.getContext("2d"),oc=over.getContext("2d");
+const VIEWS=[["paint","My painting"],["natural","Natural climate"],["climate","Final climate"],["biomes","Biomes"],["terrain","Terrain"],["rain","Rain"],["temp","Temperature"]];
+const enc=u=>{let s="";for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode.apply(null,u.subarray(i,i+32768));return btoa(s)};
+const dec=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0)), dec16=s=>new Int16Array(dec(s).buffer);
+async function api(path,q){const r=await fetch("/api/"+path,{method:"POST",headers:{"X-Koppen":"1"},body:JSON.stringify(q)});const j=await r.json();if(!r.ok)throw Error(j.error||"The program did not answer.");return j}
+let msgT;function say(t,ms=7000){$("#msg").textContent=t;$("#msg").hidden=!t;clearTimeout(msgT);if(t)msgT=setTimeout(()=>$("#msg").hidden=true,ms)}
+async function work(text,fn){if(busy)return;busy=1;$("#busy").hidden=false;$("#busy span").textContent=text;say("");
+ const t=setInterval(async()=>{try{const s=(await(await fetch("/api/progress")).json()).step;if(s&&busy)$("#busy span").textContent=s}catch{}},400);
+ try{await fn()}catch(e){say(e.message==="Failed to fetch"?"The program is not running any more. Start it again from your terminal.":e.message,12000)}finally{clearInterval(t);busy=0;$("#busy").hidden=true;refresh()}}
+
+// palette
+const G={A:"A: Tropical",B:"B: Dry",C:"C: Temperate",D:"D: Continental",E:"E: Polar"};let g="";
+C.forEach((c,i)=>{if(c.code[0]!==g){g=c.code[0];$("#list").insertAdjacentHTML("beforeend",`<div class="grp">${G[g]}</div>`)}
+ const b=document.createElement("button");b.className="cls";b.title=c.name+": "+c.need;b.innerHTML=`<i style="background:rgb(${c.rgb})"></i><b>${c.code}</b><span>${c.name}</span>`;
+ b.onclick=()=>{sel=i;setTool("paint");setView("paint")};$("#list").append(b)});
+VIEWS.forEach(([k,n])=>{const b=document.createElement("button");b.textContent=n;b.dataset.v=k;b.role="tab";b.onclick=()=>setView(k);$("#tabs").append(b)});
+function setTool(t){tool=t;$$("[data-tool]").forEach(b=>b.classList.toggle("on2",b.dataset.tool===t));$("#hRow").hidden=t!=="mount";refresh()}
+function setView(v){view=v;refresh()}
+$$("[data-tool]").forEach(b=>b.onclick=()=>{setView("paint");setTool(b.dataset.tool)});
+
+function cell(i){const y=i/W|0,x=i%W;return Math.min(y*world.gh/H|0,world.gh-1)*world.gw+Math.min(x*world.gw/W|0,world.gw-1)}
+let cellOf=null;
+function tierAt(c,i){return world?world.tier[c*world.gw*world.gh+cellOf[i]]:1}
+function refresh(){
+ const ready=!!W&&!!world;$("#start").hidden=!!W;$("#zoom").hidden=!W;
+ $("#swap").disabled=!W;$("#saveP").disabled=!W;$("#solve").disabled=!ready;$("#exp").disabled=!result;$("#undo").disabled=!undo.length;$("#clear").disabled=!W;
+ $$("#tabs button").forEach(b=>{b.setAttribute("aria-selected",b.dataset.v===view);b.disabled=b.dataset.v==="paint"?!W:b.dataset.v==="natural"?!world:!result;
+  if(b.dataset.v==="paint")b.textContent=mode==="fault"?"My faults":"My painting";if(b.dataset.v==="natural")b.textContent=mode==="fault"?"Without mountains":"Natural climate"});
+ $$("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.mode===mode));$("#paintPane").hidden=mode!=="paint";$("#faultPane").hidden=mode!=="fault";
+ $("#solve").textContent=mode==="fault"?"Raise mountains":"Build my world";faultUI();
+ $$(".cls").forEach((b,i)=>{b.classList.toggle("on",i===sel&&tool==="paint");b.classList.toggle("no",ready&&world.never[i])});
+ $$("input[type=range]").forEach(r=>{const o=r.nextElementSibling;if(o)o.textContent=r.id==="warming"?(r.value>0?"+":"")+r.value+" °C":r.id==="tilt"?r.value+"°":r.id==="mh"?r.value+" m":r.id==="fSpeed"?r.value+" cm/yr":r.value});
+ draw()}
+let dpr=1,z=1,ox=0,oy=0,sw=1,sh=1;
+function layout(){if(!W)return;const s=$("#stage").getBoundingClientRect(),cx=(sw/2-ox)/scale,cy=(sh/2-oy)/scale,keep=z>1;sw=s.width;sh=s.height;dpr=Math.max(1,devicePixelRatio||1);
+ if(map.width!==W||map.height!==H){map.width=W;map.height=H}over.width=Math.round(sw*dpr);over.height=Math.round(sh*dpr);over.style.width=sw+"px";over.style.height=sh+"px";
+ scale=fit()*z;if(keep){ox=sw/2-cx*scale;oy=sh/2-cy*scale}place();draw()}
+const fit=()=>Math.max(.01,Math.min((sw-16)/W,(sh-16)/H));
+function place(){const lim=(o,s,m)=>z===1?(s-m)/2:Math.max(s/2-m,Math.min(s/2,o));ox=lim(ox,sw,W*scale);oy=lim(oy,sh,H*scale);
+ map.style.width=W*scale+"px";map.style.height=H*scale+"px";map.style.left=ox+"px";map.style.top=oy+"px";
+ $("#zFit").textContent=Math.round(z*100)+"%";$("#zOut").disabled=z<=1;$("#zIn").disabled=z>=16}
+function zoomTo(n,x=sw/2,y=sh/2){if(!W)return;const mx=(x-ox)/scale,my=(y-oy)/scale;z=Math.max(1,Math.min(16,n));if(z<1.02)z=1;scale=fit()*z;ox=x-mx*scale;oy=y-my*scale;place();drawOver()}
+function centre(fx,fy){if(z===1)return;ox=sw/2-fx*W*scale;oy=sh/2-fy*H*scale;place()}
+new ResizeObserver(layout).observe($("#stage"));
+let raf=0;function draw(){if(!raf)raf=requestAnimationFrame(()=>{raf=0;drawNow()})}
+function drawNow(){if(!W||map.width!==W)return;
+ const key=$("#key");key.hidden=true;
+ if(imgs[view]){mc.drawImage(imgs[view],0,0);
+  if(view==="terrain")legend([["rgb(112,150,98)","Lowland"],["rgb(186,146,98)","2,000 m"],["rgb(150,138,134)","4,000 m"],["#fff","Above 5,500 m"]]);
+  if(view==="biomes")legend(B.filter((b,i)=>result.biomes.has(i)).map(([n,c])=>[`rgb(${c})`,n]));
+  if(view==="rain")legend([["rgb(226,214,160)","250 mm a year"],["rgb(170,208,158)","500 mm"],["rgb(92,178,168)","1,000 mm"],["rgb(40,116,168)","2,000 mm"]]);
+  if(view==="temp")legend([["rgb(64,100,190)","-20 °C yearly average"],["rgb(170,212,230)","0 °C"],["rgb(214,226,170)","10 °C"],["rgb(240,180,90)","20 °C"],["rgb(196,62,44)","30 °C"]])}
+ else{const im=mc.createImageData(W,H),d=im.data,show=view==="paint"&&tool==="paint"&&world&&mode==="paint",pt=mode==="paint";
+  for(let i=0,p=0;i<W*H;i++,p+=4){let r=28,g=52,b=74;
+   if(land[i]){let k=view==="natural"&&world?world.g.k[cellOf[i]]:pt?paint[i]:255;
+    if(k>=0&&k<C.length)[r,g,b]=C[k].rgb;else{r=214;g=212;b=202;
+     if(show){const t=tierAt(sel,i),x=i%W,y=i/W|0;if(t===2){r=122;g=122;b=124;if((x+y)%9<2){r=g=b=88}}else if(t===0){r=168;g=214;b=178}}}
+    if(mount[i]&&view==="paint"&&pt){const m=.35+.5*mount[i]/140;r=r*(1-m)+84*m;g=g*(1-m)+62*m;b=b*(1-m)+48*m}}
+   d[p]=r;d[p+1]=g;d[p+2]=b;d[p+3]=255}
+  mc.putImageData(im,0,0);
+  if(show)legend([["rgb(168,214,178)",C[sel].code+" happens here naturally"],["rgb(214,212,202)","May be possible with mountains or high ground"],["rgb(100,100,102)","Impossible, painting is blocked"]])}
+ drawOver()}
+function legend(a){$("#key").innerHTML=a.map(([c,t])=>`<div><i style="background:${c}"></i>${t}</div>`).join("");$("#key").hidden=false}
+function drawOver(){oc.setTransform(1,0,0,1,0,0);oc.clearRect(0,0,over.width,over.height);oc.setTransform(scale*dpr,0,0,scale*dpr,ox*dpr,oy*dpr);oc.save();oc.beginPath();oc.rect(0,0,W,H);oc.clip();drawMarks();oc.restore()}
+function drawMarks(){const vx=Math.max(0,-ox/scale);
+ if(world){oc.font=`${11/scale}px system-ui`;oc.lineWidth=1/scale;
+  for(const l of[0,30,-30,60,-60]){const L=world.lat;if(l>L[0]||l<L[H-1])continue;let y=L.findIndex(v=>v<=l);oc.strokeStyle=l?"#ffffff55":"#ffffffaa";oc.beginPath();oc.moveTo(0,y);oc.lineTo(W,y);oc.stroke();oc.fillStyle="#fffc";oc.fillText(l?Math.abs(l)+"°"+(l>0?"N":"S"):"Equator",vx+4/scale,y-3/scale)}}
+ if(mark){oc.strokeStyle="#fff";oc.lineWidth=5/scale;const c=()=>{oc.beginPath();oc.arc(mark[0]*W,mark[1]*H,20/scale,0,7);oc.stroke()};c();oc.strokeStyle="#111";oc.lineWidth=2/scale;c()}
+ if(mode==="fault"){if(view==="paint"||$("#fShow").checked)drawFaults();return}
+ if(mouse&&view==="paint"){oc.strokeStyle="#111";oc.lineWidth=2.5/scale;const r=+$("#size").value/scale;const c=()=>{oc.beginPath();oc.arc(mouse[0],mouse[1],r,0,7);oc.stroke()};c();oc.strokeStyle="#fff";oc.lineWidth=1.2/scale;c()}}
+function pos(e){const r=over.getBoundingClientRect();return[(e.clientX-r.left-ox)/scale,(e.clientY-r.top-oy)/scale]}
+function snap(){undo.push([paint.slice(),mount.slice(),tect]);if(undo.length>20)undo.shift()}
+let down=false,last=null,blocked=0,placed=0;
+function dab(x,y){const r=+$("#size").value/scale,r2=r*r,free=$("#free").checked;
+ for(let j=Math.max(0,Math.ceil(y-r));j<=Math.min(H-1,y+r);j++)for(let i=Math.max(0,Math.ceil(x-r));i<=Math.min(W-1,x+r);i++){if((i-x)**2+(j-y)**2>r2)continue;const p=j*W+i;if(!land[p])continue;
+  if(tool==="erase"){paint[p]=255;mount[p]=0}else if(tool==="mount"){const q=Math.sqrt((i-x)**2+(j-y)**2)/r;mount[p]=Math.max(mount[p],$("#mh").value/50*(1-.6*q))}
+  else if(free||tierAt(sel,p)!==2){paint[p]=sel;placed++}else blocked++}}
+function stroke(a,b){const n=Math.max(1,Math.ceil(Math.hypot(b[0]-a[0],b[1]-a[1])/(+$("#size").value/scale/3)));for(let i=1;i<=n;i++)dab(a[0]+(b[0]-a[0])*i/n,a[1]+(b[1]-a[1])*i/n);dirty=true;draw()}
+const touch=new Map;let pan=null,pinch=null,space=false;
+function startPan(e,tap){over.setPointerCapture(e.pointerId);pan={x:e.clientX,y:e.clientY,ox,oy,tap,moved:false};over.style.cursor="grabbing"}
+function abandon(){if(down){down=false;const u=undo.pop();if(u)[paint,mount,tect]=u}if(drag){if(drag.t==="new"){draft.pts.pop();if(!draft.pts.length)draft=null}else if(drag.moved)faults=JSON.parse(drag.before)[0];drag=null}pan=null;refresh()}
+function endPan(){const p=pan;pan=null;over.style.cursor="";if(p&&!p.moved&&p.tap)say(p.tap,3000)}
+over.addEventListener("wheel",e=>{e.preventDefault();if(!W||busy)return;const r=over.getBoundingClientRect(),d=e.deltaY*(e.deltaMode===1?30:1);zoomTo(z*Math.exp(-Math.max(-120,Math.min(120,d))*(e.ctrlKey?.01:.002)),e.clientX-r.left,e.clientY-r.top);mouse=pos(e);drawOver()},{passive:false});
+over.oncontextmenu=e=>e.preventDefault();
+$("#zIn").onclick=()=>zoomTo(z*1.5);$("#zOut").onclick=()=>zoomTo(z/1.5);$("#zFit").onclick=()=>zoomTo(1);
+addEventListener("keydown",e=>{if(e.ctrlKey||e.metaKey||e.altKey||/INPUT|SELECT|TEXTAREA/.test(e.target.tagName)||!W||busy)return;
+ if(e.key==="+"||e.key==="=")zoomTo(z*1.5);else if(e.key==="-")zoomTo(z/1.5);else if(e.key==="0")zoomTo(1);else if(e.key===" "&&e.target.tagName!=="BUTTON"){e.preventDefault();space=true;over.style.cursor="grab"}});
+addEventListener("keyup",e=>{if(e.key===" "){space=false;if(!pan)over.style.cursor=""}});addEventListener("blur",()=>space=false);
+over.onpointerdown=e=>{if(!world||busy)return;
+ if(e.pointerType==="touch"){touch.set(e.pointerId,[e.clientX,e.clientY]);if(touch.size===2){abandon();const[a,b]=[...touch.values()];pinch={d:Math.hypot(a[0]-b[0],a[1]-b[1])||1,z,x:(a[0]+b[0])/2,y:(a[1]+b[1])/2};return}if(touch.size>2)return}
+ if(e.button===1||e.button===2||space){e.preventDefault();startPan(e);return}if(e.button)return;
+ if(view!=="paint"){startPan(e,mode==="fault"?"Switch to “My faults” to edit the lines.":"Switch to “My painting” to change the map.");return}
+ if(mode==="fault")return fDown(e); over.setPointerCapture(e.pointerId);snap();down=true;blocked=placed=0;last=pos(e);stroke(last,last)};
+over.onpointermove=e=>{if(touch.has(e.pointerId))touch.set(e.pointerId,[e.clientX,e.clientY]);
+ if(pinch){if(touch.size>=2){const[a,b]=[...touch.values()],r=over.getBoundingClientRect(),x=(a[0]+b[0])/2,y=(a[1]+b[1])/2;ox+=x-pinch.x;oy+=y-pinch.y;pinch.x=x;pinch.y=y;zoomTo(pinch.z*Math.hypot(a[0]-b[0],a[1]-b[1])/pinch.d,x-r.left,y-r.top)}return}
+ if(pan){const dx=e.clientX-pan.x,dy=e.clientY-pan.y;if(Math.hypot(dx,dy)>3)pan.moved=true;ox=pan.ox+dx;oy=pan.oy+dy;place();drawOver();return}
+ mouse=pos(e);if(mode==="fault"){fMove(e);info();return}if(down){stroke(last,mouse);last=mouse}else drawOver();info()};
+over.onpointerleave=()=>{mouse=null;drawOver()};
+over.onpointercancel=e=>{touch.delete(e.pointerId);if(!touch.size)pinch=null;abandon()};
+over.onpointerup=async e=>{touch.delete(e.pointerId);if(pinch){if(!touch.size)pinch=null;return}if(pan){endPan();return}if(mode==="fault")return fUp(e);if(!down)return;down=false;const p=pos(e);
+ if(tool==="mount"||(tool==="erase"&&undo.at(-1)?.[1].some((v,i)=>v!==mount[i])))await makeWorld();
+ else if(tool==="paint"&&blocked>placed){try{const q=await api("why",{x:p[0]/W,y:p[1]/H,code:sel});if(q.why.length)say(C[sel].code+" cannot exist here. "+q.why[0],11000)}catch{}}
+ refresh()};
+function info(){const el=$("#info");if(!mouse||!world){return}
+ const x=mouse[0]|0,y=mouse[1]|0;if(x<0||y<0||x>=W||y>=H)return;const la=world.lat[y],i=y*W+x,lt=Math.abs(la).toFixed(1)+"°"+(la>=0?"N":"S");
+ const done=result&&["climate","biomes","terrain","rain","temp"].includes(view);
+ if(!(done&&result.land||land)[i]){el.innerHTML=lt+", sea";return}
+ const g=done?result.g:world.g,c=cellOf[i];let k=done?result.final[c]:g.k[c];if(k<0){el.innerHTML=lt+", coast";return}
+ let s=`${lt} · ${done?"Final":mode==="fault"?"Without mountains the":"Natural"} climate${!done&&mode==="fault"?" is":""} <b>${C[k].code} ${C[k].name}</b> · coldest month ${g.tmin[c]} °C, hottest ${g.tmax[c]} °C · ${g.rain[c].toLocaleString()} mm of rain a year`;
+ const h=g.high[c]+g.ridge[c];if(h>150)s+=` · ground ${g.high[c].toLocaleString()} m`+(g.ridge[c]>150?`, crests ${h.toLocaleString()} m`:"");
+ if(mode==="fault"){}
+ else if(paint[i]<C.length){s+=`<br>You painted <b>${C[paint[i]].code} ${C[paint[i]].name}</b>`;if(done)s+=result.status[c]===2?" · refused here":result.status[c]===1?" · accepted":""}
+ else if(view==="paint"&&tool==="paint")s+=`<br>${C[sel].code} needs: ${C[sel].need}`;
+ el.innerHTML=s}
+
+// loading
+function setMap(j){W=j.w;H=j.h;land=dec(j.land);paint=new Uint8Array(W*H).fill(255);mount=new Uint8Array(W*H);undo=[];result=null;world=null;imgs={};mark=null;view="paint";tect=false;faults=[];fUndo=[];fEdited=false;fSel=-1;pSel=-1;draft=null;seed=0;isEarth=false;$("#info").textContent="";mouse=null;z=1;emptyReport();layout()}
+const grid=g=>Object.fromEntries(Object.entries(g).map(([k,v])=>[k,dec16(v)]));
+async function newWorld(){const q={mountains:mount.some(v=>v)?enc(mount):null,tectonic:tect};for(const k of["top","bottom","warming","tilt"]){if($("#"+k).value==="")throw Error("Fill in both latitudes.");q[k]=+$("#"+k).value}q.projection=$("#projection").value;
+ const j=await api("world",q);j.tier=dec(j.tier);j.g=grid(j.grid);world=j;cellOf=new Uint32Array(W*H);for(let i=0;i<W*H;i++)cellOf[i]=cell(i);
+ const n=j.gw*j.gh;j.never=C.map((_,c)=>{for(let i=0;i<n;i++)if(j.tier[c*n+i]<2)return false;return true});
+ result=null;imgs={};store={};if(!["paint","natural"].includes(view))view="paint";mark=null;emptyReport();
+ $("#scale").textContent=`This map is about ${j.km.toLocaleString()} km wide. South latitudes are negative.`;
+ if(mode==="fault"&&!fEdited)await loadSuggestion()}
+const makeWorld=()=>work("Simulating the climate of your map",newWorld);
+function preset(v){$("#preset").value=v;const[a,b,c]=v.split(",");$("#top").value=a;$("#bottom").value=b;$("#projection").value=c}
+$("#preset").onchange=e=>{if(e.target.value!=="custom"){preset(e.target.value);if(W)makeWorld()}};
+for(const k of["top","bottom","projection"])$("#"+k).onchange=()=>{$("#preset").value="custom";if(W)makeWorld()};
+for(const k of["warming","tilt"]){$("#"+k).oninput=refresh;$("#"+k).onchange=()=>{if(W)makeWorld()}}
+for(const k of["size","mh"])$("#"+k).oninput=refresh;
+const b64file=f=>new Promise((ok,no)=>{const r=new FileReader;r.onload=()=>ok(r.result.split(",")[1]);r.onerror=no;r.readAsDataURL(f)});
+const sure=()=>!dirty||confirm("This replaces your current painting. Continue?");
+$("#open").onclick=$("#open2").onclick=()=>$("#fMap").click();
+$("#fMap").onchange=e=>{const f=e.target.files[0];e.target.value="";if(f&&sure())work("Reading the map",async()=>{const j=await api("map",{image:await b64file(f)});setMap(j);dirty=false;const a=j.w/j.h;preset(a>1.7&&a<2.4?"90,-90,equirectangular":"85,-85,mercator");await newWorld();say("Loaded. If this map is not a whole planet, pick what it shows on the right.",9000)})};
+$("#earth").onclick=$("#earth2").onclick=()=>{if(sure())work("Loading",async()=>{setMap(await api("map",{sample:"earth"}));isEarth=true;dirty=false;preset("90,-90,equirectangular");await newWorld()})};
+$("#swap").onclick=()=>{if(sure())work("Swapping",async()=>{setMap(await api("map",{land:enc(land),w:W,h:H,invert:true}));dirty=false;await newWorld()})};
+$("#undo").onclick=async()=>{const u=undo.pop();if(!u)return;const m=u[1].some((v,i)=>v!==mount[i]);[paint,mount,tect]=u;setView("paint");if(m)await makeWorld()};
+$("#clear").onclick=async()=>{snap();const m=mount.some(v=>v);paint.fill(255);mount.fill(0);tect=false;setView("paint");if(m)await makeWorld()};
+addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key==="z"&&!busy&&!/number/.test(e.target.type)){e.preventDefault();$(mode==="fault"?"#fUndo":"#undo").click()}
+ if(mode==="fault"&&!busy&&!/INPUT|SELECT|BUTTON/.test(e.target.tagName)||mode==="fault"&&draft&&!busy){if(e.key==="Enter"&&draft){e.preventDefault();finish()}else if(e.key==="Escape"){draft=null;pSel=fSel=-1;refresh()}else if(/Delete|Backspace/.test(e.key)&&!draft){e.preventDefault();removeSel()}}});
+
+// solving
+const BO=/*BIOMEOF*/,biomesIn=f=>new Set([...f].filter(k=>k>=0).map(k=>BO[k]));
+const V={natural:"Natural",possible:"Possible",unusual:"Unusual",partly:"Partly possible",impossible:"Refused"};
+$("#solve").onclick=()=>mode==="fault"?raise():work("Planning",async()=>{const j=await api("solve",{paint:enc(paint)});j.g=grid(j.grid);j.final=dec16(j.final);j.status=dec(j.status);j.biomes=biomesIn(j.final);result=j;mark=null;
+ for(const k in j.images){const i=new Image;i.src="data:image/png;base64,"+j.images[k];await i.decode();imgs[k]=i}
+ view="climate";const n=j.report.length,no=j.report.filter(r=>r.verdict==="impossible").length,pa=j.report.filter(r=>r.verdict==="partly").length;
+ const box=$("#report");box.innerHTML=`<p>${n-no-pa} of ${n} painted ${n===1?"region":"regions"} built in full${pa?`, ${pa} in part`:""}${no?`, ${no} refused`:""}. Refused areas show the climate they would really have.</p>`;
+ j.report.forEach(r=>{const b=document.createElement("button");b.className="res";
+  b.innerHTML=`<div class="t"><i style="background:${r.colour}"></i><b>${r.code}</b><span class="v ${r.verdict}">${V[r.verdict]}${r.verdict==="partly"?` (${r.share}%)`:""}</span></div><div class="m">${r.name}, ${r.where}</div>`+
+  (r.verdict==="natural"?"<p>This climate forms here without any changes.</p>":"")+r.built.map(t=>`<p>${t}</p>`).join("")+r.why.map(t=>`<p>${r.verdict==="partly"?"In the refused part: ":""}${t}</p>`).join("")+r.fix.map(t=>`<p>${t}</p>`).join("")+
+  (r.instead&&r.share<85?`<p>Becomes ${r.instead} instead.</p>`:"")+`<p class="m">${r.verdict==="impossible"?"Now: ":""}${r.climate}</p>`;
+  b.onclick=()=>{mark=r.at;centre(...r.at);$$(".res").forEach(x=>x.classList.toggle("on",x===b));drawOver()};box.append(b)})});
+
+// ---- faults ----
+const K={converge:["Pushing together","#ff5a55"],diverge:["Pulling apart","#ffb224"],transform:["Sliding past","#cf8bff"]};
+for(const id of["drawKind","propKind"])for(const k in K){const b=document.createElement("button");b.dataset.k=k;b.innerHTML=`<i style="background:${K[k][1]}"></i>${K[k][0]}`;
+ b.onclick=()=>{if(id==="drawKind")drawKind=k;else edit(f=>{f.type=k;f.note=""});refresh()};$("#"+id).append(b)}
+function emptyReport(){$("#report").innerHTML=`<p class="mut">${mode==="fault"?"Edit the fault lines, then press “Raise mountains”.":"Paint some climates, then press “Build my world”."}</p>`}
+async function setMode(m){if(m===mode||busy)return;
+ const box=document.createDocumentFragment();box.append(...$("#report").childNodes);store[mode]={result,imgs,view,box};mode=m;mark=null;draft=null;
+ const o=store[m];if(o){({result,imgs,view}=o);$("#report").replaceChildren(o.box)}else{result=null;imgs={};view="paint";emptyReport()}
+ refresh();if(m==="fault"&&world&&!faults.length&&!fEdited)await work("Reading the coastlines for likely faults",loadSuggestion)}
+$$("[data-mode]").forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
+async function loadSuggestion(){const j=await api("suggest",{seed,earth:isEarth});faults=j.faults;fSel=pSel=-1;draft=null;fEdited=false;$("#sugT").textContent=`${j.title}: ${faults.length} fault ${faults.length===1?"line":"lines"}.`;view="paint"}
+const sug=d=>{if(!world)return;work("Reading the coastlines for likely faults",async()=>{fSnap();seed=Math.max(0,seed+d);await loadSuggestion()})};
+$("#sNext").onclick=()=>sug(1);$("#sPrev").onclick=()=>sug(-1);
+function fSnap(){fUndo.push(JSON.stringify([faults,seed,fEdited,$("#sugT").textContent]));if(fUndo.length>60)fUndo.shift()}
+function edit(fn){if(!faults[fSel])return;fSnap();fn(faults[fSel]);touched()}
+function touched(){fEdited=true;dirty=true;view="paint";refresh()}
+$("#fUndo").onclick=()=>{const u=fUndo.pop();if(!u)return;let t;[faults,seed,fEdited,t]=JSON.parse(u);$("#sugT").textContent=t;fSel=pSel=-1;draft=null;view="paint";refresh()};
+$("#fClear").onclick=()=>{if(!faults.length)return;fSnap();faults=[];fSel=pSel=-1;touched()};
+$$("[data-ft]").forEach(b=>b.onclick=()=>{fTool=b.dataset.ft;draft=null;view="paint";refresh()});
+$("#fFlip").onclick=()=>edit(f=>f.side*=-1);$("#fDel").onclick=()=>{pSel=-1;removeSel()};$("#pDel").onclick=()=>removeSel();$("#pAuto").onclick=()=>edit(f=>{f.pts[pSel].hx=f.pts[pSel].hy=null});
+$("#fAge").onchange=e=>edit(f=>f.age=e.target.value);
+$("#fSpeed").onpointerdown=$("#fSpeed").onkeydown=()=>{if(faults[fSel])fSnap()};$("#fSpeed").oninput=e=>{if(faults[fSel]){faults[fSel].speed=+e.target.value;touched()}};
+$("#fShow").onchange=draw;
+function removeSel(){if(!faults[fSel])return;fSnap();if(pSel>=0&&faults[fSel].pts.length>2)faults[fSel].pts.splice(pSel,1);else{faults.splice(fSel,1);fSel=-1}pSel=-1;touched()}
+function faultUI(){const f=faults[fSel];$$("[data-ft]").forEach(b=>b.classList.toggle("on2",b.dataset.ft===fTool));$("#drawPane").hidden=fTool!=="draw";$("#editPane").hidden=fTool!=="edit";
+ $$("#drawKind button").forEach(b=>b.classList.toggle("on2",b.dataset.k===drawKind));$("#fUndo").disabled=!fUndo.length;$("#fClear").disabled=!faults.length;$("#sPrev").disabled=!world||!seed;$("#sNext").disabled=!world;
+ $("#prop").hidden=!f;if(!f)return;$("#pName").textContent=`Fault ${fSel+1} of ${faults.length}`;$$("#propKind button").forEach(b=>b.classList.toggle("on2",b.dataset.k===f.type));
+ $("#fSpeed").value=f.speed;$("#fSpeed").nextElementSibling.textContent=f.speed+" cm/yr";$("#fAge").value=f.age;$("#fFlip").disabled=f.type!=="converge";$("#ptTools").hidden=pSel<0;
+ $("#fNote").textContent=(f.note?f.note.replace(/[.]?$/,". "):"")+(f.type==="converge"?"The teeth point to the plate that rides on top. Mountains or islands rise on that side.":f.type==="diverge"?"On land this makes a rift valley. At sea it makes an underwater ridge.":"Makes short, broken ridges where it crosses land.")}
+// geometry, in map pixels
+const wraps=()=>world&&world.lonspan>340?[0,-W,W]:[0];
+function handle(f,i){const p=f.pts,q=p[i],n=p.length;if(q.hx!=null&&q.hy!=null)return[q.hx*W,q.hy*H];if(n<2)return[0,0];
+ const a=p[Math.max(0,i-1)],b=p[Math.min(n-1,i+1)],k=i===0||i===n-1?3:6;return[(b.x-a.x)*W/k,(b.y-a.y)*H/k]}
+// Handles are shown longer than they are, so short curves stay easy to grab.
+const HV=2.2;function shown(f,i){const h=handle(f,i),l=Math.hypot(...h)*scale*HV,k=HV*(l<26&&!(drag&&drag.t==="handle")?26/Math.max(l,.01):1);return l<.01?[26/scale,0]:[h[0]*k,h[1]*k]}
+function seg(f,i){const a=f.pts[i],b=f.pts[i+1],h=handle(f,i),g=handle(f,i+1);return[[a.x*W,a.y*H],[a.x*W+h[0],a.y*H+h[1]],[b.x*W-g[0],b.y*H-g[1]],[b.x*W,b.y*H]]}
+function at(s,t){const u=1-t,a=u*u*u,b=3*u*u*t,c=3*u*t*t,d=t*t*t;return[a*s[0][0]+b*s[1][0]+c*s[2][0]+d*s[3][0],a*s[0][1]+b*s[1][1]+c*s[2][1]+d*s[3][1]]}
+function flat(f){const o=[];for(let i=0;i<f.pts.length-1;i++){const s=seg(f,i);for(let t=0;t<24;t++)o.push([...at(s,t/24),i,t/24])}const l=f.pts.at(-1);o.push([l.x*W,l.y*H,Math.max(0,f.pts.length-2),1]);return o}
+function every(p,gap,fn){let left=gap/2;for(let i=1;i<p.length;i++){const dx=p[i][0]-p[i-1][0],dy=p[i][1]-p[i-1][1],l=Math.hypot(dx,dy);if(!l)continue;while(left<=l){fn(p[i-1][0]+dx*left/l,p[i-1][1]+dy*left/l,dx/l,dy/l);left+=gap}left-=l}}
+function dot(x,y,r,fill,line){oc.beginPath();oc.arc(x,y,r,0,7);oc.fillStyle=fill;oc.fill();oc.lineWidth=1.6/scale;oc.strokeStyle=line;oc.stroke()}
+function drawFault(f,on,live){const u=1/scale,p=flat(f),c=K[f.type][1];oc.globalAlpha=f.age==="ancient"?.65:f.age==="old"?.8:1;oc.lineJoin=oc.lineCap="round";
+ const line=(w,col,off=0)=>{oc.beginPath();p.forEach((q,i)=>{const a=p[Math.max(0,i-1)],b=p[Math.min(p.length-1,i+1)],l=Math.hypot(b[0]-a[0],b[1]-a[1])||1;const x=q[0]-(b[1]-a[1])/l*off,y=q[1]+(b[0]-a[0])/l*off;i?oc.lineTo(x,y):oc.moveTo(x,y)});oc.lineWidth=w*u;oc.strokeStyle=col;oc.stroke()};
+ oc.setLineDash(f.age==="ancient"||f.age==="old"?[7*u,6*u]:[]);
+ if(f.type==="diverge"){line(on?9:7,on?"#fff":"#0b1a26cc");line(on?6.5:5.5,c);line(2,"#0b1a26")}else{line(on?7:5,on?"#fff":"#0b1a26cc");line(on?4:3,c)}
+ oc.setLineDash([]);oc.fillStyle=oc.strokeStyle=c;
+ if(f.type==="converge")every(p,26*u,(x,y,dx,dy)=>{const nx=-dy*f.side,ny=dx*f.side;oc.beginPath();oc.moveTo(x-dx*5.5*u,y-dy*5.5*u);oc.lineTo(x+nx*10*u,y+ny*10*u);oc.lineTo(x+dx*5.5*u,y+dy*5.5*u);oc.fill();oc.lineWidth=.8*u;oc.strokeStyle="#0b1a26";oc.stroke()});
+ if(f.type==="diverge")every(p,60*u,(x,y,dx,dy)=>{for(const s of[1,-1]){const nx=-dy*s,ny=dx*s;oc.beginPath();oc.moveTo(x+nx*6*u,y+ny*6*u);oc.lineTo(x+nx*15*u,y+ny*15*u);oc.lineWidth=2*u;oc.strokeStyle=c;oc.stroke();oc.beginPath();oc.moveTo(x+nx*19*u,y+ny*19*u);oc.lineTo(x+nx*13*u+dx*4*u,y+ny*13*u+dy*4*u);oc.lineTo(x+nx*13*u-dx*4*u,y+ny*13*u-dy*4*u);oc.fill()}});
+ if(f.type==="transform")every(p,60*u,(x,y,dx,dy)=>{for(const s of[1,-1]){const nx=-dy*s*7*u,ny=dx*s*7*u,ex=dx*s*9*u,ey=dy*s*9*u;oc.beginPath();oc.moveTo(x+nx-ex,y+ny-ey);oc.lineTo(x+nx+ex,y+ny+ey);oc.lineTo(x+nx*1.8+ex*.3,y+ny*1.8+ey*.3);oc.lineWidth=2*u;oc.strokeStyle=c;oc.stroke()}});
+ oc.globalAlpha=1;
+ if(view==="paint")f.pts.forEach((q,i)=>{if(on||live){if(on&&i===pSel||live&&i===f.pts.length-1){const h=shown(f,i),x=q.x*W,y=q.y*H;oc.strokeStyle="#fff";oc.lineWidth=1.3*u;oc.beginPath();oc.moveTo(x-h[0],y-h[1]);oc.lineTo(x+h[0],y+h[1]);oc.stroke();dot(x+h[0],y+h[1],4.5*u,"#8fd3ff","#0b1a26");dot(x-h[0],y-h[1],4.5*u,"#8fd3ff","#0b1a26")}
+  dot(q.x*W,q.y*H,(i===pSel&&on?7:5.5)*u,i===pSel&&on?"#ffe680":"#fff","#0b1a26")}else dot(q.x*W,q.y*H,3*u,"#fff","#0b1a26")})}
+function drawFaults(){for(const o of wraps()){oc.save();oc.translate(o,0);faults.forEach((f,i)=>{if(i!==fSel)drawFault(f,false)});if(faults[fSel])drawFault(faults[fSel],view==="paint");
+ if(draft){const g=mouse&&!drag?{...draft,pts:[...draft.pts,{x:mouse[0]/W,y:mouse[1]/H,hx:null,hy:null}]}:draft;if(g.pts.length>1)drawFault(g,false,true);else dot(g.pts[0].x*W,g.pts[0].y*H,6/scale,"#fff","#0b1a26")}oc.restore()}}
+function hit(m){const R=11/scale;for(const o of wraps()){const x=m[0]-o,y=m[1],near=(a,b,r=R)=>Math.hypot(a-x,b-y)<r;const f=faults[fSel];
+  if(f&&pSel>=0&&f.pts[pSel]){const q=f.pts[pSel],h=shown(f,pSel);for(const s of[1,-1])if(near(q.x*W+s*h[0],q.y*H+s*h[1])&&!near(q.x*W,q.y*H,6/scale))return{t:"handle",s,o}}
+  if(f)for(let i=0;i<f.pts.length;i++)if(near(f.pts[i].x*W,f.pts[i].y*H))return{t:"pt",f:fSel,i,o};
+  for(let k=0;k<faults.length;k++)for(let i=0;i<faults[k].pts.length;i++)if(near(faults[k].pts[i].x*W,faults[k].pts[i].y*H,8/scale))return{t:"pt",f:k,i,o};
+  let b=null;faults.forEach((g,k)=>{const p=flat(g);for(let i=1;i<p.length;i++){const ax=p[i-1][0],ay=p[i-1][1],dx=p[i][0]-ax,dy=p[i][1]-ay,l=dx*dx+dy*dy||1,t=Math.max(0,Math.min(1,((x-ax)*dx+(y-ay)*dy)/l)),d=Math.hypot(ax+dx*t-x,ay+dy*t-y);if(d<R*.8&&(!b||d<b.d))b={t:"line",f:k,d,seg:p[i-1][2],u:p[i-1][3]+t/24,o}}});if(b)return b}
+ return null}
+const isEnd=(f,i)=>i===0||i===f.pts.length-1;
+function snapEnd(x,y,skip){for(const o of wraps())for(const f of faults){if(f===skip)continue;for(const i of[0,f.pts.length-1]){const q=f.pts[i];if(Math.hypot(q.x*W+o-x,q.y*H-y)<11/scale)return[q.x*W+o,q.y*H]}}return[x,y]}
+function insert(f,i,t){const s=seg(f,i),l=(a,b)=>[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t],a=l(s[0],s[1]),b=l(s[1],s[2]),c=l(s[2],s[3]),d=l(a,b),e=l(b,c),m=l(d,e);
+ // one shared handle per point: keep the direction and use the mean length
+ const v=[(e[0]-d[0])/2,(e[1]-d[1])/2];f.pts.splice(i+1,0,{x:m[0]/W,y:m[1]/H,hx:v[0]/W,hy:v[1]/H});pSel=i+1}
+let lastDown=0,lastAt=[0,0];
+function fDown(e){const m=pos(e),dbl=e.timeStamp-lastDown<380&&Math.hypot(m[0]-lastAt[0],m[1]-lastAt[1])<8/scale;lastDown=e.timeStamp;lastAt=m;document.activeElement?.blur?.();
+ over.setPointerCapture(e.pointerId);
+ if(fTool==="draw"){if(dbl&&draft){finish();return}const[x,y]=snapEnd(m[0],m[1]);if(!draft)draft={type:drawKind,side:1,speed:5,age:"active",note:"",pts:[]};draft.pts.push({x:x/W,y:y/H,hx:null,hy:null});drag={t:"new",x,y};draw();return}
+ const h=hit(m);if(!h){fSel=pSel=-1;refresh();startPan(e);return}
+ if(h.t==="line"&&dbl){fSnap();fSel=h.f;insert(faults[h.f],h.seg,Math.min(.95,Math.max(.05,h.u)));touched();return}
+ const before=JSON.stringify([faults,seed,fEdited,$("#sugT").textContent]);
+ if(h.t==="handle")drag={...h,before};
+ else if(h.t==="pt"){fSel=h.f;pSel=h.i;const q=faults[h.f].pts[h.i],mates=isEnd(faults[h.f],h.i)?faults.flatMap((f,k)=>k===h.f?[]:[0,f.pts.length-1].map(i=>f.pts[i]).filter(p=>Math.abs((p.x-q.x+1.5)%1-.5)*W<1.5&&Math.abs(p.y-q.y)*H<1.5)):[];drag={...h,before,mates}}
+ else{fSel=h.f;pSel=-1;drag={...h,before,from:m,orig:JSON.stringify(faults[h.f].pts)}}
+ refresh()}
+function fMove(){if(!drag){if(view==="paint"){const h=fTool==="edit"&&hit(mouse);over.style.cursor=fTool==="draw"?"crosshair":h?(h.t==="line"?"move":"grab"):"default"}if(draft)drawOver();return}
+ const m=[mouse[0]-(drag.o||0),mouse[1]];
+ if(drag.t==="new"){const q=draft.pts.at(-1),dx=m[0]-drag.x,dy=m[1]-drag.y;if(Math.hypot(dx,dy)>5/scale){q.hx=dx/W/HV;q.hy=dy/H/HV}drawOver();return}
+ if(!drag.moved){if(Math.hypot(mouse[0]-lastAt[0],mouse[1]-lastAt[1])<3/scale)return;drag.moved=true}
+ const f=faults[fSel];
+ if(drag.t==="handle"){const q=f.pts[pSel];q.hx=drag.s*(m[0]/W-q.x)/HV;q.hy=drag.s*(m[1]/H-q.y)/HV}
+ else if(drag.t==="pt"){let[x,y]=m;if(isEnd(f,pSel)&&!drag.mates.length)[x,y]=snapEnd(x,y,f);y=Math.max(0,Math.min(H,y));const q=f.pts[pSel],dx=x/W-q.x,dy=y/H-q.y;for(const p of[q,...drag.mates]){p.x+=dx;p.y+=dy}}
+ else{const p=JSON.parse(drag.orig),dx=(mouse[0]-drag.from[0])/W,dy=(mouse[1]-drag.from[1])/H;f.pts=p.map(q=>({...q,x:q.x+dx,y:q.y+dy}))}
+ drawOver()}
+function fUp(){if(!drag)return;const d=drag;drag=null;if(d.moved){fUndo.push(d.before);touched()}else refresh()}
+function finish(){if(draft){const p=draft.pts;while(p.length>1&&Math.hypot((p.at(-1).x-p.at(-2).x)*W,(p.at(-1).y-p.at(-2).y)*H)<4/scale)p.pop();if(p.length>1){fSnap();faults.push(draft);fSel=faults.length-1;pSel=-1;fTool="edit";draft=null;touched()}else{draft=null;say("A fault needs at least two points.",3500)}}refresh()}
+const raise=()=>{if(draft)finish();if(!faults.length){say("Draw at least one fault line first, or use a suggestion.");return}work("Raising mountains along the faults",async()=>{
+ const j=await api("tectonics",{faults,islands:$("#isl").checked});j.g=grid(j.grid);j.final=dec16(j.final);j.land=dec(j.land);j.mount=dec(j.mount);j.status=new Uint8Array(j.final.length);j.biomes=biomesIn(j.final);result=j;const im={};
+ for(const k in j.images){const i=new Image;i.src="data:image/png;base64,"+j.images[k];await i.decode();im[k]=i}imgs=im;view="biomes";pSel=-1;
+ const box=$("#report"),n=j.islands;box.innerHTML=`<p>Highest point ${j.top.toLocaleString()} m.${n?` The faults made ${n} new ${n===1?"island or stretch":"islands or stretches"} of coast.`:""}</p><h2>Climates and biomes</h2>`+j.world.map(c=>`<div class="bar"><i style="background:${c.colour}"></i><span><b>${c.code}</b> ${c.name}</span><em>${c.share<1?"&lt;1":Math.round(c.share)}%</em></div>`).join("")+"<h2>What each fault did</h2>";
+ j.report.forEach(r=>{const b=document.createElement("button");b.className="res";b.innerHTML=`<div class="t"><b>${r.title}</b>${r.km?`<span class="v">${r.km.toLocaleString()} km</span>`:""}</div>`+r.text.map(t=>`<p>${t}</p>`).join("");
+  b.onclick=()=>{fSel=r.index;pSel=-1;fTool="edit";{const q=faults[r.index]?.pts;if(q)centre(...["x","y"].map(k=>q.reduce((a,p)=>a+p[k],0)/q.length))}$$(".res").forEach(x=>x.classList.toggle("on",x===b));view="paint";refresh()};box.append(b)});
+ const u=document.createElement("button");u.textContent="Use this terrain for climate painting";u.style.margin="8px 0";u.onclick=()=>useTerrain(j);box.append(u);
+ box.insertAdjacentHTML("beforeend",'<p class="mut">Your map then keeps these mountains and new islands, and you can paint climates on top of them.</p>')})};
+async function useTerrain(j){if(paint.some(v=>v<255)&&!confirm("Your painted climates stay, but the land and mountains will be replaced. Continue?"))return;
+ await work("Moving the terrain over",async()=>{const l=j.land.slice(),keep=paint,m=j.mount.slice();await api("map",{land:enc(l),w:W,h:H});land=l;paint=keep.map((v,i)=>l[i]?v:255);mount=m;tect=true;undo=[];fEdited=true;dirty=true;mode="paint";view="natural";await newWorld();say("Your mountains are in place. This is the climate they cause. Go to “My painting” to ask for changes.",9000)})}
+const faultText=()=>"Climates, share of land:\n"+result.world.map(c=>`  - ${c.code} ${c.name} (${c.biome}): ${c.share}%`).join("\n")+"\n\nFaults:\n"+result.report.map((r,i)=>`${i+1}. ${r.title}, ${r.km||0} km\n`+r.text.map(t=>"  - "+t).join("\n")).join("\n");
+
+// saving
+function dl(name,href){const a=document.createElement("a");a.href=href;a.download=name;a.click()}
+const text=(n,t,k="text/plain")=>{const u=URL.createObjectURL(new Blob([t],{type:k}));dl(n,u);setTimeout(()=>URL.revokeObjectURL(u),2000)};
+$("#exp").onchange=e=>{const v=e.target.value;e.target.value="";if(!v||!result)return;
+ if(v==="report")text("world report.txt","KOPPEN WORLD BUILDER REPORT\n\n"+(result.world?faultText():result.report.map(r=>`${r.code} ${r.name} (${r.where}): ${V[r.verdict]}, ${r.share}% of the painted area\n`+[...r.built,...r.why,...r.fix,r.climate].map(t=>"  - "+t).join("\n")).join("\n\n"))+`\n\nHeightmap scale: black = 0 m (sea), white = 9,000 m. Highest point ${result.top.toLocaleString()} m.\n`);
+ else dl({climate:"climate map",biomes:"biome map",terrain:"terrain map",height:"heightmap",rain:"rain map",temp:"temperature map"}[v]+".png","data:image/png;base64,"+(v==="height"?result.height16:result.images[v]))};
+$("#saveP").onclick=()=>{const s={};for(const k of["top","bottom","projection","warming","tilt","preset"])s[k]=$("#"+k).value;text("koppen project.json",JSON.stringify({app:"koppen",w:W,h:H,land:enc(land),paint:enc(paint),mount:enc(mount),faults,tect,isEarth,seed,mode,s}),"application/json");dirty=false};
+$("#loadP").onclick=()=>$("#fPro").click();
+$("#fPro").onchange=e=>{const f=e.target.files[0];e.target.value="";if(f&&sure())work("Loading project",async()=>{let p;try{p=JSON.parse(await f.text())}catch{}if(p?.app!=="koppen")throw Error("That is not a Köppen World Builder project.");
+ setMap(await api("map",{land:p.land,w:p.w,h:p.h}));paint=dec(p.paint);mount=dec(p.mount);faults=p.faults||[];fEdited=!!faults.length;tect=!!p.tect;isEarth=!!p.isEarth;seed=p.seed||0;mode=p.mode||"paint";for(const k in p.s)if($("#"+k))$("#"+k).value=p.s[k];dirty=false;await newWorld()})};
+addEventListener("beforeunload",e=>{if(dirty)e.preventDefault()});
+refresh();
+</script></body></html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def reply(self, body, kind="application/json", code=200):
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def local(self):
+        return self.headers.get("Host", "").split(":")[0] in ("127.0.0.1", "localhost")
+
+    def do_GET(self):
+        if not self.local():
+            return self.reply(b"{}", code=403)
+        if self.path == "/":
+            info = json.dumps([{"code": c[0], "name": c[1], "rgb": c[2], "need": c[3]} for c in CLASSES])
+            return self.reply(PAGE.replace("/*CLASSES*/", info).replace("/*BIOMEOF*/", json.dumps(BIOME_OF.tolist())).replace("/*BIOMES*/", json.dumps([[b[0], b[1]] for b in BIOMES])).encode(), "text/html; charset=utf-8")
+        if self.path == "/api/progress":
+            return self.reply(json.dumps({"step": APP.step}).encode())
+        self.reply(b"{}", code=404)
+
+    def do_POST(self):
+        # The custom header keeps other web pages from talking to this program.
+        if not self.local() or self.headers.get("X-Koppen") != "1":
+            return self.reply(b"{}", code=403)
+        try:
+            q = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            job = {"/api/map": APP.load, "/api/world": APP.make_world, "/api/why": APP.why, "/api/solve": APP.solve,
+                   "/api/suggest": APP.suggest, "/api/tectonics": APP.tectonics}[self.path]
+            with APP.lock:
+                out = job(q)
+            self.reply(json.dumps(out).encode())
+        except ValueError as e:
+            self.reply(json.dumps({"error": str(e)}).encode(), code=400)
+        except (BrokenPipeError, ConnectionError):
+            pass
+        except Exception as e:
+            traceback.print_exc()
+            self.reply(json.dumps({"error": f"Something went wrong: {e}"}).encode(), code=500)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Köppen World Builder")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--no-browser", action="store_true")
+    a = ap.parse_args()
+    srv = None
+    for port in list(range(a.port, a.port + 20)) + [0]:
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+            break
+        except OSError:
+            continue
+    if srv is None:
+        sys.exit("Could not open a local port.")
+    url = f"http://127.0.0.1:{srv.server_address[1]}/"
+    print(f"Köppen World Builder is running at {url}\nKeep this window open. Press Ctrl+C to stop.", flush=True)
+    if not a.no_browser:
+        threading.Timer(.4, webbrowser.open, [url]).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
+if __name__ == "__main__":
+    main()
