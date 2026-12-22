@@ -104,6 +104,17 @@ For each fault you can also set:
 
 Click **Raise mountains** to see the result. Then **Use this terrain for climate painting** takes the new land and mountains into mode 1.
 
+## Continental drift
+
+Open a map, then click **Simulate drift** to watch the plates move up to 200 million years forward or backward.
+
+- Drag the time slider or press **Play**.
+- Plates are listed with their speed in cm per year. Point at the map to see which plate is where.
+- Switch to the sea-floor age view to see where new ocean has formed.
+- Click **Climate then** to simulate the climate at the time shown.
+
+The sample Earth uses real plate data. It is a simplified model: see [Science and sources](#science-and-sources).
+
 ## Planet settings
 
 - **Warming** makes the whole planet hotter or colder than Earth.
@@ -140,3 +151,44 @@ Good to know:
 | "The program is not running any more" | Start it again from the terminal and reload the page. Save your project often, because unsaved work is lost on reload |
 | Land and sea are swapped | Click **Swap land/sea** |
 | Results look wrong for an island | Check **Map shows**. The program assumes a whole planet until you change it |
+
+## Science and sources
+
+This section explains where the Earth plate data comes from, what equations `drift.py` uses, and what is simplified.
+
+### Plate motion and boundary data
+
+When you simulate Earth (using the built-in Earth map or `make_plates(elevation, earth=True)`), the 14 major plates and their present-day rotation rates come from `data/earth_plates.json`:
+
+- **Euler poles and reference frame:** Taken from **NNR-MORVEL56** (Table 1 of Argus, Gordon, and DeMets, 2011, *Geochem. Geophys. Geosyst.*, 12, Q11001, doi:10.1029/2011GC003751). The reference frame is **no-net-rotation (NNR)**, meaning the global average rotation of all plates together is zero, with anticlockwise rotation seen from above the pole treated as positive. The Africa plate uses the paper's Nubia plate.
+- **Plate boundary outlines:** Hand-simplified polygons based on **Bird (2003) PB2002** (doi:10.1029/2001GC000252). Each boundary uses only a small number of vertices, and smaller microplates (such as Somalia, Sunda, Amur, Okhotsk, and Scotia) are merged into their neighboring major plates.
+
+### Physics used in `drift.py`
+
+- **Rigid rotation on a sphere:** Each plate rotates rigidly around its fixed Euler pole on a sphere of radius **6,371 km** using Rodrigues' rotation formula. Surface speed at any point depends on its angular distance from the pole (`1 degree/Myr` at 90 degrees from the pole is about `11.12 cm/yr`).
+- **Seafloor age and cooling depth:** Where plates pull apart, new ocean floor forms at age `0 Myr` and depth `2,600 m` (`-2,600 m` elevation). As the seafloor ages and cools, its depth follows the half-space cooling relation:
+
+  `depth_m = 2600 + 350 * sqrt(age_Myr)` (for ages up to 80 Myr)
+
+  Past 80 Myr, the curve flattens smoothly toward a **6,000 m** cap (`-6,000 m` elevation), matching plate-cooling behavior so old ocean basins do not deepen forever. Initial ages at `t = 0` are estimated from each ocean cell's distance to the nearest spreading boundary divided by half of its spreading rate.
+- **Crustal thickening, isostatic uplift, and erosion:** Continental crust starts at `35 km` thick (at `400 m` elevation) and floats on denser mantle using Airy isostasy (`2,800 kg/m^3` crust on `3,300 kg/m^3` mantle):
+
+  `elevation_m = 400 + (thickness_km - 35) * 1000 * (1 - 2800 / 3300)`
+
+  When continents collide, crust thickens toward a `80 km` maximum (about `7,200 m`, Tibet-like) with initial uplift at `1,000 m/Myr` (`1 mm/yr`). Subduction beneath a continent builds a lower volcanic arc (up to `60 km` thick at one-quarter the uplift rate). All terrain is capped at `8,800 m` and wears down through exponential erosion of relief above `1,000 m` with a `100 Myr` e-folding time.
+
+### What is simplified
+
+This is a fast, worldbuilding-grade model rather than a research geodynamics simulator:
+
+- **Fixed Euler poles:** Every plate keeps one constant rotation pole and rate (Earth's measured rates stay fixed; generated worlds slow down during continental collisions). Real plates change speed and direction, split apart, or merge over tens of millions of years.
+- **No mantle dynamics:** There is no mantle convection, slab pull, ridge push, or plastic deformation of continents. One rigid plate overrides the other at collisions (for Earth, India is kept on top of Eurasia so rigid rotation does not hide the subcontinent beneath Asia).
+- **Backward drift is extrapolation:** Running time backward simply reverses present-day plate motions rather than reconstructing historical supercontinents or past plate reorganizations.
+- **Simplified outlines and climate:** Plate boundaries are coarse polygons with microplates merged, and both elevation and Koppen climate steps are approximate rather than full ocean-atmosphere general circulation models.
+
+## Running tests
+
+```
+python -m pip install -r requirements.txt
+python -m pytest
+```
