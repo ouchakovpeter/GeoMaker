@@ -1,6 +1,6 @@
 # GeoMaker
 
-A worldbuilding tool that connects mountains and climate. It works in both directions:
+A worldbuilding tool that connects mountains and climate. It works in both directions, and you can move your work back and forth between them:
 
 - **Climates → mountains:** paint the climates you want, and it finds the mountains, high ground or ocean currents that would cause them. If nothing could, it refuses and tells you why.
 - **Faults → climates:** draw tectonic faults, and it raises mountains and islands along them, then shows the climates and biomes that follow.
@@ -11,7 +11,7 @@ Climates use the 30 classes of the [Köppen climate classification](https://en.w
 
 ## Install and run
 
-You need Python 3.8 or newer.
+You need Python 3.8 or newer. Download the whole project: the program needs `drift.py`, `rivers.py` and the `data` folder next to it.
 
 ```
 python -m pip install pillow numpy
@@ -46,6 +46,30 @@ Set the latitudes before you start painting or editing. They decide the temperat
 
 The brush stays the same size on screen, so zoom in to paint small details. Point at any place to read its climate, temperature and rain.
 
+## Adding a heightmap
+
+If you already have the terrain, open the black and white silhouette map first, then click **Add heightmap**. Black is sea level and white is the highest ground. The program builds the terrain and shows the climates, rivers and faults that go with it.
+
+- **White means** sets how high pure white is. Heightmaps exported from this program use 9,000 m.
+- **Swap high and low** is for heightmaps where white is low.
+- PNG, JPG and TIF work. A 16-bit PNG or TIF is best: 8-bit pictures have only 256 steps, so they are smoothed a little.
+- The heightmap is stretched to fit your map, so both pictures should show the same area. Only land from the silhouette is used.
+
+You can then paint climates on top, or change the ground with the terrain brushes. In mode 2, **Keep the imported heightmap under these mountains** decides whether the faults add to it or replace it.
+
+## Rivers and wetlands
+
+Every result has a **Rivers** view with likely rivers, lakes, swamps, bogs, marshes and mangrove coasts.
+
+- **River detail** shows only the largest rivers or many small ones.
+- **Show rivers on every result map** adds them to the other views.
+- Click a river in the list to highlight it, or point at the map to read what is there.
+- Dashed rivers are often dry.
+
+Rivers follow the terrain downhill, fed by the simulated rain minus evaporation. Hollows fill up until they spill over. In dry places they may never spill, which leaves a salt lake. Wetlands appear on flat, wet ground close to the level of a river.
+
+If you didn't import a heightmap, the program invents gentle lowland relief to guide the rivers between the mountains.
+
 ## Mode 1: Climates → mountains
 
 1. Pick a climate on the left. The map then shows where it can exist:
@@ -65,11 +89,28 @@ Each painted region gets one of these results:
 | Partly possible | Only part of the region works |
 | Refused | Nothing the program tried makes it work. The area shows the climate it would really have |
 
-Other tools:
+**Let me paint impossible places too** turns off the block. Those places are still checked when you build.
 
-- **Mountain** adds mountains you already know you want.
-- **Erase** removes painted climates and mountains.
-- **Let me paint impossible places too** turns off the block. Those places are still checked when you build.
+### Terrain brushes
+
+| Brush | What it does |
+|---|---|
+| Mountain | Adds mountains that you want |
+| Erase mountains | Removes mountains only. Climates and marked areas stay |
+| No mountains | Marks land where nothing should rise above about 1,000 m |
+| Keep low | Marks land that should stay below about 200 m |
+| Erase areas | Removes the "No mountains" and "Keep low" marks only |
+| Erase climate | Removes painted climates only |
+| Erase all | Removes everything under the brush |
+
+### If they disagree
+
+Sometimes a climate needs mountains where you don't want any. Choose who wins:
+
+- **Elevation first:** your mountains and marked areas stay as they are, and the climate changes to fit them. Climates that no longer work are refused.
+- **Climate first:** your painted climates win. The program still avoids marked areas when it can, but it builds on them if a climate needs it, and it may lower mountains you painted. The result tells you when it does.
+
+You can also build with only mountains and no painted climates, to see what they cause.
 
 ## Mode 2: Faults → climates
 
@@ -96,13 +137,26 @@ The program looks at your coastlines and suggests likely faults. Click **Next** 
 | Pulling apart | Rift valleys | Underwater ridges, sometimes an island |
 | Sliding past | Short, broken ridges | Nothing visible |
 
-For each fault you can also set:
+For each fault you can also set (depending on its type):
 
 - **Plate speed:** faster plates make higher mountains.
 - **Age:** older faults make lower, worn-down mountains.
 - **Flip side:** when plates push together, the teeth on the line point to the side where mountains or islands rise.
 
-Click **Raise mountains** to see the result. Then **Use this terrain for climate painting** takes the new land and mountains into mode 1.
+- **Set heights by hand:** replaces plate speed with your own range height, plateau height and width. The mountains then stand right on the line.
+
+Click **Raise mountains** to see the result.
+
+## Moving between the modes
+
+**From climates to faults.** Every time you build a world, the program also traces its mountains as fault lines. They load into mode 2 by themselves, unless you have edited faults there. In that case, click **Edit them as faults** under the result, or **Load these faults** in mode 2. Undo brings your earlier faults back.
+
+**From faults to climates.** Under the result in mode 2, choose one:
+
+- **Take the terrain and climates:** the result becomes your painting, so you can repaint parts of it.
+- **Take the terrain only:** keeps the climates you had already painted.
+
+**Changing the program's mountains with brushes.** Click **Keep these mountains** under a result in mode 1. They become part of your painting, so you can erase them or add to them.
 
 ## Continental drift
 
@@ -125,7 +179,7 @@ Changing any planet or map setting clears the last result, but keeps your painti
 ## Saving
 
 - **Save project** stores the map, painting, faults and settings in one file. **Load project** opens it again.
-- **Export** saves the climate, biome, terrain, rain and temperature maps as PNG images, a text report, and a 16-bit heightmap for other programs. In the heightmap, black is sea level and white is 9,000 m.
+- **Export** saves the climate, biome, terrain, river, rain and temperature maps as PNG images, a text report, and a 16-bit heightmap for other programs. In the heightmap, black is sea level and white is 9,000 m.
 
 `Ctrl+Z` (`Cmd+Z` on a Mac) undoes the last change.
 
@@ -141,7 +195,9 @@ Good to know:
 - A few percent of places marked impossible are blocked by mistake.
 - Anything beyond the edge of the map counts as ocean, except on maps that wrap around the whole planet.
 - Magic and volcanic heat are not included.
-- Mountains painted by hand in mode 1 are ignored in mode 2.
+- River flow figures are rough. On the sample Earth, rivers carried about a third of the water that real ones do, so use them to compare rivers, not as exact values.
+- Going from mountains to faults is close but not exact. In testing, 87-99% of the land kept the same climate, lowest on a small island. Details can shift.
+- "No mountains" and "Keep low" areas also limit mountains in mode 2, unless **Climate first** is on.
 
 ## Problems
 
@@ -185,6 +241,14 @@ This is a fast, worldbuilding-grade model rather than a research geodynamics sim
 - **No mantle dynamics:** There is no mantle convection, slab pull, ridge push, or plastic deformation of continents. One rigid plate overrides the other at collisions (for Earth, India is kept on top of Eurasia so rigid rotation does not hide the subcontinent beneath Asia).
 - **Backward drift is extrapolation:** Running time backward simply reverses present-day plate motions rather than reconstructing historical supercontinents or past plate reorganizations.
 - **Simplified outlines and climate:** Plate boundaries are coarse polygons with microplates merged, and both elevation and Koppen climate steps are approximate rather than full ocean-atmosphere general circulation models.
+
+### Rivers and wetlands (`rivers.py`)
+
+- **Runoff** is yearly rain minus evaporation from Turc's (1954) formula, which needs only rain and mean temperature.
+- **Filling hollows** uses the priority-flood method (Barnes, Lehman and Mulla, 2014, *Computers & Geosciences*, 62, 117-127).
+- **Flow** goes from each cell to its steepest lower neighbour. Rivers lose some water while crossing dry land.
+- **Wetlands** are scored from slope, height above the nearest river, and rain compared with evaporation. The wettest few percent of land are shown.
+- **Not included:** groundwater, glaciers, dams, and rivers carving their own valleys.
 
 ## Running tests
 
