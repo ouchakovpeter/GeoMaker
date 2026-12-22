@@ -8,7 +8,7 @@ GEOTHING_DIR = Path(__file__).resolve().parent.parent
 if str(GEOTHING_DIR) not in sys.path:
     sys.path.insert(0, str(GEOTHING_DIR))
 
-import koppen_world_builder as kwb
+import geomaker as kwb
 
 
 # ---------------------------------------------------------------------------

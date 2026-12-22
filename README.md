@@ -15,7 +15,7 @@ You need Python 3.8 or newer. Download the whole project: the program needs `dri
 
 ```
 python -m pip install pillow numpy
-python koppen_world_builder.py
+python geomaker.py
 ```
 
 The program opens in your web browser, but it runs only on your computer. Keep the terminal window open while you use it, and press `Ctrl+C` there to stop it.
@@ -70,6 +70,15 @@ Rivers follow the terrain downhill, fed by the simulated rain minus evaporation.
 
 If you didn't import a heightmap, the program invents gentle lowland relief to guide the rivers between the mountains.
 
+## Satellite view
+
+Every result has a **Satellite** view that shows the world as it might look from space: forests, deserts, bare rock, rivers, shallow seas, snow and ice.
+
+- Ice caps and sea ice form wherever the simulated temperature is low enough, so an Earth-like planet gets them at both poles. Raise **Warming** and they shrink or vanish. Lower it and they spread.
+- **Time of year:** "Lasting ice only" leaves out seasonal snow. January and July add it.
+- **Show clouds** adds clouds where the climate is damp.
+- Save the picture with **Export**. In the drift simulation, use **Satellite then**.
+
 ## Mode 1: Climates → mountains
 
 1. Pick a climate on the left. The map then shows where it can exist:
@@ -95,13 +104,20 @@ Each painted region gets one of these results:
 
 | Brush | What it does |
 |---|---|
-| Mountain | Adds mountains that you want |
+| Raise land | Builds up ridges, spurs and valleys. Hold still or go over a spot again to make it higher, up to **Peak height** |
+| Lower land | Wears the land down. Keep going to reach 0 m, which is sea level |
 | Erase mountains | Removes mountains only. Climates and marked areas stay |
 | No mountains | Marks land where nothing should rise above about 1,000 m |
 | Keep low | Marks land that should stay below about 200 m |
 | Erase areas | Removes the "No mountains" and "Keep low" marks only |
 | Erase climate | Removes painted climates only |
 | Erase all | Removes everything under the brush |
+
+**Strength** sets how fast Raise land and Lower land work. Both also reshape an imported heightmap. Lowering land doesn't turn it into sea.
+
+If you pick Raise land, Lower land or Erase mountains after building, the mountains that the program made join your painting, so you can shape them too.
+
+**Your mountains also make faults.** Switch to **Faults → climates** after brushing, and each range is traced as a fault line. Faults that you edited by hand are never replaced: click **Load these faults** when you want the traced ones.
 
 ### If they disagree
 
@@ -110,7 +126,7 @@ Sometimes a climate needs mountains where you don't want any. Choose who wins:
 - **Elevation first:** your mountains and marked areas stay as they are, and the climate changes to fit them. Climates that no longer work are refused.
 - **Climate first:** your painted climates win. The program still avoids marked areas when it can, but it builds on them if a climate needs it, and it may lower mountains you painted. The result tells you when it does.
 
-You can also build with only mountains and no painted climates, to see what they cause.
+You can also build with only mountains, or with nothing painted at all, to see the climates and the satellite view that follow.
 
 ## Mode 2: Faults → climates
 
@@ -149,14 +165,14 @@ Click **Raise mountains** to see the result.
 
 ## Moving between the modes
 
-**From climates to faults.** Every time you build a world, the program also traces its mountains as fault lines. They load into mode 2 by themselves, unless you have edited faults there. In that case, click **Edit them as faults** under the result, or **Load these faults** in mode 2. Undo brings your earlier faults back.
+**From mountains to faults.** When you build a world, or switch modes after brushing mountains, the program traces the mountains as fault lines. They load into mode 2 by themselves, unless you have edited faults there. In that case, click **Edit them as faults** under the result, or **Load these faults** in mode 2. Undo brings your earlier faults back.
 
 **From faults to climates.** Under the result in mode 2, choose one:
 
 - **Take the terrain and climates:** the result becomes your painting, so you can repaint parts of it.
 - **Take the terrain only:** keeps the climates you had already painted.
 
-**Changing the program's mountains with brushes.** Click **Keep these mountains** under a result in mode 1. They become part of your painting, so you can erase them or add to them.
+**Changing the program's mountains with brushes.** Click **Keep these mountains** under a result in mode 1. They become part of your painting, so you can raise, lower or erase them.
 
 ## Continental drift
 
@@ -165,7 +181,7 @@ Open a map, then click **Simulate drift** to watch the plates move up to 200 mil
 - Drag the time slider or press **Play**.
 - Plates are listed with their speed in cm per year. Point at the map to see which plate is where.
 - Switch to the sea-floor age view to see where new ocean has formed.
-- Click **Climate then** to simulate the climate at the time shown.
+- Click **Climate then** or **Satellite then** to see the climate, or the view from space, at the time shown.
 
 The sample Earth uses real plate data. It is a simplified model: see [Science and sources](#science-and-sources).
 
@@ -179,7 +195,7 @@ Changing any planet or map setting clears the last result, but keeps your painti
 ## Saving
 
 - **Save project** stores the map, painting, faults and settings in one file. **Load project** opens it again.
-- **Export** saves the climate, biome, terrain, river, rain and temperature maps as PNG images, a text report, and a 16-bit heightmap for other programs. In the heightmap, black is sea level and white is 9,000 m.
+- **Export** saves the climate, biome, satellite, terrain, river, rain and temperature maps as PNG images, a text report, and a 16-bit heightmap for other programs. In the heightmap, black is sea level and white is 9,000 m.
 
 `Ctrl+Z` (`Cmd+Z` on a Mac) undoes the last change.
 
@@ -238,9 +254,16 @@ When you simulate Earth (using the built-in Earth map or `make_plates(elevation,
 This is a fast, worldbuilding-grade model rather than a research geodynamics simulator:
 
 - **Fixed Euler poles:** Every plate keeps one constant rotation pole and rate (Earth's measured rates stay fixed; generated worlds slow down during continental collisions). Real plates change speed and direction, split apart, or merge over tens of millions of years.
+- **Plates stay whole:** Where plates overlap, one whole plate goes on top, and small slivers that would break off join the plate around them. Real plates do break up. Islands on a sinking plate are scraped off onto the plate above, and small new islands slowly sink.
 - **No mantle dynamics:** There is no mantle convection, slab pull, ridge push, or plastic deformation of continents. One rigid plate overrides the other at collisions (for Earth, India is kept on top of Eurasia so rigid rotation does not hide the subcontinent beneath Asia).
 - **Backward drift is extrapolation:** Running time backward simply reverses present-day plate motions rather than reconstructing historical supercontinents or past plate reorganizations.
 - **Simplified outlines and climate:** Plate boundaries are coarse polygons with microplates merged, and both elevation and Koppen climate steps are approximate rather than full ocean-atmosphere general circulation models.
+
+### Satellite view
+
+- **Land ice** appears where even the warmest month is close to freezing, and spreads a little over cold ground nearby. There is no simulation of ice thickness or flow.
+- **Sea ice** follows the simulated sea temperature.
+- **Ground colour** comes from rain, temperature and height. Clouds are decorative, but are placed where it is damp.
 
 ### Rivers and wetlands (`rivers.py`)
 

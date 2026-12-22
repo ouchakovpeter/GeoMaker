@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 import drift
-from koppen_world_builder import World, rough_earth
+from geomaker import World, rough_earth
 
 
 @pytest.fixture(scope="module")

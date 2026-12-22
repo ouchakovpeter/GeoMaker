@@ -2,10 +2,11 @@
 
 This is a simplified, worldbuilding-grade model. It uses a few real geophysical relations,
 but there is no mantle convection, no slab pull or other forces, and poles never change:
-* every plate turns rigidly about one fixed Euler pole;
+* every plate turns rigidly about one fixed Euler pole, and stays in one piece: loose fragments join the plate
+  around them, islands on a sinking plate stick to the plate above;
 * crust is "continental" when it is above sea level (elevation > 0 m);
-* where plates overlap, one stays on top and the crust underneath is destroyed: land beats
-  sea floor, and of two sea floors the older (colder, denser) one sinks
+* where plates overlap, one stays on top and the crust underneath is destroyed: continents beat
+  sea floor, and of two sea floors that of the plate with the older (colder, denser) floor sinks
   (continents colliding thicken the crust into a mountain belt; sea floor sinking
   under a plate builds a volcanic arc);
 * where plates pull apart, new sea floor of age 0 appears, and it deepens as it ages
@@ -92,7 +93,7 @@ def _unit(lat, lon):
     return np.array([np.cos(a) * np.cos(o), np.cos(a) * np.sin(o), np.sin(a)])
 
 
-def _sources(V, xyz, plate, angle, H, W):
+def _sources(V, xyz, plate, angle, H, W, exact=True):
     """For each cell, the flat index of the t = 0 cell that has turned onto it (rotated by -angle).
 
     `xyz` is V as three float32 arrays, 5x faster. Cells that land within rounding error of a cell
@@ -108,6 +109,10 @@ def _sources(V, xyz, plate, angle, H, W):
     rowf = (np.float32(np.pi / 2) - np.arcsin(np.clip(z, -1, 1))) * deg * np.float32(H / 180)
     colf = (np.arctan2(y, x) + np.float32(np.pi)) * deg * np.float32(W / 360)
     row, col = rowf.astype(np.intp), colf.astype(np.intp)
+    if not exact:
+        np.clip(row, 0, H - 1, out=row)
+        col[col >= W] -= W
+        return row * W + col
     half, edge = np.float32(.5), np.float32(.5 - 1e-3)
     doubt = np.flatnonzero((np.abs(rowf - row - half) > edge) | (np.abs(colf - col - half) > edge)
                            | (np.abs(z) > np.float32(.999)))
@@ -157,8 +162,63 @@ def _fill(owner):
     return flat.reshape(owner.shape)
 
 
+def _smooth(a, n=1, wrap=True):
+    """A soft average of a grid with its neighbours, n times. Wraps east-west."""
+    a = np.asarray(a, np.float32)
+    for _ in range(n):
+        a = (np.roll(a, 1, 1) + 2 * a + np.roll(a, -1, 1)) / 4
+        a = (np.concatenate([a[:1], a[:-1]]) + 2 * a + np.concatenate([a[1:], a[-1:]])) / 4
+    return a
+
+
+def _texture(H, W, rng, cells=30):
+    """Smooth random numbers from 0 to 1, about `cells` blobs around the globe."""
+    out = np.zeros((H, W), np.float32)
+    for k in (1, 2):
+        g = rng.random((max(2, cells * k // 2), max(2, cells * k))).astype(np.float32)
+        g = np.concatenate([g, g[:, :1]], 1)            # meets itself at the date line
+        out += np.asarray(Image.fromarray(g).resize((W + W // (cells * k), H), Image.Resampling.BICUBIC))[:, :W] / k
+    lo, hi = np.percentile(out, (1, 99))
+    return np.clip((out - lo) / (hi - lo), 0, 1)
+
+
+def _whole(owner, area, keep=.4):
+    """Plates stay in one piece: loose fragments go to the plate around them.
+
+    A fragment may stay only while it is at least `keep` times as large as its plate's main body,
+    as when a continent has cut a plate in two.
+    """
+    from geomaker import label
+    H, W = owner.shape
+    loose = np.zeros((H, W), bool)
+    for i in np.unique(owner):
+        lab, count = label(owner == i, True)
+        if count > 1:
+            size = np.bincount(lab.ravel(), area, count + 1)
+            size[0] = 0
+            loose |= (size < keep * size.max())[lab] & (lab > 0)
+    if not loose.any():
+        return owner
+    return _fill(np.where(loose, -1, owner))
+
+
+def _even(owner):
+    """Straighten ragged borders: a cell joins a neighbour that holds at least 5 of the 8 cells around it."""
+    nb, flat = _neighbours(*owner.shape), owner.ravel()
+    around = flat[nb]
+    edge = np.flatnonzero((around != flat).sum(0) >= 5)
+    if not len(edge):
+        return owner
+    ring = np.sort(around[:, edge], 0)
+    same = (ring[4:] == ring[:-4])                      # 5 equal values in a sorted list of 8
+    pick = np.where(same.any(0), ring[same.argmax(0), np.arange(len(edge))], flat[edge])
+    out = flat.copy()
+    out[edge] = pick
+    return out.reshape(owner.shape)
+
+
 def _is_builtin_earth(elevation):
-    from koppen_world_builder import rough_earth
+    from geomaker import rough_earth
     H, W = elevation.shape
     real = np.asarray(Image.fromarray(rough_earth(720)).resize((W, H), Image.Resampling.NEAREST))
     land = elevation > 0
@@ -204,7 +264,7 @@ def make_plates(elevation, seed=0, n=8, earth=None):
     warped /= np.linalg.norm(warped, axis=1, keepdims=True)
     owner = (warped @ np.array(seeds).T).argmax(1).reshape(H, W)
     # A continent rides on one plate (with a rim of sea floor); only supercontinents get cut up.
-    from koppen_world_builder import label
+    from geomaker import label
     ground = elevation > 0
     lab, count = label(ground, True)
     size = np.bincount(lab.ravel(), np.repeat(np.cos(np.radians(90 - (np.arange(H) + .5) * 180 / H)), W))
@@ -254,7 +314,7 @@ def _initial_age(V, owner, sea, omega):
 
 
 def _elevation_of(world):
-    """A whole-globe elevation grid from an elevation array or a koppen_world_builder.World."""
+    """A whole-globe elevation grid from an elevation array or a geomaker.World."""
     if not hasattr(world, "land_hi"):
         e = np.asarray(world, np.float32)
         if e.ndim != 2 or not np.isfinite(e).all():
@@ -289,6 +349,7 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
     if not plates or any(p.mask.shape != (H, W) for p in plates):
         raise ValueError("Need at least one plate, each with a mask shaped like the elevation grid.")
 
+    from geomaker import label
     rng = np.random.default_rng(seed)
     V = _vectors(H, W)
     n, cells = len(plates), np.arange(H * W)
@@ -311,29 +372,40 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
     owner0 = np.where(have.any(0), have.argmax(0), -1).reshape(H, W)
     if (owner0 >= 0).any():
         owner0 = _fill(owner0)
-    age = np.tile(_initial_age(V, owner0, start <= 0, omega), (n, 1))
+    first_age = _initial_age(V, owner0, start <= 0, omega)
+    age = np.tile(first_age, (n, 1))
+    # Where two sea floors meet, the older one sinks. This is settled once per plate, not cell by cell:
+    # otherwise two plates end up woven through each other.
+    mean_age = np.array([np.average(first_age[m], weights=area[m]) if (m := have[i] & (start.ravel() <= 0)).any() else 0.
+                         for i in range(n)])
+    sea_rank = np.argsort(np.argsort(-mean_age, kind="stable"))
+    native = np.stack([p.mask.ravel() & (start.ravel() > 0) for p in plates])    # land from the start
+    bumps = np.stack([_texture(H, W, rng).ravel() for _ in range(2)])     # uneven mountains, island spacing
 
     xyz = [V[:, i].astype(np.float32) for i in range(3)]
     nb = _neighbours(H, W)
-    src, here = np.empty((n, H * W), np.intp), np.empty((n, H * W), bool)
-    e_all, a_all, score = np.empty_like(crust), np.empty_like(age), np.empty_like(age)
+    src, dest = np.empty((n, H * W), np.intp), np.empty((n, H * W), np.intp)
+    here = np.empty((n, H * W), bool)
+    e_all, a_all, score = np.empty_like(crust), np.empty_like(age), np.empty((n, H * W))
 
     def turn(i):                                           # what plate i now has over every cell
         src[i] = s = _sources(V, xyz, plates[i], angle[i], H, W)
+        dest[i] = _sources(V, xyz, plates[i], -angle[i], H, W, False)      # and where each of its own cells is now
         here[i], e_all[i], a_all[i] = have[i].take(s), crust[i].take(s), age[i].take(s)
-        # Land beats sea floor; of two sea floors the younger one stays on top.
-        score[i] = np.where(here[i], np.where(e_all[i] > 0, 1e6 + rank[i], 1e5 - a_all[i]), -1)
+        # Continents ride over sea floor. Islands do not count as continent: they get swept up instead.
+        solid = _smooth((here[i] & (e_all[i] > 0)).reshape(H, W), 3).ravel() > .45
+        score[i] = np.where(here[i], np.where(solid, 1000 + rank[i], sea_rank[i]), -1)
 
-    def keep(i):                                           # write back into plate i, destroy what went under
-        mine = top == i
-        seen = src[i][mine]
-        sunk = np.zeros(H * W, bool)
-        sunk[src[i][under[i]]] = True
-        sunk[seen] = False                                 # still visible somewhere: keep it
-        have[i] &= ~sunk
-        have[i][seen] = True
-        crust[i][seen] = e[mine]
-        age[i][seen] = a[mine]
+    def keep(i):
+        """Write the new state back into plate i's own frame. Every one of its cells looks up where it is
+        now, so nothing is skipped; cells that did not change keep their exact values."""
+        at = dest[i]
+        mine = (top == i)[at]
+        had = have[i]
+        fresh = mine & (~had | swapped[at])
+        crust[i] = np.where(fresh, e[at], np.where(mine, crust[i] + lift[at] * (crust[i] > 0), crust[i]))
+        age[i] = np.where(fresh, a[at], age[i])
+        have[i] = mine
 
     frames = []
     for k in range(int(round(myr / step)) + 1):
@@ -341,46 +413,76 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
         drag += (1 - drag) * .15                           # plates pick up speed again
         angle += speed * drag * dt
         age += dt
+        if k:                                              # erosion
+            crust = np.where(crust > 1000, 1000 + (crust - 1000) * np.exp(-dt / EROSION), crust)
         list(POOL.map(turn, range(n)))
-        top = score.argmax(0)
-        covered = score[top, cells] >= 0
-        e = np.where(covered, e_all[top, cells], 0)
-        a = np.where(covered, a_all[top, cells], 0)           # new sea floor has age 0
-
-        # Plates pulled apart: hand each empty cell to a neighbouring plate, as new sea floor.
-        owner = np.where(covered, top, -1).reshape(H, W)
-        gap = ~covered.reshape(H, W)
-        if gap.all():
+        covered = here.any(0)
+        if not covered.any():
             raise ValueError("The plate masks are all empty.")
-        e = np.where(gap.ravel(), NEW_FLOOR, e).astype(np.float64)
-        holes = np.flatnonzero(gap)
-        ring = np.where(covered[nb[:, holes]], e[nb[:, holes]], 0)
-        land_near = (ring > 0).sum(0)
-        speck = land_near >= 6                             # rounding speck inside a continent
-        e[holes[speck]] = np.where(ring > 0, ring, 0).sum(0)[speck] / land_near[speck]
-        top = _fill(owner).ravel()
+        owner = _fill(np.where(covered, score.argmax(0), -1).reshape(H, W))    # gaps go to the nearest plate
+        if k:
+            for _ in range(2):
+                owner = _even(owner)
+            owner = _whole(owner, area)
+        top = owner.ravel()
 
-        # Plates pushed together.
+        own = here[top, cells]
+        e, a = np.where(own, e_all[top, cells], NEW_FLOOR).astype(np.float64), np.where(own, a_all[top, cells], 0.)
+        swapped = np.zeros(H * W, bool)                    # cells that get crust from another plate
+        lift = np.zeros(H * W)
         under = here & (np.arange(n)[:, None] != top[None, :])
         if k and under.any():
+            # Crust the new owner lacks comes from whoever has it. Islands and slivers of continent on a
+            # sinking plate are scraped off and stick to the plate above.
+            best = np.where(under, np.where(e_all > 0, e_all, -1e5 - a_all), -np.inf).argmax(0)
+            some = under.any(0)
+            e2, a2 = e_all[best, cells], a_all[best, cells]
+            swapped = some & (~own | ((e <= 0) & (e2 > 0)))
+            e, a = np.where(swapped, e2, e), np.where(swapped, a2, a)
+
+        # Small holes that rounding tears in a continent close again.
+        holes = np.flatnonzero(~own & ~swapped)
+        ring = e[nb[:, holes]]
+        closing = (ring > 0).sum(0) >= 6
+        e[holes[closing]] = np.where(ring > 0, ring, 0).sum(0)[closing] / (ring > 0).sum(0)[closing]
+
+        # Plates pushed together.
+        if k and under.any():
             top_land = e > 0
-            sunk_land = (under & (e_all > 0)).any(0)
+            sunk_land = (under & (e_all > 0)).any(0) & ~swapped
             sunk_sea = (under & (e_all <= 0)).any(0)
             crash = (top_land & sunk_land).reshape(H, W)
             trench = (top_land & sunk_sea & ~sunk_land).reshape(H, W)
             ocean_trench = (~top_land & sunk_sea).reshape(H, W)
-            belt = _grow(crash, 3).ravel() & top_land
-            arc = (_grow(trench, 3) & ~trench).ravel() & top_land
             # Thickening crust floats higher, fast at first, levelling off at the thickest crust.
-            for zone, limit, uplift in ((belt, isostatic_elevation(MAX_CRUST), UPLIFT),
-                                        (arc & ~belt, isostatic_elevation(60), UPLIFT / 4)):
-                e[zone] += np.maximum(limit - e[zone], 0) * (1 - np.exp(-uplift * dt / limit))
-            islands = (_grow(ocean_trench, 2) & ~ocean_trench).ravel() & ~top_land & ~under.any(0)
-            islands &= rng.random(H * W) < .008
-            e[islands] = rng.uniform(100, 900, islands.sum())
+            # The push fades with distance, and some stretches of a range grow higher than others.
+            uneven = .45 + .55 * bumps[0].take(src[top, cells])
+            grown = np.zeros(H * W)
+            for zone, limit, uplift in ((crash, isostatic_elevation(MAX_CRUST), UPLIFT),
+                                        (trench, isostatic_elevation(60), UPLIFT / 4)):
+                if zone.any():
+                    push = np.minimum(1, 2.2 * _smooth(_grow(zone, 1), 3)).ravel() * uneven
+                    grown = np.maximum(grown, np.maximum(limit * push - e, 0) * (1 - np.exp(-uplift * dt / limit)))
+            lift = grown * top_land
+            e = e + lift
+            # Sea floor sinking under sea floor feeds a chain of volcanoes behind the trench. The chain has
+            # its place on the upper plate, so later steps add to the same islands.
+            real = ocean_trench & (_smooth(ocean_trench, 2) > .42)      # a wide overlap, not a border that jitters
+            behind = (_grow(real, 3) & ~_grow(real, 1)).ravel() & ~top_land & ~under.any(0) & own
+            spot = bumps[1].take(src[top, cells])
+            born = behind & (spot > .78)
+            e[born] = 150 + 3000 * (spot[born] - .8)
+            swapped |= born
+            # Small islands far from any trench cool, wear down and sink in some tens of millions of years.
+            lab, count = label((e > 0).reshape(H, W), True)
+            small = np.bincount(lab.ravel(), area, count + 1) < 9
+            small[0] = False
+            tired = small[lab].ravel() & ~native[top, src[top, cells]] & ~_grow(real, 4).ravel()
+            lift = np.where(tired, lift - 14 * dt, lift)
+            e = np.where(tired, e - 14 * dt, e)
             land_area = lru_cache(None)(lambda q: (area * (here[q] & (e_all[q] > 0))).sum())
             for i in range(n):
-                hit = under[i] & (e_all[i] > 0) & top_land
+                hit = under[i] & (e_all[i] > 0) & top_land & ~swapped
                 if not hit.any():
                     continue
                 for j in np.unique(top[hit]):
@@ -390,8 +492,6 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
                     slow = np.array([i, j])[free[[i, j]]]
                     drag[slow] = np.maximum(.2, drag[slow] * (1 - min(.6, 4 * lost / max(size, .02 * area.sum()))))
 
-        # Erosion.
-        e = np.where(e > 1000, 1000 + (e - 1000) * np.exp(-dt / EROSION), e)
         if k:                                             # t = 0 stays exactly as given
             e = np.where(e > 0, e, -ocean_depth(a))
         e = np.minimum(e, PEAK).astype(np.float32)
@@ -403,13 +503,52 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
     return frames
 
 
-def frame_to_image(frame, borders=True):
-    """A PIL picture of one frame: blue sea, green-to-white land, plate borders in red."""
-    from koppen_world_builder import GROUND, ramp   # here, so the app can import this module too
+def smooth_plates(p, scale):
+    """Plate numbers drawn `scale` times larger with rounded instead of blocky borders."""
+    H, W = p.shape
+    best, out = None, None
+    pad = 4
+    for i in np.unique(p):
+        m = _smooth(p == i, 2)
+        m = np.concatenate([m[:, -pad:], m, m[:, :pad]], 1)
+        m = np.asarray(Image.fromarray(m).resize(((W + 2 * pad) * scale, H * scale), Image.Resampling.BILINEAR))
+        m = m[:, pad * scale:-pad * scale]
+        if best is None:
+            best, out = m.copy(), np.full(m.shape, i)
+        else:
+            more = m > best
+            out[more], best = i, np.maximum(best, m)
+    return out
+
+
+def enlarge(a, scale):
+    """A grid `scale` times larger, smooth across the date line."""
+    a = np.asarray(a, np.float32)
+    H, W = a.shape
+    a = np.concatenate([a[:, -4:], a, a[:, :4]], 1)
+    a = np.asarray(Image.fromarray(a).resize(((W + 8) * scale, H * scale), Image.Resampling.BICUBIC))
+    return a[:, 4 * scale:-4 * scale]
+
+
+def frame_to_image(frame, borders=True, scale=1):
+    """A PIL picture of one frame: blue sea, green-to-white land, plate borders in red.
+    With scale above 1 it is that many times larger, with smooth coasts and shaded relief."""
+    from geomaker import GROUND, ramp   # here, so the app can import this module too
     e, p = frame["elevation"], frame["plate_id"]
+    shade = 1.
+    if scale > 1:
+        ground = enlarge(_smooth(e > 0, 1), scale) > .5
+        up, down = np.where(e > 0, e, 0), np.where(e > 0, -3600, e)
+        high = np.maximum(enlarge(up, scale), 30)
+        deep = np.minimum(enlarge(_smooth(down, 1), scale), -60)
+        shelf = np.clip(enlarge(_smooth(e > 0, 3), scale) * 2.2, 0, 1)        # shallow water beside land
+        e = np.where(ground, high, deep * (1 - .8 * shelf))
+        gy, gx = np.gradient(high)
+        shade = np.where(ground, np.clip(1 - (gx + gy) / 2600 * scale, .78, 1.18), 1)[..., None]
+        p = smooth_plates(p, scale)
     sea = ramp(e, [(-5000, (18, 36, 58)), (-2500, (36, 70, 104)), (0, (78, 128, 160))])
-    rgb = np.where((e > 0)[..., None], ramp(e, GROUND), sea)
+    rgb = np.where((e > 0)[..., None], ramp(e, GROUND) * shade, sea)
     if borders:
         edge = (p != np.roll(p, -1, 1)) | (p != np.concatenate([p[1:], p[-1:]]))
         rgb[edge] = rgb[edge] * .4 + np.array([229, 72, 77]) * .6
-    return Image.fromarray(rgb.astype(np.uint8))
+    return Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8))

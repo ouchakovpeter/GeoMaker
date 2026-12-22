@@ -9,7 +9,7 @@ import pytest
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import koppen_world_builder as kwb
+import geomaker as kwb
 
 H, W = 105, 210
 Y, X = np.mgrid[:H, :W]

@@ -16,7 +16,7 @@ if str(GEOTHING_DIR) not in sys.path:
     sys.path.insert(0, str(GEOTHING_DIR))
 
 import drift  # noqa: E402
-import koppen_world_builder as kwb  # noqa: E402
+import geomaker as kwb  # noqa: E402
 
 
 def _clear_caches():

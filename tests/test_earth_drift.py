@@ -10,7 +10,7 @@ if str(GEOTHING_DIR) not in sys.path:
     sys.path.insert(0, str(GEOTHING_DIR))
 
 import drift
-import koppen_world_builder as kwb
+import geomaker as kwb
 
 
 EARTH_DATA_PATH = GEOTHING_DIR / "data" / "earth_plates.json"
@@ -54,7 +54,7 @@ def _local_en_basis(lat_deg, lon_deg):
 
 
 def _earth_elevation_grid(H=90, W=180):
-    """Small Earth-shaped elevation grid derived from koppen_world_builder.rough_earth."""
+    """Small Earth-shaped elevation grid derived from geomaker.rough_earth."""
     from PIL import Image
 
     land = np.asarray(

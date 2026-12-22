@@ -42,7 +42,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import drift  # noqa: E402
-import koppen_world_builder as K  # noqa: E402
+import geomaker as K  # noqa: E402
 
 
 def cold():
