@@ -1,5 +1,5 @@
 """
-KÖPPEN WORLD BUILDER
+Geomaker
 
 Two modes:
   Climate to mountains: paint the Köppen climates you want. The program simulates the planet
