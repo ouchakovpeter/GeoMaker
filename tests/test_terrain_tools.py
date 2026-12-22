@@ -74,7 +74,7 @@ def test_useless_heightmaps_are_refused(image):
 
 def test_heightmap_shapes_the_terrain_and_cools_it():
     m = np.uint16(cone() * 5000)
-    a = app(height=b64(m))
+    a = app(terrain=b64(m), full=True)
     out = a.solve(wish())
     assert np.abs(read(out) - np.maximum(m, 5))[LAND].mean() < 3
     w, flat = a.world, a.world.simulate()
@@ -85,7 +85,7 @@ def test_heightmap_shapes_the_terrain_and_cools_it():
 
 def test_heightmap_of_another_size_is_refused():
     with pytest.raises(ValueError):
-        app(height=b64(np.zeros(10, np.uint16)))
+        app(terrain=b64(np.zeros(10, np.uint16)), full=True)
 
 
 # -- brushes and priorities ------------------------------------------------------
@@ -115,10 +115,10 @@ def test_no_mountains_stays_below_its_limit():
 
 
 def test_climate_first_may_lower_painted_mountains():
-    m = np.where((Y - 70) ** 2 + (X - 100) ** 2 < 100, 60, 0).astype(np.uint8)
+    m = np.where((Y - 70) ** 2 + (X - 100) ** 2 < 100, 3000, 0).astype(np.uint16)
     wishes = wish(("BWh", 70, 100, 9))
-    kept = app(mountains=b64(m), priority="elevation").solve(wishes)
-    lowered = app(mountains=b64(m), priority="climate").solve(wishes)
+    kept = app(terrain=b64(m), priority="elevation").solve(wishes)
+    lowered = app(terrain=b64(m), priority="climate").solve(wishes)
     assert not kept["lowered"] and lowered["lowered"]
     assert lowered["report"][0]["share"] > kept["report"][0]["share"]
 
@@ -142,10 +142,73 @@ def test_flat_land_has_no_faults():
 def test_kept_terrain_is_exact_until_it_is_erased():
     a = app()
     out = a.solve(wish(("ET", 52, 115, 8)))
-    m0 = out["mount"]
+    m0 = out["terrain"]
     kept = {"high": out["grid"]["high"], "ridge": out["grid"]["ridge"], "m0": m0}
-    a.make_world(dict(PLANET, mountains=m0, kept=kept, tectonic=True))
+    a.make_world(dict(PLANET, terrain=m0, kept=kept))
     high = np.frombuffer(base64.b64decode(kept["high"]), "<i2").reshape(a.world.h, a.world.w)
     assert np.abs(a.solver.high0 - high * a.world.land).max() < 1
-    a.make_world(dict(PLANET, mountains=b64(np.zeros((H, W), np.uint8)), kept=kept, tectonic=True))
-    assert a.solver.high0.max() < 600
+    a.make_world(dict(PLANET, terrain=b64(np.zeros((H, W), np.uint16)), kept=kept))
+    assert a.solver.high0.max() == 0
+
+
+# -- one terrain for everything ------------------------------------------------------
+def ground(out):
+    return np.frombuffer(base64.b64decode(out["terrain"]), "<u2").reshape(H, W).astype(float)
+
+
+def test_climates_carve_an_imported_heightmap_but_only_nearby():
+    m = np.where(LAND, 1700, 0).astype(np.uint16)
+    wishes = wish(("Aw", 45, 75, 9))
+    kept = app(terrain=b64(m), full=True, priority="elevation").solve(wishes)
+    out = app(terrain=b64(m), full=True, priority="climate").solve(wishes)
+    e, spot, far = ground(out), (Y - 45) ** 2 + (X - 75) ** 2 < 50, np.hypot(Y - 45, X - 75) > 70
+    assert out["report"][0]["share"] > kept["report"][0]["share"] + 30
+    a = out["grid"]
+    high = np.frombuffer(base64.b64decode(a["high"]), "<i2").reshape(85, 170)
+    assert high[int(45 * 85 / H), int(75 * 170 / W)] < 1200 and e[spot & LAND].min() < 1400          # carved, then a range may go on top
+    assert abs(e[far & LAND].mean() - 1700) < 60
+
+
+def test_changing_a_fault_changes_the_terrain():
+    a = app(terrain=b64(np.uint16(cone() * 5000)), full=True)
+    faults = a.trace({})["faults"]
+    one = ground(a.ground({"faults": faults, "islands": False}))
+    for f in faults:
+        for q in f["pts"]:
+            q["x"] += .15
+    two = ground(a.ground({"faults": faults, "islands": False}))
+    middle = lambda e: (e * X).sum() / e.sum()
+    assert one.max() > 2500 and middle(two) > middle(one) + 12
+    assert ground(a.ground({"faults": []})).max() == 0
+
+
+def test_exported_heightmap_opens_again_at_the_same_height():
+    a, m = app(), np.uint16(cone() * 5000 * LAND)
+    out = a.export({"terrain": b64(m), "full": True})
+    got = a.height({"image": out["image"]})
+    raw = np.frombuffer(base64.b64decode(got["raw"]), "<u2").reshape(H, W) / 65535. * got["white"]
+    assert got["white"] == 9000 and np.abs(raw - np.maximum(m, 5))[LAND].max() < 25
+
+
+# -- the map is a globe ----------------------------------------------------------------
+@pytest.mark.parametrize("projection,top", [("equirectangular", 90), ("mercator", 85)])
+def test_turning_the_globe_does_not_change_the_climate(projection, top):
+    k = []
+    for turn in (0, 30 * W // 210 * 3):
+        w = kwb.World(np.roll(LAND, turn, 1), top, -top, projection, wrap=True)
+        assert w.wrap and w.lon_span == 360
+        k.append(np.roll(w.simulate()["K"], -turn * w.w // W, 1))
+    assert (k[0] == k[1]).mean() > .97
+
+
+def test_pictures_match_at_the_seam():
+    n = kwb.noise(100, 200, 12, 5)
+    assert np.abs(n[:, 0] - n[:, -1]).mean() < 1.5 * np.abs(np.diff(n, axis=1)).mean()
+    w = kwb.World(np.roll(LAND, 105, 1), 90, -90, wrap=True)      # land across the edge
+    sim = w.simulate()
+    for e in (kwb.heights(w, sim), np.asarray(kwb.satellite(w, sim, kwb.heights(w, sim))).mean(2)):
+        assert np.abs(e[:, 0] - e[:, -1]).mean() < 2 * np.abs(np.diff(e, axis=1)).mean() + 1
+
+
+def test_part_of_a_planet_does_not_wrap():
+    assert not kwb.World(LAND, 60, 0, wrap=False).wrap

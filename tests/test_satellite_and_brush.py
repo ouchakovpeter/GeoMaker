@@ -26,13 +26,17 @@ def packed(a):
     return base64.b64encode(np.uint8(a).tobytes()).decode()
 
 
+def tall(a):
+    return base64.b64encode(np.round(a).astype("<u2").tobytes()).decode()
+
+
 def photo(a, scene, **q):
     return np.asarray(Image.open(io.BytesIO(base64.b64decode(a.satellite(dict(scene=scene, **q))["image"]))).convert("RGB")).astype(int)
 
 
 def bare(a, **world):
     """A world with nothing painted on it."""
-    q = dict(WHOLE, warming=0, paint=packed(np.zeros(a.land.shape)), priority="elevation")
+    q = dict(WHOLE, warming=0, paint=packed(np.full(a.land.shape, 255)), priority="elevation")
     q.update(world)
     a.make_world(q)
     return a.solve(q)["scene"]
@@ -57,7 +61,7 @@ def test_both_poles_have_ice(earth):
 
 
 def test_ice_follows_the_seasons(earth):
-    jan, jul = photo(*earth, when="jan"), photo(*earth, when="jul")
+    jan, jul = photo(*earth, when=0), photo(*earth, when=6)
     assert white(jan, 80, 50) > white(jul, 80, 50) + .2
     assert white(jul, -55, -75) > white(jan, -55, -75) + .1
 
@@ -71,7 +75,7 @@ def test_hot_planet_has_no_ice():
 def test_clouds_and_bad_requests(earth):
     a, scene = earth
     assert (photo(a, scene, clouds=True) != photo(a, scene)).any()
-    for q in ({"scene": 999}, {"scene": scene, "when": "may"}):
+    for q in ({"scene": 999}, {"scene": scene, "when": 12}):
         with pytest.raises(ValueError):
             a.satellite(q)
 
@@ -82,7 +86,7 @@ def test_island_map_and_painted_world():
     a.land = np.zeros_like(a.land)
     a.land[300:330, 600:640] = True
     a.worlds.clear(), a.memo.clear()
-    photo(a, bare(a, top=20, bottom=0), when="jan", clouds=True)
+    photo(a, bare(a, top=20, bottom=0), when=0, clouds=True)
 
 
 def brushed(a, *ranges):
@@ -93,13 +97,13 @@ def brushed(a, *ranges):
         t = np.clip(((x - x0) * (x1 - x0) + (y - y0) * (y1 - y0)) / ((x1 - x0) ** 2 + (y1 - y0) ** 2), 0, 1)
         d = np.hypot(x - x0 - t * (x1 - x0), y - y0 - t * (y1 - y0)) / 28
         m = np.maximum(m, 100 * np.clip(1 - d, 0, 1) ** .8 * (.55 + .45 * np.sin(x / 5) * np.sin(y / 7)))
-    return m * a.land
+    return m * a.land * 50
 
 
 def test_brushed_ranges_become_one_fault_each():
     a = app()
     m = brushed(a, ((960, 215), (1120, 240)), ((760, 290), (800, 400)))
-    a.make_world(dict(WHOLE, warming=0, mountains=packed(m)))
+    a.make_world(dict(WHOLE, warming=0, terrain=tall(m)))
     faults = a.trace({})["faults"]
     assert len(faults) == 2 and all(f["type"] == "converge" for f in faults)
     assert a.tectonics({"faults": faults})["top"] > 3000
@@ -108,10 +112,10 @@ def test_brushed_ranges_become_one_fault_each():
 def test_painted_slopes_are_drawn_as_painted():
     a = app()
     m = brushed(a, ((960, 215), (1120, 240)))
-    q = dict(WHOLE, warming=0, mountains=packed(m), paint=packed(np.zeros(a.land.shape)), priority="elevation")
+    q = dict(WHOLE, warming=0, terrain=tall(m), paint=packed(np.full(a.land.shape, 255)), priority="elevation")
     a.make_world(q)
     r = a.solve(q)
-    assert m.max() * 50 * .8 < r["top"] < m.max() * 50 * 1.2
+    assert m.max() * .8 < r["top"] < m.max() * 1.2
 
 
 def pieces(mask):
@@ -135,3 +139,10 @@ def test_plates_do_not_break_or_scatter(source):
         assert sum(pieces(f["plate_id"] == i)[0] for i in ids) <= len(ids) + 3      # it used to be 237 for 14 plates
     assert pieces(frames[-1]["elevation"] > 0)[0] < 130                              # it used to be over 400
     assert share[-1] > .6 * share[0]
+
+
+def test_every_month_and_the_ice_slider(earth):
+    north = [white(photo(*earth, when=m), 80, 50) for m in range(12)]
+    assert min(north[5:9]) < min(north[:2]) - .2
+    assert white(photo(*earth, ice=10), 90, -90) > white(photo(*earth), 90, -90) + .05
+    assert white(photo(*earth, ice=-15), 90, -90) < white(photo(*earth), 90, -90) - .05

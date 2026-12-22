@@ -27,6 +27,16 @@ If the browser doesn't open, go to the address shown in the terminal, usually `h
 | `--port 9000` | Uses a different port |
 | `--no-browser` | Starts without opening the browser |
 
+## One terrain
+
+GeoMaker keeps one terrain, and everything works on it:
+
+- A **heightmap** you import fills it in. After that it is ordinary terrain, and the picture you imported is no longer used.
+- The **brushes** raise and lower it.
+- The **climates** you paint reshape it when you build: ground is raised, lowered or carved away where a climate needs it.
+- **Faults** are a simplified version of it. When you change a fault, the terrain changes with it. When you change the terrain, the faults are traced again.
+- **Export → Heightmap** saves it at any time.
+
 ## Quick start
 
 1. Choose a mode on the start screen. You can switch later at the top of the window.
@@ -44,18 +54,30 @@ Set the latitudes before you start painting or editing. They decide the temperat
 | Move around | Right-drag, middle-drag, or hold `Space` and drag |
 | Move around in fault editing or on a result map | Drag normally (in fault editing, drag an empty part of the map) |
 
+On a whole planet, the left and right edges join, as on a globe. You can keep moving sideways, and brushes, faults, rivers, weather and pictures carry on across the edge. This works in both equirectangular and Mercator maps. The setting is **Whole globe**, on the right. It is off for maps of a single continent or island.
+
 The brush stays the same size on screen, so zoom in to paint small details. Point at any place to read its climate, temperature and rain.
 
-## Adding a heightmap
+## Heightmaps
 
-If you already have the terrain, open the black and white silhouette map first, then click **Add heightmap**. Black is sea level and white is the highest ground. The program builds the terrain and shows the climates, rivers and faults that go with it.
+**Import.** Open the black and white silhouette map first, then click **Add heightmap**. Black is sea level and white is the highest ground.
 
-- **White means** sets how high pure white is. Heightmaps exported from this program use 9,000 m.
-- **Swap high and low** is for heightmaps where white is low.
+- **White means** sets how high pure white is. **Swap high and low** is for heightmaps where white is low. Set these first: they go away once you change the terrain.
 - PNG, JPG and TIF work. A 16-bit PNG or TIF is best: 8-bit pictures have only 256 steps, so they are smoothed a little.
 - The heightmap is stretched to fit your map, so both pictures should show the same area. Only land from the silhouette is used.
 
-You can then paint climates on top, or change the ground with the terrain brushes. In mode 2, **Keep the imported heightmap under these mountains** decides whether the faults add to it or replace it.
+**Export.** Choose **Export → Heightmap**. It is a 16-bit PNG in which black is 0 m and white is 9,000 m. If you open it in GeoMaker again, the right height is set for you.
+
+Turning a detailed heightmap into faults simplifies it. Up to 40 faults carry the largest mountains, and small hills are lost once you change a fault or click **Raise mountains**. Undo brings the detailed version back.
+
+## Moving land
+
+Under **Move land** on the right:
+
+- **One landmass:** drag a continent or island anywhere, for example to another latitude. Its mountains, painted climates and faults go with it.
+- **Everything:** on a whole planet, dragging turns the globe under the map. On a map of one region, dragging up or down changes its latitudes.
+
+Land moves as it would on a globe, so it looks wider near the poles and narrower near the equator. Land dropped on other land joins it. Undo brings everything back.
 
 ## Rivers and wetlands
 
@@ -75,7 +97,9 @@ If you didn't import a heightmap, the program invents gentle lowland relief to g
 Every result has a **Satellite** view that shows the world as it might look from space: forests, deserts, bare rock, rivers, shallow seas, snow and ice.
 
 - Ice caps and sea ice form wherever the simulated temperature is low enough, so an Earth-like planet gets them at both poles. Raise **Warming** and they shrink or vanish. Lower it and they spread.
-- **Time of year:** "Lasting ice only" leaves out seasonal snow. January and July add it.
+- **Month** shows the ice and snow of each month, and **Play the year** runs through all twelve.
+- **Only show ice that lasts all year** leaves out seasonal snow and ice.
+- **Ice amount** gives you more or less ice in the picture without changing the climate.
 - **Show clouds** adds clouds where the climate is damp.
 - Save the picture with **Export**. In the drift simulation, use **Satellite then**.
 
@@ -106,31 +130,29 @@ Each painted region gets one of these results:
 |---|---|
 | Raise land | Builds up ridges, spurs and valleys. Hold still or go over a spot again to make it higher, up to **Peak height** |
 | Lower land | Wears the land down. Keep going to reach 0 m, which is sea level |
-| Erase mountains | Removes mountains only. Climates and marked areas stay |
+| Erase mountains | Flattens the terrain. Climates and marked areas stay |
 | No mountains | Marks land where nothing should rise above about 1,000 m |
 | Keep low | Marks land that should stay below about 200 m |
 | Erase areas | Removes the "No mountains" and "Keep low" marks only |
 | Erase climate | Removes painted climates only |
 | Erase all | Removes everything under the brush |
 
-**Strength** sets how fast Raise land and Lower land work. Both also reshape an imported heightmap. Lowering land doesn't turn it into sea.
-
-If you pick Raise land, Lower land or Erase mountains after building, the mountains that the program made join your painting, so you can shape them too.
-
-**Your mountains also make faults.** Switch to **Faults → climates** after brushing, and each range is traced as a fault line. Faults that you edited by hand are never replaced: click **Load these faults** when you want the traced ones.
+**Strength** sets how fast Raise land and Lower land work. Lowering land doesn't turn it into sea.
 
 ### If they disagree
 
 Sometimes a climate needs mountains where you don't want any. Choose who wins:
 
-- **Elevation first:** your mountains and marked areas stay as they are, and the climate changes to fit them. Climates that no longer work are refused.
-- **Climate first:** your painted climates win. The program still avoids marked areas when it can, but it builds on them if a climate needs it, and it may lower mountains you painted. The result tells you when it does.
+- **Climate first** (the normal setting): your painted climates win. The terrain changes to fit them, including terrain from a heightmap. The program changes as little as it can, and the result tells you where it lowered the ground. It builds on marked areas only if a climate needs it.
+- **Elevation first:** your terrain and marked areas stay. The program may add mountains, but it never lowers yours. Climates that no longer work are refused.
+
+If you change your painted climates and build again without editing the terrain, the program starts again from the terrain you had before the last build. That way, old attempts don't pile up.
 
 You can also build with only mountains, or with nothing painted at all, to see the climates and the satellite view that follow.
 
 ## Mode 2: Faults → climates
 
-The program looks at your coastlines and suggests likely faults. Click **Next** for a different suggestion. Coastlines only hint at faults, so treat each one as a possible history and change what you like.
+The program looks at your coastlines and suggests likely faults. If you already have terrain, its own faults are shown instead. Click **Next** for a different suggestion, which replaces the terrain. Coastlines only hint at faults, so treat each one as a possible history and change what you like.
 
 **Edit a fault**
 
@@ -165,20 +187,17 @@ Click **Raise mountains** to see the result.
 
 ## Moving between the modes
 
-**From mountains to faults.** When you build a world, or switch modes after brushing mountains, the program traces the mountains as fault lines. They load into mode 2 by themselves, unless you have edited faults there. In that case, click **Edit them as faults** under the result, or **Load these faults** in mode 2. Undo brings your earlier faults back.
+Switch at the top of the window. The terrain is the same in both.
 
-**From faults to climates.** Under the result in mode 2, choose one:
-
-- **Take the terrain and climates:** the result becomes your painting, so you can repaint parts of it.
-- **Take the terrain only:** keeps the climates you had already painted.
-
-**Changing the program's mountains with brushes.** Click **Keep these mountains** under a result in mode 1. They become part of your painting, so you can raise, lower or erase them.
+- **To faults:** if the terrain changed, it is traced as new fault lines, replacing the old ones. Undo brings the old ones back.
+- **In fault mode:** the terrain follows every change to a fault within a second or so. Click **Raise mountains** to see the climates too.
+- **To climates:** the terrain from your faults, including new islands, is already there. **Paint these climates** under a result also puts its climates on your painting.
 
 ## Continental drift
 
 Open a map, then click **Simulate drift** to watch the plates move up to 200 million years forward or backward.
 
-- Drag the time slider or press **Play**.
+- Drag the time slider or press **Play**. Drag the picture sideways to turn the globe.
 - Plates are listed with their speed in cm per year. Point at the map to see which plate is where.
 - Switch to the sea-floor age view to see where new ocean has formed.
 - Click **Climate then** or **Satellite then** to see the climate, or the view from space, at the time shown.
@@ -190,12 +209,12 @@ The sample Earth uses real plate data. It is a simplified model: see [Science an
 - **Warming** makes the whole planet hotter or colder than Earth.
 - **Axial tilt** changes how strong the seasons are. Earth's is 23.4°.
 
-Changing any planet or map setting clears the last result, but keeps your painting and faults.
+Changing any planet or map setting clears the last result, but keeps your painting, terrain and faults.
 
 ## Saving
 
 - **Save project** stores the map, painting, faults and settings in one file. **Load project** opens it again.
-- **Export** saves the climate, biome, satellite, terrain, river, rain and temperature maps as PNG images, a text report, and a 16-bit heightmap for other programs. In the heightmap, black is sea level and white is 9,000 m.
+- **Export** saves the climate, biome, satellite, terrain, river, rain and temperature maps and a 16-bit heightmap as PNG images, plus a text report.
 
 `Ctrl+Z` (`Cmd+Z` on a Mac) undoes the last change.
 

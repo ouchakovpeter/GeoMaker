@@ -22,6 +22,7 @@ import math
 from functools import lru_cache
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
+from PIL.PngImagePlugin import PngInfo
 from drift import POOL
 from rivers import KINDS, water_map
 
@@ -102,8 +103,10 @@ def koppen(T, P, north):
 # ===========================================================================
 # 2. SMALL GRID HELPERS (numpy only)
 # ===========================================================================
-def blur(a, sigma):
+def blur(a, sigma, wrap=False):
     r = max(1, int(3 * sigma))
+    if wrap and r < a.shape[1]:
+        return blur(np.concatenate([a[:, -r:], a, a[:, :r]], 1), sigma)[:, r:-r]
     k = np.exp(-.5 * (np.arange(-r, r + 1) / sigma) ** 2)
     k /= k.sum()
     p = np.pad(a.astype(float), r, mode="edge")
@@ -200,7 +203,7 @@ class World:
     """A land mask plus planet settings. `simulate` turns terrain into climate."""
 
     def __init__(self, land, top=85., bottom=-85., projection="equirectangular",
-                 warming=0., tilt=23.4, max_cells=170):
+                 warming=0., tilt=23.4, max_cells=170, wrap=None):
         self.top, self.bottom = float(top), float(bottom)
         self.projection, self.warming, self.tilt = projection, float(warming), float(tilt)
         if not -90 <= self.bottom < self.top <= 90:
@@ -238,7 +241,8 @@ class World:
             self.lon_span = math.degrees(m(self.top) - m(self.bottom)) * W / H
         else:
             self.lon_span = (self.top - self.bottom) * W / H
-        self.lon_span = min(self.lon_span, 360.)
+        # A globe is 360 degrees around, whatever the shape of the picture. None: decide from the shape.
+        self.lon_span = 360. if wrap else min(self.lon_span, 360. if wrap is None else 330.)
         self.wrap = self.lon_span > 340
         self.dy = np.maximum(deg * 111.2, .05)
         self.dx = np.maximum(self.lon_span / w * 111.2 * np.cos(np.radians(self.lat)), .05)
@@ -835,7 +839,7 @@ class Solver:
             if r.high.any():
                 m, h = np.zeros((w.h, w.w)), np.zeros((w.h, w.w))
                 m[r.ys, r.xs], h[r.ys, r.xs] = 1, r.high
-                h = blur(h, 1.0) / np.maximum(blur(m, 1.0), 1e-6)
+                h = blur(h, 1.0, w.wrap) / np.maximum(blur(m, 1.0, w.wrap), 1e-6)
                 high[r.ys, r.xs] = np.maximum(high[r.ys, r.xs], h[r.ys, r.xs])
                 if r.free:
                     open_up(m > 0)
@@ -951,42 +955,73 @@ class Solver:
                         r.restore(keep[id(r)][1])
         return self.finish(regions, target, progress)
 
-    def lower_mountains(self, regions, progress):
-        """Climate first: take away hand-painted mountains that stop a wanted climate."""
+    def around(self, inside, km):
+        """How strongly each cell belongs to an area: 1 within `km` of it, fading to 0 just beyond."""
         w = self.w
-        wall = self.high0 + self.ridge0
-        if not (wall > 250).any() or not regions:
-            return
-        progress("Checking the mountains you painted against the climates")
-        def score(sim):
-            return np.array([self.share(r, sim).mean() for r in regions])
-        weight = np.array([r.n for r in regions], float)
-        now = score(self.base)
-        if (now > .9).all():
-            return
-        lab, n = label(wall > 250, w.wrap)
-        order = np.argsort(-np.bincount(lab.ravel(), minlength=n + 1)[1:])[:12] + 1
-        for i in order:
-            m = lab == i
-            best = None
-            for keep in (.5, .2, 0.):
-                h, g = np.where(m, self.high0 * keep, self.high0), np.where(m, self.ridge0 * keep, self.ridge0)
-                sim = w.simulate(h, g, warm=self.base)
-                new = score(sim)
-                gain = ((new - now) * weight).sum() / weight.sum()
-                if (new - now).max() > .15 and gain > 0 and (best is None or gain > best[0] + .02):
-                    best = (gain, keep, h, g, new)
-            if best:
-                _, keep, self.high0, self.ridge0, new = best
-                y, x = np.nonzero(m)
-                lat = float(w.lat[y].mean())
-                got = CODES[regions[int((new - now).argmax())].code]
-                self.lowered.append({"at": [float((x.mean() + .5) / w.w), float((y.mean() + .5) / w.h)],
-                                     "text": f"{'Removed' if keep == 0 else 'Lowered'} the mountains you painted near "
-                                             f"{abs(lat):.0f}°{'N' if lat >= 0 else 'S'}, because they stopped {got} from forming."})
-                now = new
-                self.base = w.simulate(self.high0, self.ridge0)
+        d = np.where(inside, 0., 1e6)
+        run = [(dy, dx, np.hypot(dy * w.dy, dx * w.dx)[:, None]) for dy, dx in NB8]
+        fade = max(150., 1.5 * float(np.median(w.dy)))
+        for _ in range(int((km + fade) / max(20., float(np.median(w.dy)))) + 3):
+            n = np.minimum.reduce([d] + [shift(d, dy, dx, w.wrap, 1e6) + step for dy, dx, step in run])
+            if np.array_equal(n, d):
+                break
+            d = n
+        return np.clip(1 - (d - km) / fade, 0, 1)
 
+    def lower_mountains(self, regions, progress):
+        """Climate first: carve away existing ground that stops a wanted climate, but no more than needed.
+
+        For each region that fails, it tries the ground under the region first and then wider circles
+        around it, so that a rain shadow from a nearby range goes too, but the rest of a continent stays.
+        """
+        w = self.w
+        if not (self.high0 + self.ridge0 > 150).any() or not regions:
+            return
+        progress("Checking the terrain against the climates you painted")
+        weight = np.array([r.n for r in regions], float)
+        score = lambda sim: np.array([self.share(r, sim).mean() for r in regions])
+        now = score(self.base)
+        for i in sorted(np.flatnonzero(now < .9), key=lambda i: -regions[i].n)[:16]:
+            r = regions[i]
+            if now[i] >= .9:               # an earlier change already helped
+                continue
+            inside = np.zeros((w.h, w.w), bool)
+            inside[r.ys, r.xs] = True
+            def hope(sim):
+                """How much of the region could work with this ground, counting what may still be added to it."""
+                got = self.share(r, sim).mean()
+                if got >= .9:
+                    return got
+                old, self.base = self.base, sim
+                self.plan(r)
+                self.base = old
+                return max(got, .92 * r.options[0][0] if r.options else 0)
+            best, start = None, hope(self.base)
+            total = float((self.high0 + self.ridge0).sum())
+            for km in (0, 350, 900, 1800):
+                zone = self.around(inside, km)
+                for keep in (.55, .25, 0.):
+                    f = 1 - (1 - keep) * zone
+                    h, g = self.high0 * f, self.ridge0 * f
+                    lost = float((self.high0 + self.ridge0 - h - g).sum())
+                    if lost < 100:
+                        continue
+                    sim = w.simulate(h, g, warm=self.base)
+                    new = score(sim)
+                    others = np.delete((new - now) * weight, i).sum() / weight.sum()
+                    gain = hope(sim) - start + min(0, 2 * others) - .1 * lost / total - .02 * km / 900
+                    if gain > .05 and (best is None or gain > best[0] + .02):
+                        best = (gain, keep, h, g, sim, new, km)
+                if best and best[0] + start > .82:
+                    break
+            r.options = []
+            if best:
+                _, keep, self.high0, self.ridge0, self.base, now, km = best
+                y, x = r.ys, r.xs
+                lat = float(w.lat[y].mean())
+                self.lowered.append({"at": [float((x.mean() + .5) / w.w), float((y.mean() + .5) / w.h)],
+                                     "text": f"{'Flattened' if keep == 0 else 'Lowered'} the ground {'around' if km else 'under'} {CODES[r.code]} near "
+                                             f"{abs(lat):.0f}°{'N' if lat >= 0 else 'S'}, because it was stopping that climate."})
 
     def settle(self, regions, todo, sim, turns, progress):
         w = self.w
@@ -1231,7 +1266,7 @@ class Solver:
             key = tuple(kw.items())
             if key not in self.what_if:
                 a = dict(top=w.top, bottom=w.bottom, projection=w.projection, warming=w.warming, tilt=w.tilt,
-                         max_cells=min(90, max(w.w, w.h * 1.4)))
+                         max_cells=min(90, max(w.w, w.h * 1.4)), wrap=w.wrap)
                 a.update(kw)
                 n = World(w.land_hi, **a)
                 self.what_if[key] = (n, n.simulate())
@@ -1271,8 +1306,10 @@ def noise(H, W, cells, seed, octaves=4):
     rng = np.random.default_rng(seed)
     out, amp, tot = np.zeros((H, W)), 1., 0.
     for _ in range(octaves):
-        n = (max(2, round(cells * H / W)) + 1, max(2, round(cells)) + 1)
-        g = Image.fromarray(rng.random(n).astype(np.float32)).resize((W, H), Image.Resampling.BICUBIC)
+        rows, cols = max(2, round(cells * H / W)) + 1, max(2, round(cells))
+        g = rng.random((rows, cols)).astype(np.float32)
+        g = np.concatenate([g[:, np.arange(-4, 0) % cols], g, g[:, np.arange(4) % cols]], 1)      # the left and right edges match
+        g = Image.fromarray(g).resize((W, H), Image.Resampling.BICUBIC, box=(4, 0, 4 + cols, rows))
         out += np.asarray(g) * amp
         tot, amp, cells = tot + amp, amp * .5, cells * 2
     out /= tot
@@ -1280,8 +1317,20 @@ def noise(H, W, cells, seed, octaves=4):
     return out
 
 
-def upscale(a, W, H, how=Image.Resampling.BICUBIC):
+def upscale(a, W, H, how=Image.Resampling.BICUBIC, wrap=False):
+    if wrap:           # a globe: the left edge continues at the right one
+        k, w = 4, a.shape[1]
+        a = np.concatenate([a[:, np.arange(-k, 0) % w], a, a[:, np.arange(k) % w]], 1)
+        return np.asarray(Image.fromarray(a.astype(np.float32)).resize((W, H), how, box=(k, 0, k + w, a.shape[0]))).astype(float)
     return np.asarray(Image.fromarray(a.astype(np.float32)).resize((W, H), how)).astype(float)
+
+
+def gauss(a, px, wrap=False):
+    """Fast blur for pictures and masks (0 to 1)."""
+    k = min(int(3 * px) + 2, a.shape[1]) if wrap else 0
+    p = np.concatenate([a[:, -k:], a, a[:, :k]], 1) if k else a
+    out = np.asarray(Image.fromarray(np.uint8(np.clip(p * 255., 0, 255))).filter(ImageFilter.GaussianBlur(px))).astype(float) / 255
+    return out[:, k:-k] if k else out
 
 
 def ramp(v, stops):
@@ -1301,15 +1350,16 @@ TEMP = [(-40, (62, 40, 120)), (-20, (64, 100, 190)), (0, (170, 212, 230)), (10, 
 def heights(world, sim, plains=True):
     """Full-resolution elevation in metres. Without plains, only the raised ground."""
     W, H, land = world.W, world.H, world.land_hi
-    hi, ri = upscale(sim["high"], W, H), np.maximum(upscale(sim["ridge"], W, H), 0)
+    hi, ri = upscale(sim["high"], W, H, wrap=world.wrap), np.maximum(upscale(sim["ridge"], W, H, wrap=world.wrap), 0)
     n1, n2 = noise(H, W, 26, 5), noise(H, W, 40, 9, 5)
     # Bend and soften the outlines so plateaus do not look cut out with scissors.
     cy, cx = H / world.h, W / world.w
     yy = np.clip(np.arange(H)[:, None] + (noise(H, W, 34, 21) - .5) * 5 * cy, 0, H - 1).astype(int)
-    xx = np.clip(np.arange(W)[None, :] + (noise(H, W, 34, 22) - .5) * 5 * cx, 0, W - 1).astype(int)
-    hi, ri = blur(hi[yy, xx], .8 * cx), blur(ri[yy, xx], .35 * cx)
+    xx = np.arange(W)[None, :] + (noise(H, W, 34, 22) - .5) * 5 * cx
+    xx = (np.floor(xx) % W if world.wrap else np.clip(xx, 0, W - 1)).astype(int)
+    hi, ri = blur(hi[yy, xx], .8 * cx, world.wrap), blur(ri[yy, xx], .35 * cx, world.wrap)
     crest = 1 - np.abs(2 * n2 - 1) * 1.7
-    coast = np.clip(upscale(world.dist, W, H, Image.Resampling.BILINEAR) / 600, 0, 1)
+    coast = np.clip(upscale(world.dist, W, H, Image.Resampling.BILINEAR, world.wrap) / 600, 0, 1)
     e = plains * (30 + (60 + 260 * coast) * n1) + np.maximum(hi, 0) * (.86 + .28 * n1) + ri * np.clip(.42 + .62 * crest, .15, 1.05)
     return np.where(land, np.clip(e, 5 * plains, 8800), 0)
 
@@ -1317,7 +1367,7 @@ def heights(world, sim, plains=True):
 def lowlands(world):
     """Made-up relief of the plains for the river model: broad basins that fall towards the coast."""
     W, H = world.W, world.H
-    km = np.maximum(upscale(world.dist, W, H, Image.Resampling.BILINEAR), 0)
+    km = np.maximum(upscale(world.dist, W, H, Image.Resampling.BILINEAR, world.wrap), 0)
     wide = max(world.lon_span * 111.2, 100)
     broad = noise(H, W, float(np.clip(wide / 1900, 2.5, W / 8)), 71, 2) - .5
     small = noise(H, W, float(np.clip(wide / 420, 6, W / 4)), 72, 4) - .5
@@ -1328,11 +1378,13 @@ def lowlands(world):
 def over_relief(world, relief, sim, high0, ridge0):
     """An imported heightmap in full detail, plus what the solver raised or lowered on top of it."""
     before, after = high0 + ridge0, sim["high"] + sim["ridge"]
-    up = after > before + 60
-    added = heights(world, {"high": sim["high"] * up, "ridge": sim["ridge"] * up}, False)
+    # Ground can be carved away and still get a new range on top, so look at it apart from the crests.
     keep = np.where(after < before - 60, after / np.maximum(before, 1), 1)
-    keep = np.clip(upscale(keep, world.W, world.H, Image.Resampling.BILINEAR), 0, 1)
-    return np.where(world.land_hi, np.clip(np.maximum(relief * keep, added), 5, 8800), 0)
+    keep = np.where(sim["high"] < high0 - 60, np.minimum(keep, sim["high"] / np.maximum(high0, 1)), keep)
+    up = after > keep * before + 60
+    added = heights(world, {"high": sim["high"] * up, "ridge": sim["ridge"] * up}, False)
+    keep = np.clip(upscale(keep, world.W, world.H, Image.Resampling.BILINEAR, world.wrap), 0, 1)
+    return np.where(world.land_hi, np.clip(np.maximum(relief * keep, added), 0, 8800), 0)
 
 
 def waters(world, sim, elev, plains):
@@ -1344,7 +1396,7 @@ def waters(world, sim, elev, plains):
     W, H = world.W, world.H
     y = np.arange(H)[:, None] * h / H + (noise(H, W, 120, 51, 2) - .5) * 2.2       # soften the blocky edges
     x = np.arange(W)[None, :] * w / W + (noise(H, W, 120, 52, 2) - .5) * 2.2
-    big = k[np.clip(y, 0, h - 1).astype(int), np.clip(x, 0, w - 1).astype(int)] * world.land_hi
+    big = k[np.clip(y, 0, h - 1).astype(int), (np.floor(x) % w if world.wrap else np.clip(x, 0, w - 1)).astype(int)] * world.land_hi
     land = max(int(world.land_hi.sum()), 1)
     names = [{"id": i, "name": n, "share": round(100 * float((big == i).sum()) / land, 1)} for i, n in KINDS.items() if (big == i).any()]
     return {"rivers": out["rivers"], "levels": [round(v, 3) for v in out["levels"]], "kinds": b64(big.astype(np.uint8).tobytes()),
@@ -1354,7 +1406,7 @@ def waters(world, sim, elev, plains):
 def with_plains(world, raised):
     """Raised ground standing on gently rolling lowland."""
     W, H = world.W, world.H
-    coast = np.clip(upscale(world.dist, W, H, Image.Resampling.BILINEAR) / 600, 0, 1)
+    coast = np.clip(upscale(world.dist, W, H, Image.Resampling.BILINEAR, world.wrap) / 600, 0, 1)
     base = (30 + (60 + 260 * coast) * noise(H, W, 26, 5)) * np.clip(1 - raised / 1500, 0, 1)
     return np.where(world.land_hi, np.clip(base + raised, 5, 8800), 0)
 
@@ -1368,28 +1420,25 @@ SPACE = np.array([
     (114, 114, 68), (94, 104, 60), (98, 102, 68), (74, 94, 46), (78, 96, 50), (102, 106, 66), (62, 90, 42), (64, 94, 44),
     (76, 94, 54), (122, 118, 74), (100, 106, 64), (70, 84, 54), (66, 78, 54), (86, 100, 54), (72, 92, 48), (56, 74, 46),
     (54, 70, 48), (76, 96, 48), (58, 84, 44), (44, 66, 42), (48, 64, 46), (124, 118, 94), (236, 241, 246)], float)
-SEASONS = {"year": None, "jan": 0, "jul": 6}
 
 
-def soft(rgb, weight, px):
+def soft(rgb, weight, px, wrap=False):
     """Blur a picture, counting only the pixels where weight is set."""
-    b = ImageFilter.GaussianBlur(px)
-    w = np.asarray(Image.fromarray(np.uint8(weight * 255)).filter(b)).astype(float) / 255
-    a = np.asarray(Image.fromarray(np.uint8(np.clip(rgb * weight[..., None], 0, 255))).filter(b)).astype(float)
+    w = gauss(weight, px, wrap)
+    a = np.stack([gauss(rgb[..., i] * weight / 255, px, wrap) for i in range(3)], -1) * 255
     return a / np.maximum(w, .02)[..., None], w
 
 
-def satellite(world, sim, elev, water=None, when="year", clouds=False):
-    """What the finished world would look like from space. `when`: year (lasting ice only), jan or jul."""
+def bare_ground(world, sim, elev, water=None):
+    """The part of the satellite picture that stays the same all year."""
     W, H, land = world.W, world.H, world.land_hi
-    m = SEASONS[when]
-    big = lambda a: upscale(a, W, H, Image.Resampling.BILINEAR)
+    big = lambda a: upscale(a, W, H, Image.Resampling.BILINEAR, world.wrap)
     grain, broad, fine = noise(H, W, W / 9, 81, 3) - .5, noise(H, W, 30, 82, 4) - .5, noise(H, W, W / 24, 83, 4) - .5
     lift = lambda t, lo, hi: np.clip((t - lo) / (hi - lo), 0, 1)
 
     # -- ground: each climate has its colour, and they fade into each other
     k = np.where(land, np.maximum(natural_look(world, np.where(world.land, sim["K"], -1)), 0), 0)
-    ground, _ = soft(SPACE[np.where(k == IDX["EF"], IDX["ET"], k)], land, max(2., W / 170))
+    ground, _ = soft(SPACE[np.where(k == IDX["EF"], IDX["ET"], k)], land, max(2., W / 170), world.wrap)
     rain_ = big(filled(world, np.where(world.land, sim["P"].sum(0), -1)))
     dry = 1 - lift(rain_, 120, 650)
     ground *= (1 + (.16 + .22 * dry) * broad + .22 * grain)[..., None]
@@ -1405,8 +1454,8 @@ def satellite(world, sim, elev, water=None, when="year", clouds=False):
         kinds = water["map"]
         for i, c, a in ((1, (40, 64, 40), .6), (2, (64, 70, 50), .55), (3, (62, 92, 50), .6), (4, (26, 62, 42), .75)):
             if (kinds == i).any():
-                at = np.asarray(Image.fromarray(np.uint8((kinds == i) * 255)).filter(ImageFilter.GaussianBlur(W / 420)))
-                at = (at.astype(float) / 255 * a * (.8 + .6 * (fine + .5)))[..., None]
+                at = gauss(kinds == i, W / 420, world.wrap)
+                at = (at * a * (.8 + .6 * (fine + .5)))[..., None]
                 ground = ground * (1 - np.minimum(at, 1)) + np.array(c) * np.minimum(at, 1)
         # Rivers, and the green strips they feed in dry country.
         lines, strips = Image.new("L", (W, H)), Image.new("L", (W, H))
@@ -1427,23 +1476,39 @@ def satellite(world, sim, elev, water=None, when="year", clouds=False):
         ground = np.where((kinds == 5)[..., None], np.array([22, 54, 80]), ground)
         ground = np.where((kinds == 6)[..., None], np.array([204, 206, 198]) * (1 + .15 * grain)[..., None], ground)
     px = float(np.median(world.dy)) * world.h / H
-    light = .42 + .58 * shade(elev, px)
+    light = .42 + .58 * shade(elev, px, world.wrap)
     ground = ground * light[..., None]
+    return {"ground": ground, "white": .66 + .34 * shade(elev, px, world.wrap), "rain": rain_, "warmest": warmest, "high": high}
+
+
+def satellite(world, sim, elev, water=None, when="year", clouds=False, more_ice=0., parts=None):
+    """What the finished world would look like from space.
+
+    `when` is "year" (only the ice that lasts all year) or a month, 0 to 11. `more_ice` grows or shrinks
+    ice and snow as if it were that many degrees colder. `parts` is a finished `bare_ground`.
+    """
+    W, H, land = world.W, world.H, world.land_hi
+    m = None if when == "year" else int(when)
+    big = lambda a: upscale(a, W, H, Image.Resampling.BILINEAR, world.wrap)
+    grain, broad, fine = noise(H, W, W / 9, 81, 3) - .5, noise(H, W, 30, 82, 4) - .5, noise(H, W, W / 24, 83, 4) - .5
+    lift = lambda t, lo, hi: np.clip((t - lo) / (hi - lo), 0, 1)
+    p = parts or bare_ground(world, sim, elev, water)
+    ground, rain_, high, warmest, T = p["ground"], p["rain"], p["high"], p["warmest"] - more_ice, sim["T"]
 
     # -- snow and glaciers
     # Lasting ice forms where even the summer is near freezing, then flows out over cold land around it.
     lasting = lift(-warmest + 5 * fine, -4, .5) * land
-    spread = np.asarray(Image.fromarray(np.uint8(lasting * 255)).filter(ImageFilter.GaussianBlur(W / 45))).astype(float) / 255
-    spread /= np.maximum(np.asarray(Image.fromarray(np.uint8(land * 255)).filter(ImageFilter.GaussianBlur(W / 45))).astype(float) / 255, .1)
+    spread = gauss(lasting, W / 45, world.wrap)
+    spread /= np.maximum(gauss(land, W / 45, world.wrap), .1)
     snow = np.maximum(lasting, lift(spread + .25 * fine, .16, .34) * lift(-warmest, -9.5, -7.5))
     if m is not None:
-        now = big(T[m]) - LAPSE * (elev - high) / 1000
+        now = big(T[m]) - more_ice - LAPSE * (elev - high) / 1000
         snow = np.maximum(snow, lift(-now + 7 * fine, .5, 7) * (.3 + .7 * lift(rain_, 60, 260)))
-    white = np.stack([238 + 8 * grain, 243 + 8 * grain, 249 + 6 * grain], -1) * (.66 + .34 * shade(elev, px))[..., None]
+    white = np.stack([238 + 8 * grain, 243 + 8 * grain, 249 + 6 * grain], -1) * p["white"][..., None]
     ground = ground * (1 - snow[..., None]) + white * snow[..., None]
 
     # -- sea: shallow and bright beside the land, turquoise where it is warm
-    near = [np.asarray(Image.fromarray(np.uint8(land * 255)).filter(ImageFilter.GaussianBlur(W / q))).astype(float) / 255 for q in (260, 90)]
+    near = [gauss(land, W / q, world.wrap) for q in (260, 90)]
     shelf = np.clip(near[0] * 1.1 + near[1] * .8, 0, 1) * (.75 + .9 * (broad + .5))
     sea_T = np.where(world.land, np.nan, world.T0.mean(0) if m is None else world.T0[m])
     lat_T = np.array([np.nanmean(row) if np.isfinite(row).any() else np.nan for row in sea_T])
@@ -1457,21 +1522,21 @@ def satellite(world, sim, elev, water=None, when="year", clouds=False):
     s_ = np.clip(shelf, 0, .8)[..., None]
     ocean = deep * (1 - s_) + shallow * s_
     # Sea ice: solid pack towards the pole, broken floes at its edge.
-    cold = lift(-sea_T, 4.5, 11)
+    cold = lift(more_ice - sea_T, 4.5, 11)
     ice = lift(cold * 1.5 + 1.5 * fine + .8 * broad, .42, .62) * (cold > 0)
     cracks = np.abs(noise(H, W, W / 14, 84, 3) - .5) < .005 + .03 * (1 - cold)
     pack = np.stack([222 + 16 * grain, 232 + 14 * grain, 240 + 10 * grain], -1)
     ice = np.where(cracks, ice * (.4 + .4 * cold), ice)[..., None]
     ocean = ocean * (1 - ice) + pack * ice
 
-    edge = np.asarray(Image.fromarray(np.uint8(land * 255)).filter(ImageFilter.GaussianBlur(.6))).astype(float)[..., None] / 255
+    edge = gauss(land, .6, world.wrap)[..., None]
     out = ocean * (1 - edge) + ground * edge
     if clouds:
         wet = sim["P"].mean(0) if m is None else sim["P"][m]
         L = np.abs(np.interp(np.arange(H), np.linspace(0, H, world.h), world.lat))[:, None]
         belt = .5 * bump(L, 5, 9) + .75 * bump(L, 56, 15) + .12
         damp = np.where(land, np.clip(big(wet) / 130, 0, 1), belt)
-        damp = np.asarray(Image.fromarray(np.uint8(damp * 255)).filter(ImageFilter.GaussianBlur(W / 70))).astype(float) / 255
+        damp = gauss(damp, W / 70, world.wrap)
         yy = np.clip(np.arange(H)[:, None] + broad * H * .09, 0, H - 1).astype(int)
         xx = ((np.arange(W)[None, :] + (noise(H, W, 14, 86, 3) - .5) * W * .16) % W).astype(int)
         puff = noise(H, W, 24, 87, 7)[yy, xx]
@@ -1482,8 +1547,11 @@ def satellite(world, sim, elev, water=None, when="year", clouds=False):
     return Image.fromarray(np.uint8(np.clip(out, 0, 255)))
 
 
-def shade(e, px_km):
-    gy, gx = np.gradient(blur(e, .8))
+def shade(e, px_km, wrap=False):
+    e = blur(e, .8, wrap)
+    gy, gx = np.gradient(e)
+    if wrap:
+        gx = (np.roll(e, -1, 1) - np.roll(e, 1, 1)) / 2
     k = 1 / (px_km * 1000) * np.clip(px_km / 1.2, 2, 14)
     nx, ny = -gx * k, -gy * k
     s = (nx * -.6 + ny * -.6 + .75) / np.sqrt(nx ** 2 + ny ** 2 + 1)
@@ -1508,12 +1576,17 @@ def draw_peaks(img, world, sim, keep_out=None):
         used.append((px, py))
     for px, py in sorted(used, key=lambda p: p[1]):
         h = wall[min(int(py / sy), world.h - 1), min(int(px / sx), world.w - 1)]
-        s = size * (.55 + .5 * min(h, 6000) / 6000)
-        d.polygon([(px - s, py + s * .7), (px, py - s), (px + s, py + s * .7)], fill=(74, 58, 48), outline=(30, 24, 20))
-        d.polygon([(px - s, py + s * .7), (px, py - s), (px - s * .1, py + s * .7)], fill=(150, 126, 106))
-        if h > 2800:
-            d.polygon([(px - s * .36, py - s * .38), (px, py - s), (px + s * .36, py - s * .38), (px, py - s * .2)], fill=(250, 250, 250))
+        for px in ((px, px - world.W, px + world.W) if world.wrap and not size < px < world.W - size else (px,)):
+            one_peak(d, px, py, h, size)
     return img
+
+
+def one_peak(d, px, py, h, size):
+    s = size * (.55 + .5 * min(h, 6000) / 6000)
+    d.polygon([(px - s, py + s * .7), (px, py - s), (px + s, py + s * .7)], fill=(74, 58, 48), outline=(30, 24, 20))
+    d.polygon([(px - s, py + s * .7), (px, py - s), (px - s * .1, py + s * .7)], fill=(150, 126, 106))
+    if h > 2800:
+        d.polygon([(px - s * .36, py - s * .38), (px, py - s), (px + s * .36, py - s * .38), (px, py - s * .2)], fill=(250, 250, 250))
 
 
 def filled(world, k):
@@ -1531,7 +1604,7 @@ def natural_look(world, k, seed=2):
     W, H = world.W, world.H
     a = (noise(H, W, 50, seed) - .5) * 2.6 + (np.arange(H)[:, None] + .5) * world.h / H
     b = (noise(H, W, 50, seed + 1) - .5) * 2.6 + (np.arange(W)[None, :] + .5) * world.w / W
-    y, x = np.clip(a, 0, world.h - 1).astype(int), np.clip(b, 0, world.w - 1).astype(int)
+    y, x = np.clip(a, 0, world.h - 1).astype(int), (np.floor(b) % world.w if world.wrap else np.clip(b, 0, world.w - 1)).astype(int)
     out = k[y, x]
     fill = filled(world, k)
     return np.where(out < 0, fill[y, x], out)
@@ -1563,7 +1636,7 @@ def hold_down(world, e, zones, over=None):
     for z, top in ZONES.items():
         m = (zones == z) & ~ok
         if m.any():
-            tight, wide = (blur(m.astype(float), max(1.5, world.W / k)) for k in (350, 70))
+            tight, wide = (blur(m.astype(float), max(1.5, world.W / k), world.wrap) for k in (350, 70))
             t = np.clip(np.maximum(2 * tight, 2 * wide * (.75 + .5 * noise(world.H, world.W, 45, 33, 3))), 0, 1)
             t = np.maximum(t * t * (3 - 2 * t), m)
             top = top * (.75 + .5 * noise(world.H, world.W, 60, 31, 3))
@@ -1589,7 +1662,7 @@ def draw_maps(world, sim, k, elev=None, seafloor=None, keep_out=None):
     land = world.land_hi
     e = heights(world, sim) if elev is None else elev
     px = float(np.median(world.dy)) * world.h / world.H
-    sh = shade(e, px)[..., None]
+    sh = shade(e, px, world.wrap)[..., None]
     k = np.where(land, np.maximum(k, 0), 0)
     def finish(rgb, peaks=False):
         water = SEA if seafloor is None else SEA + np.maximum(seafloor, 0)[..., None] * [22, 30, 34] \
@@ -1598,7 +1671,7 @@ def draw_maps(world, sim, k, elev=None, seafloor=None, keep_out=None):
         im = Image.fromarray(np.uint8(np.clip(rgb, 0, 255)))
         return draw_peaks(im, world, sim, keep_out) if peaks else im
     soft = COLOURS[k] * .82 + 40
-    big = lambda a: upscale(a, world.W, world.H, Image.Resampling.BILINEAR)
+    big = lambda a: upscale(a, world.W, world.H, Image.Resampling.BILINEAR, world.wrap)
     paints = {
         "biomes": lambda: finish(np.array([b[1] for b in BIOMES])[BIOME_OF[k]] * (.3 + .7 * sh)),
         "climate": lambda: finish(soft * (.35 + .65 * sh), True),
@@ -1793,8 +1866,8 @@ class Tectonics:
                 wd = np.where(d >= 0, W_[j], V_[j])
                 tall = np.clip(H_[j] + G_[j] * np.clip(d, -V_[j], W_[j]), 0, 6500) * (H_[j] > 0)
                 cell = self.px_km * W / w.w                # plateaus stop at the ends of their line
-                end = step((.55 * cell - past) / (.08 * cell + 2))
-                tab = np.maximum(tab, on * tall * end * step((wd - ad) / (.02 * wd + 4)))
+                end = step((.55 * cell - past) / (.22 * cell + 2))
+                tab = np.maximum(tab, on * tall * end * step((wd - ad) / (.02 * wd + .16 * min(cell, 260) + 4)))
                 cre = np.maximum(cre, on * C_[j] * np.exp(-(ad / R_[j]) ** 2))
                 both, one = L["over"] * L["under"], np.maximum(L["over"], L["under"])
                 kind = "collision" if both.mean() > .4 else "andes"
@@ -1860,18 +1933,20 @@ class Tectonics:
         # Hide the spacing of the line samples on detailed maps.
         gap = max([L["s"][1] - L["s"][0] for L in lines if L], default=0) / (self.px_km * W / gw)
         if gap > 1.2:
-            up, isl = blur(up, min(gap * .8, 8)), blur(isl, min(gap * .5, 4))
-        big_up = lambda a: upscale(a, W, H, Image.Resampling.BICUBIC)
+            up, isl = blur(up, min(gap * .8, 8), w.wrap), blur(isl, min(gap * .5, 4), w.wrap)
+        big_up = lambda a: upscale(a, W, H, Image.Resampling.BICUBIC, w.wrap)
+        if tab.any():                    # slopes instead of steps where plateaus meet
+            tab = blur(tab, .55 * gw / w.w, w.wrap)
         # Bend everything slightly so that nothing runs ruler-straight.
         amt = min(38 / self.px_km, W * .02)
         yy = np.clip(np.arange(H)[:, None] + (noise(H, W, cells(420), seed + 1) - .5) * 3 * amt, 0, H - 1).astype(int)
         xx = np.arange(W)[None, :] + (noise(H, W, cells(420), seed + 2) - .5) * 3 * amt
-        xx = (xx % W if w.wrap else np.clip(xx, 0, W - 1)).astype(int)
+        xx = (np.floor(xx) % W if w.wrap else np.clip(xx, 0, W - 1)).astype(int)
         # Hand-set terrain is bent less, so that it stays where it was put.
         a2 = min(amt, .3 * W / w.w) / max(amt, 1e-6)
         y2 = np.clip(np.arange(H)[:, None] + (yy - np.arange(H)[:, None]) * a2, 0, H - 1).astype(int)
         x2 = np.arange(W)[None, :] + (noise(H, W, cells(420), seed + 2) - .5) * 3 * amt * a2
-        x2 = (x2 % W if w.wrap else np.clip(x2, 0, W - 1)).astype(int)
+        x2 = (np.floor(x2) % W if w.wrap else np.clip(x2, 0, W - 1)).astype(int)
         tab, cre = (np.maximum(big_up(a)[y2, x2], 0) for a in (tab, cre))
         up, isl, sea, rough = (big_up(a)[yy, xx] for a in (up, isl, sea, rough))
         new = np.zeros((H, W), bool)
@@ -1885,7 +1960,7 @@ class Tectonics:
         r = .25 + .45 * np.clip(rough, 0, 1)
         e = np.maximum(up, 0) * (1 - r + r * (.35 + .8 * crest))
         e = np.where(new, np.maximum(e, np.clip(isl * .8, 0, 2500) + 80), e)
-        hand = tab * (.9 + .2 * noise(H, W, ncell, seed + 6, 3)) + cre * (.3 + .72 * crest)
+        hand = tab * (.8 + .4 * noise(H, W, ncell, seed + 6, 5)) + cre * (.3 + .72 * crest)
         plain = np.where(land2, np.clip(e, 0, 8700), 0)
         return {"land": land2, "new": new, "elev": np.where(land2, np.clip(np.maximum(e, hand), 0, 8700), 0), "sea": sea,
                 "info": info, "plain": plain, "tab": tab * land2, "cre": cre * land2}
@@ -2054,6 +2129,19 @@ def one_body(world, high, ridge, brushed):
         high[core] = np.maximum(.4 * wall[core], 460)
         ridge[core] = max(np.percentile(wall[core] - high[core], 80), 460)
     return high, ridge
+
+
+def main_faults(faults, world, most=40):
+    """The faults that carry the big features. A detailed heightmap would otherwise turn into a tangle of short lines."""
+    if len(faults) <= most:
+        return faults
+    def weight(f):
+        x, y = (np.array([p[k] for p in f["pts"]]) for k in "xy")
+        c = np.cos(np.radians(world.row_lat(np.clip(y, 0, 1))))
+        run = np.hypot(np.diff(x) * world.w * (c[1:] + c[:-1]) / 2, np.diff(y) * world.h).sum()
+        return (run + .5) * max(p.get("c", 0) + 2 * p.get("h", 0) for p in f["pts"])
+    keep = sorted(range(len(faults)), key=lambda i: -weight(faults[i]))[:most]
+    return [faults[i] for i in sorted(keep)]
 
 
 def faults_from_terrain(world, high, ridge):
@@ -2565,6 +2653,16 @@ def png(im):
     return b64(f.getvalue())
 
 
+def height_png(e):
+    """A 16-bit heightmap. The scale goes along inside the file, so that opening it here again sets the right height."""
+    im = e if isinstance(e, Image.Image) else Image.fromarray(np.uint16(np.round(np.clip(e, 0, 9000) / 9000 * 65535)))
+    note = PngInfo()
+    note.add_text("GeoMaker white", "9000")
+    f = io.BytesIO()
+    im.save(f, "PNG", pnginfo=note)
+    return b64(f.getvalue())
+
+
 def terrain_new(m):
     """Shrink a full-size mask a little so that counting islands stays quick."""
     k = max(1, max(m.shape) // 450)
@@ -2613,6 +2711,7 @@ class App:
         self.step = ""
         self.memo = {}                 # results already worked out for the current world
         self.scenes, self.count = {}, 0
+        self.shapes, self.parts = {}, {}
         self.worlds = {}               # whole worlds already built, keyed by map and settings
 
     def load(self, q):
@@ -2674,20 +2773,35 @@ class App:
             a = blur(a, max(1.2, W / 900))
         a = np.clip(a, 0, 1)
         on = a[self.land]
-        return {"raw": b64(np.round(a * 65535).astype("<u2").tobytes()), "deep": deep,
+        white = str(im.info.get("GeoMaker white", ""))
+        return {"white": int(white) if white.isdigit() else None, "raw": b64(np.round(a * 65535).astype("<u2").tobytes()), "deep": deep,
                 "stretched": bool(abs(shape - 1) > .03), "land": round(float(on.mean()), 3), "sea": round(float(a[~self.land].mean()), 3),
                 "low": round(float(np.percentile(on, 2)), 3), "peak": round(float(on.max()), 3)}
 
-    def read_height(self, q):
-        if not q.get("height"):
-            return None
+    def read_land(self, q):
+        """The land the page is showing. It can differ from the opened map after faults made islands or land was moved."""
+        if not q.get("land"):
+            self.need_map()
+            return self.land
+        return unpack(q["land"], *self.land.shape) > 0
+
+    def read_ground(self, text):
+        """Heights in whole metres, two bytes per pixel, as the page keeps them."""
         try:
-            a = np.frombuffer(base64.b64decode(q["height"]), "<u2")
+            a = np.frombuffer(base64.b64decode(text), "<u2")
         except (ValueError, TypeError):
             a = np.zeros(0)
         if a.size != self.land.size:
-            raise ValueError("The heightmap does not match the size of the map. Add it again.")
-        return np.clip(a.reshape(self.land.shape).astype(float), 0, 9000) * self.land
+            raise ValueError("The terrain does not match the size of the map. Open the map or project again.")
+        return np.minimum(a.reshape(self.land.shape).astype(float), 9000)
+
+    def flat_world(self, land):
+        """The current planet settings with this land, for work that needs only the shape of the map."""
+        w = self.world
+        if np.array_equal(land, w.land_hi):
+            return w
+        key = hashlib.sha1(land.tobytes() + repr((w.top, w.bottom, w.projection, w.warming, w.tilt, w.wrap)).encode()).digest()
+        return self.recall(self.shapes, key, lambda: World(land, w.top, w.bottom, w.projection, w.warming, w.tilt, wrap=w.wrap), 4)
 
     def grid(self, sim):
         w = self.world
@@ -2706,6 +2820,11 @@ class App:
 
     def make_world(self, q):
         self.need_map()
+        land = self.read_land(q)
+        if not land.any() or land.all():
+            raise ValueError("The map needs both land and sea.")
+        self.land = land
+        q = {k: v for k, v in q.items() if k != "land"}
         key = hashlib.sha1(repr(self.land.shape).encode() + self.land.tobytes()
                            + json.dumps(q, sort_keys=True).encode()).digest()
         out, self.world, self.solver, self.moved, self.memo = self.recall(self.worlds, key, lambda: self.build_world(q), 4)
@@ -2713,55 +2832,34 @@ class App:
 
     def build_world(self, q):
         self.step = "Simulating the climate of your map"
-        w = World(self.land, q["top"], q["bottom"], q["projection"], q["warming"], q["tilt"])
+        w = World(self.land, q["top"], q["bottom"], q["projection"], q["warming"], q["tilt"], wrap=q.get("wrap"))
         high = ridge = None
-        relief = self.read_height(q)
-        imported, strokes = relief is not None, None
-        if q.get("mountains"):
-            m = brushed = unpack(q["mountains"], *self.land.shape) * 50.
-            n, idx = w.h * w.w, w.flat_hi.ravel()
-            kept = q.get("kept")
-            if kept:       # terrain taken over from a finished world: exact, except where it was erased since
-                m0 = unpack(kept["m0"], *self.land.shape) * 50.
-                was = np.bincount(idx, m0.ravel(), n)
-                left = np.where(was > 0, np.bincount(idx, np.minimum(m, m0).ravel(), n) / np.maximum(was, 1), relief is None).reshape(w.h, w.w)
+        # One terrain, wherever it came from: a heightmap, brushes, faults or an earlier build.
+        relief = strokes = None
+        full = bool(q.get("full"))           # the heights include the lowlands, as in an imported heightmap
+        if q.get("terrain"):
+            relief = self.read_ground(q["terrain"]) * w.land_hi
+            high, ridge = terrain_cells(w, relief, 1.)
+            kept, new = q.get("kept"), np.ones((w.h, w.w), bool)
+            if kept:       # cells that nobody touched keep the exact heights the program worked out for them
+                n = w.h * w.w
                 kh, kr = (np.frombuffer(base64.b64decode(kept[k]), "<i2").astype(float) for k in ("high", "ridge"))
-                m = np.where(m > m0 + 25, m, 0.)       # mountains brushed on top
-            if q.get("tectonic") and not kept:
-                high, ridge = terrain_cells(w, m)
-            else:
-                mean = (np.bincount(idx, m.ravel(), n) / np.maximum(np.bincount(idx, minlength=n), 1)).reshape(w.h, w.w)
-                top = np.zeros(n)
-                np.maximum.at(top, idx, m.ravel())
-                high = .4 * mean
-                ridge = np.maximum(top.reshape(w.h, w.w) - high, 0)
-                strokes = None if imported else high + ridge > 0
-            if kept and kh.size == n:
-                kh, kr = kh.reshape(w.h, w.w) * left, kr.reshape(w.h, w.w) * left
-                wall = np.maximum(high + ridge, kh + kr)
-                high = np.maximum(high, kh)
-                ridge = np.maximum(wall - high, 0)
-        if relief is not None:
-            h2, r2 = terrain_cells(w, relief, 1.)
-            if high is not None:
-                wall = np.maximum(high + ridge, h2 + r2)
-                h2 = np.maximum(high, h2)
-                r2 = np.maximum(wall - h2, 0)
-                relief = np.maximum(relief, blur(brushed, 1.2))
-            high, ridge = h2, r2
-        elif high is not None:
-            relief = blur(brushed, 1.2)      # draw the brush strokes themselves, not a rough stand-in
+                if kh.size == n and kr.size == n:
+                    new = (np.bincount(w.flat_hi.ravel(), (np.abs(relief - self.read_ground(kept["m0"]) * w.land_hi) > 20).ravel(), n) > 0).reshape(w.h, w.w)
+                    high, ridge = np.where(new, high, kh.reshape(w.h, w.w)), np.where(new, ridge, kr.reshape(w.h, w.w))
+            if not full:
+                strokes = new & (high + ridge > 0)
         zones, cap = self.read_zones(q), None
         climate_first = q.get("priority") == "climate"
         if zones is not None:
             cap = cell_limits(w, zones)
-            if imported:                   # marked areas also flatten what the heightmap put there
+            if high is not None:           # marked areas also hold down the terrain that is already there
                 wall = np.minimum(high + ridge, cap)
                 high = np.minimum(high, cap)
                 ridge = np.maximum(wall - high, 0)
         self.world, self.solver = w, Solver(w, high, ridge, cap, climate_first)
         # Kept on the solver, so that a world taken from the cache brings its own marks along.
-        self.solver.zones, self.solver.relief, self.solver.imported = zones, relief, imported
+        self.solver.zones, self.solver.relief, self.solver.full = zones, relief, full
         self.solver.brushed = strokes
         self.solver.painted = (self.solver.high0, self.solver.ridge0, self.solver.base)
         self.step = "Checking which climates can exist where"
@@ -2796,9 +2894,24 @@ class App:
         self.need_world()
         return self.recall(self.memo, ("tectonics", json.dumps(q, sort_keys=True)), lambda: self._tectonics(q), 8)
 
-    def _tectonics(self, q):
-        w, faults = self.world, []
-        for f in q["faults"][:200]:
+    def ground(self, q):
+        """Only the terrain that a set of faults makes. Quick enough to follow the editing."""
+        self.need_world()
+        n, r, high, ridge, _ = self.raised(q)
+        pack = lambda a: b64(np.round(a).astype("<i2").tobytes())
+        return {"land": b64(n.land_hi.astype(np.uint8).tobytes()), "terrain": self.pack_ground(r["elev"]), "high": pack(high), "ridge": pack(ridge)}
+
+    @staticmethod
+    def pack_ground(e):
+        return b64(np.clip(np.round(e), 0, 9000).astype("<u2").tobytes())
+
+    def raised(self, q):
+        q = {k: q.get(k) for k in ("faults", "islands", "zones", "land")}
+        return self.recall(self.memo, ("raised", json.dumps(q, sort_keys=True)), lambda: self._raised(q), 3)
+
+    def _raised(self, q):
+        w, faults = self.flat_world(self.read_land(q)), []
+        for f in (q["faults"] or [])[:200]:
             if f["type"] not in ("converge", "diverge", "transform") or len(f["pts"]) < 2:
                 continue
             f = dict(f, side=1 if f["side"] >= 0 else -1)
@@ -2806,26 +2919,26 @@ class App:
                 f["hand"] = False
             faults.append(f)
         if not faults:
-            raise ValueError("Draw at least one fault line first, or use a suggestion.")
+            z = np.zeros((w.h, w.w))
+            return w, {"elev": np.zeros((w.H, w.W)), "land": w.land_hi, "info": []}, z, z, faults
         self.step = "Raising mountains along the faults"
-        relief = self.read_height(q)
-        r = Tectonics(w).run(faults, bool(q.get("islands", True)))
-        n = World(r["land"], w.top, w.bottom, w.projection, w.warming, w.tilt)
-        self.step = "Simulating wind, rain and seasons over the new terrain"
+        r = Tectonics(w).run(faults, q.get("islands") is not False)
+        n = self.flat_world(r["land"])
         zones = self.read_zones(q)
         high, ridge = tectonic_cells(n, r)
-        if relief is not None:
-            h2, r2 = terrain_cells(n, relief, 1.)
-            wall = np.maximum(high + ridge, h2 + r2)
-            high = np.maximum(high, h2)
-            ridge = np.maximum(wall - high, 0)
-            r["elev"] = np.maximum(r["elev"], relief)
         if zones is not None:
             r["elev"] = hold_down(n, r["elev"], zones)
             cap = cell_limits(n, zones)
             wall = np.minimum(high + ridge, cap)
             high = np.minimum(high, cap)
             ridge = np.maximum(wall - high, 0)
+        return n, r, high, ridge, faults
+
+    def _tectonics(self, q):
+        n, r, high, ridge, faults = self.raised(q)
+        if not faults:
+            raise ValueError("Draw at least one fault line first, or use a suggestion.")
+        self.step = "Simulating wind, rain and seasons over the new terrain"
         cur = None
         if q.get("currents"):
             c = np.frombuffer(base64.b64decode(q["currents"]), "<i2")
@@ -2834,8 +2947,7 @@ class App:
         sim, flat = n.simulate(high, ridge, cur), n.simulate()
         self.step = "Drawing the maps"
         W, H = n.W, n.H
-        base = 5 if relief is not None else 30 + (60 + 260 * np.clip(upscale(n.dist, W, H, Image.Resampling.BILINEAR) / 600, 0, 1)) * noise(H, W, 26, 5)
-        elev = np.where(n.land_hi, np.clip(base * np.clip(1 - r["elev"] / 1500, 0, 1) + r["elev"], 5, 8800), 0)
+        elev = with_plains(n, r["elev"])
         k = natural_look(n, np.where(n.land, sim["K"], -1))
         imgs, h16, top = draw_maps(n, sim, k, elev, r["sea"])
         cells = (n.dx * n.dy)[:, None] * n.land
@@ -2846,12 +2958,12 @@ class App:
                  for i in np.argsort(-share) if share[i] > .001]
         kept = [i for i, f in enumerate(q["faults"][:200]) if f["type"] in ("converge", "diverge", "transform") and len(f["pts"]) > 1]
         self.step = "Following the water downhill"
-        water, flows = waters(n, sim, elev if relief is not None else r["elev"], relief is None)
+        water, flows = waters(n, sim, r["elev"], True)
         return {"water": water, "scene": self.remember(n, sim, elev, flows),
                 "land": b64(n.land_hi.astype(np.uint8).tobytes()), "images": dict(zip(imgs, POOL.map(png, imgs.values()))),
-                "height16": png(h16), "top": round(top), "grid": self.grid(sim), "final": b64(sim["K"].astype("<i2").tobytes()),
+                "height16": height_png(h16), "top": round(top), "grid": self.grid(sim), "final": b64(sim["K"].astype("<i2").tobytes()),
                 "classes": b64(np.where(n.land_hi, np.maximum(filled(n, np.where(n.land, sim["K"], -1)).ravel()[n.flat_hi], 0), 255).astype(np.uint8).tobytes()),
-                "mount": b64(np.uint8(np.clip(np.round(r["elev"] / 50), 0, 175)).tobytes()),
+                "terrain": self.pack_ground(r["elev"]),
                 "islands": label(terrain_new(r["new"]), n.wrap)[1], "world": world,
                 "report": [dict(self.describe_fault(faults[j], r["info"][j], n, sim, flat, elev), index=i) for j, i in enumerate(kept)]}
 
@@ -2931,23 +3043,28 @@ class App:
         scene, when, clouds = self.scenes.get(q.get("scene")), q.get("when", "year"), bool(q.get("clouds"))
         if scene is None:
             raise ValueError("This result is no longer in memory. Build the world again, then open the satellite view.")
-        if when not in SEASONS:
-            raise ValueError("Pick the yearly view, January or July.")
+        if when != "year" and not (isinstance(when, int) and 0 <= when <= 11):
+            raise ValueError("Pick the yearly view or a month from 0 to 11.")
+        ice = float(np.clip(float(q.get("ice", 0)), -20, 20))
         self.step = "Taking the satellite picture"
-        return self.recall(self.memo, ("satellite", q["scene"], when, clouds),
-                           lambda: {"image": png(satellite(*scene, when, clouds))}, 8)
+        parts = self.recall(self.parts, q["scene"], lambda: bare_ground(*scene), 2)
+        return self.recall(self.memo, ("satellite", q["scene"], when, clouds, ice),
+                           lambda: {"image": png(satellite(*scene, when, clouds, ice, parts))}, 30)
+
+    def export(self, q):
+        """The terrain on the painting as a 16-bit heightmap."""
+        self.need_world()
+        w = self.flat_world(self.read_land(q))
+        e = self.read_ground(q["terrain"]) * w.land_hi
+        e = np.where(w.land_hi, np.maximum(e, 5), 0) if q.get("full") else with_plains(w, e)
+        return {"image": height_png(e), "top": round(float(e.max()))}
 
     def trace(self, q):
         """Fault lines for the mountains that are on the painting right now."""
         self.need_world()
         s = self.solver
         high, ridge = s.painted[:2]
-        z = np.zeros_like(high)
-        pixels = np.where(s.relief > 350, s.relief, 0) if s.relief is not None else np.zeros(self.land.shape)
-        pack = lambda a: b64(np.round(a).astype("<i2").tobytes())
-        return {"faults": faults_from_terrain(self.world, *one_body(self.world, high, ridge, s.brushed)), "currents": None,
-                "mount": b64(np.uint8(np.clip(np.round(pixels / 50), 0, 175)).tobytes()),
-                "grid": {"high": pack(high), "ridge": pack(ridge), "k": pack(z)}}
+        return {"faults": main_faults(faults_from_terrain(self.world, *one_body(self.world, high, ridge, s.brushed)), self.world)}
 
     # -- continental drift ---------------------------------------------------
     def drift(self, q):
@@ -3023,18 +3140,20 @@ class App:
             self.step = s
         res = self.solver.solve(target, say)
         self.step = "Drawing the maps"
-        relief, sim, imported = self.solver.relief, res["sim"], self.solver.imported
+        relief, sim, full = self.solver.relief, res["sim"], self.solver.full
         made = heights(w, sim, False) if relief is None else over_relief(w, relief, sim, *self.solver.painted[:2])
-        (imgs, h16, top), _ = draw_all(w, res, paint, self.solver.zones, bool(q.get("smooth")), None if relief is None else made if imported else with_plains(w, made))
+        (imgs, h16, top), _ = draw_all(w, res, paint, self.solver.zones, bool(q.get("smooth")), made if full else with_plains(w, made))
         self.step = "Following the water downhill"
-        water, flows = waters(w, sim, hold_down(w, made, self.solver.zones, res["over"]), not imported)
+        made = hold_down(w, made, self.solver.zones, res["over"])
+        if full:
+            made = np.where(w.land_hi, np.maximum(made, 5), 0)
+        water, flows = waters(w, sim, made, not full)
         self.step = "Tracing the mountains as fault lines"
-        elev = shown = np.asarray(h16).astype(float) / 65535 * 9000
-        elev = np.where(elev > (relief + 100 if imported else 350), elev, 0)
-        return {"water": water, "scene": self.remember(w, sim, shown, flows), "faults": faults_from_terrain(w, *one_body(w, sim["high"], sim["ridge"], self.solver.brushed)), "lowered": res["lowered"],
+        shown = np.asarray(h16).astype(float) / 65535 * 9000
+        return {"water": water, "scene": self.remember(w, sim, shown, flows), "faults": main_faults(faults_from_terrain(w, *one_body(w, sim["high"], sim["ridge"], self.solver.brushed)), w), "lowered": res["lowered"],
                 "currents": b64(np.round(sim["cur"] * 100).astype("<i2").tobytes()) if sim["cur"].any() else None,
-                "mount": b64(np.uint8(np.clip(np.round(elev / 50), 0, 175)).tobytes()),
-                "report": res["report"], "images": dict(zip(imgs, POOL.map(png, imgs.values()))), "height16": png(h16),
+                "terrain": self.pack_ground(shown if full else np.where(made > 30, made, 0)),
+                "report": res["report"], "images": dict(zip(imgs, POOL.map(png, imgs.values()))), "height16": height_png(h16),
                 "top": round(top), "grid": self.grid(res["sim"]),
                 "final": b64(res["final"].astype("<i2").tobytes()), "status": b64(res["status"].tobytes())}
 
@@ -3090,7 +3209,7 @@ label.r select,label.r input[type=number]{flex:1;min-width:0;padding:4px 6px;bor
 @keyframes s{to{transform:rotate(1turn)}}@media(prefers-reduced-motion:reduce){#busy::before{animation-duration:6s}}
 #start{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:12px;color:#fff;text-align:center;padding:20px}
 #start p{max-width:430px;margin:0;color:#d4dfe6}#start h1{font-size:23px;margin:0}
-#driftImg{position:absolute;inset:8px;width:calc(100% - 16px);height:calc(100% - 16px);object-fit:contain;background:var(--sea)}
+#map{visibility:hidden}#driftImg{position:absolute;inset:0;background:var(--sea) repeat-x center;touch-action:none;cursor:grab}
 #stage:has(#driftImg:not([hidden])) :is(#map,#over,#zoom){visibility:hidden}
 [hidden]{display:none!important}
 .seg{display:flex;border:1px solid var(--line);border-radius:7px;overflow:hidden}.seg button{border:0;border-radius:0;padding:7px 12px}
@@ -3113,14 +3232,14 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 </style></head><body>
 <header><b>GeoMaker</b>
 <div class="seg" role="group" aria-label="Mode"><button data-mode="paint" aria-pressed="true">Climates → mountains</button><button data-mode="fault" aria-pressed="false">Faults → climates</button></div>
-<button id="open">Open map</button><button id="addH" disabled title="Put a black and white heightmap on top of this map">Add heightmap</button><button id="earth">Sample Earth</button><button id="swap" disabled title="Use this if your land is black and your sea is white">Swap land/sea</button>
+<button id="open">Open map</button><button id="addH" disabled title="Start from the terrain in a black and white heightmap">Add heightmap</button><button id="earth">Sample Earth</button><button id="swap" disabled title="Use this if your land is black and your sea is white">Swap land/sea</button>
 <span class="gap"></span>
 <button id="saveP" disabled>Save project</button><button id="loadP">Load project</button>
-<select id="exp" disabled aria-label="Export"><option value="">Export…</option><option value="climate">Climate map (PNG)</option><option value="biomes">Biome map (PNG)</option><option value="sat">Satellite picture (PNG)</option><option value="terrain">Terrain map (PNG)</option><option value="water">River map (PNG)</option><option value="height">Heightmap, 16-bit (PNG)</option><option value="rain">Rain map (PNG)</option><option value="temp">Temperature map (PNG)</option><option value="report">Report (TXT)</option></select>
+<select id="exp" disabled aria-label="Export"><option value="">Export…</option><option value="height">Heightmap, 16-bit (PNG)</option><option value="climate">Climate map (PNG)</option><option value="biomes">Biome map (PNG)</option><option value="sat">Satellite picture (PNG)</option><option value="terrain">Terrain map (PNG)</option><option value="water">River map (PNG)</option><option value="rain">Rain map (PNG)</option><option value="temp">Temperature map (PNG)</option><option value="report">Report (TXT)</option></select>
 <button id="solve" class="main" disabled>Build my world</button>
 <input type="file" id="fMap" accept="image/*" hidden><input type="file" id="fH" accept="image/*,.tif,.tiff" hidden><input type="file" id="fPro" accept=".json" hidden></header>
 <aside id="left"><div id="paintPane"><h2>If they disagree</h2>
-<div class="tools" role="group" aria-label="Priority"><button data-pri="elevation">Elevation first</button><button data-pri="climate">Climate first</button></div>
+<div class="tools" role="group" aria-label="Priority"><button data-pri="climate">Climate first</button><button data-pri="elevation">Elevation first</button></div>
 <p class="mut" id="priT"></p>
 <h2>Climate brushes</h2>
 <div class="tools"><button data-tool="paint">Climate</button><button data-tool="unpaint">Erase climate</button></div>
@@ -3137,7 +3256,7 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 <p class="mut">Scroll to zoom. Right-drag, or hold Space and drag, to move around.</p>
 <label class="mut"><input type="checkbox" id="free"> Let me paint impossible places too (they will be refused when building)</label>
 <h2>Climates</h2><div id="list"></div></div>
-<div id="faultPane" hidden><h2>Fault lines</h2>
+<div id="faultPane" hidden><h2>Fault lines</h2><p class="mut">The terrain follows these lines. Changing a line changes the heightmap.</p>
 <div class="tools"><button data-ft="edit" class="on2">Edit</button><button data-ft="draw">Draw new</button></div>
 <div id="drawPane" hidden><p class="mut">Which way do the plates move?</p><div class="kind" id="drawKind"></div>
 <ul class="help"><li>Click to add points. Drag while clicking to bend the curve.</li><li>Press Enter or double-click to finish, Esc to cancel.</li><li>Ends snap to other faults.</li></ul></div>
@@ -3152,31 +3271,33 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 <div class="tools" id="ptTools"><button id="pAuto">Smooth point</button><button id="pDel">Remove point</button></div>
 <p class="mut" id="fNote"></p></div>
 <ul class="help"><li>Drag a point to move it, or the line to move the whole fault.</li><li>Drag the small round handles to bend the curve.</li><li>Double-click a line to add a point.</li><li>Delete removes the selected point or fault.</li><li>Scroll to zoom. Drag empty map to move around.</li></ul></div>
-<div id="fromB"><h2>From your mountains</h2><p class="mut" id="fromT"></p><div class="tools"><button id="fromUse">Load these faults</button></div></div>
 <h2>Found in your coastline</h2><p class="mut" id="sugT">No suggestion loaded.</p>
 <div class="tools"><button id="sPrev">Previous</button><button id="sNext">Next</button></div>
-<p class="mut">Coastlines only hint at faults, so each suggestion is one possible history. Pick one and edit it.</p>
+<p class="mut">Coastlines only hint at faults, so each suggestion is one possible history. Next and Previous replace the faults and the terrain.</p>
 <h2>Options</h2>
 <label class="mut"><input type="checkbox" id="isl" checked> Let faults add new islands</label><br>
 <p class="mut" id="zoneT" hidden></p>
-<label class="mut" id="hKeepL" hidden><input type="checkbox" id="hKeep" checked> Keep the imported heightmap under these mountains<br></label>
 <label class="mut"><input type="checkbox" id="fShow"> Show fault lines on every map</label>
 <div class="tools" style="margin-top:10px"><button id="fUndo">Undo</button><button id="fClear">Remove all</button></div></div></aside>
 <div id="mid"><div id="tabs" role="tablist"></div>
 <div id="stage"><canvas id="map"></canvas><canvas id="over"></canvas>
-<img id="driftImg" alt="Continents after drifting" hidden>
+<div id="driftImg" role="img" aria-label="Continents after drifting" hidden></div>
 <div id="start"><h1>How do you want to build your world?</h1><div class="pick"><button data-mode="paint" aria-pressed="true"><b>Start from climates</b>Paint the climates you want. The program finds mountains that cause them, or refuses.</button><button data-mode="fault" aria-pressed="false"><b>Start from faults</b>Draw tectonic faults. The program raises mountains and islands and shows the climates that follow.</button></div><p>Then open a map with white land and black sea, or try the sample.</p><div><button id="open2" class="main">Open map</button> <button id="earth2" style="color:var(--ink)">Use rough Earth</button></div></div>
 <div id="zoom" role="group" aria-label="Zoom" hidden><button id="zOut" title="Zoom out (-)" aria-label="Zoom out">−</button><button id="zFit" title="Show the whole map (0)">100%</button><button id="zIn" title="Zoom in (+)" aria-label="Zoom in">+</button></div>
 <div id="msg" role="alert" hidden></div><div id="busy" hidden><span></span></div></div>
 <div id="strip"><div id="key" hidden></div></div><div id="info"></div></div>
 <aside id="right"><h2>Planet and map</h2>
 <label class="r"><span>Map shows</span><select id="preset"><option value="90,-90,equirectangular">Whole planet, 2:1 map</option><option value="85,-85,mercator">Whole planet, Mercator</option><option value="65,5,equirectangular">A continent, north</option><option value="-5,-65,equirectangular">A continent, south</option><option value="50,38,equirectangular">Large island, temperate</option><option value="20,8,equirectangular">Large island, tropical</option><option value="custom">Custom latitudes</option></select></label>
+<label class="mut"><input type="checkbox" id="globe" checked> Whole globe: the left and right edges join</label>
 <label class="r"><span>Top latitude</span><input type="number" id="top" min="-90" max="90" value="90"></label>
 <label class="r"><span>Bottom</span><input type="number" id="bottom" min="-90" max="90" value="-90"></label>
 <label class="r"><span>Projection</span><select id="projection"><option value="equirectangular">Equirectangular</option><option value="mercator">Mercator</option></select></label>
 <label class="r"><span>Warming</span><input type="range" id="warming" min="-15" max="40" value="0"><output></output></label>
 <label class="r"><span>Axial tilt</span><input type="range" id="tilt" min="0" max="60" step="0.1" value="23.4"><output></output></label>
 <p class="mut" id="scale">South latitudes are negative. Earth has 0 °C warming and 23.4° tilt.</p>
+<h2>Move land</h2>
+<div class="tools" role="group" aria-label="Move land"><button data-move="one" disabled>One landmass</button><button data-move="all" disabled>Everything</button></div>
+<p class="mut" id="moveT">Drag a continent to another latitude. Its mountains, climates and faults go with it.</p>
 <h2>Continental drift</h2>
 <div class="tools"><button id="dRun" disabled>Simulate drift</button></div>
 <div id="dPane" hidden><div class="tools" role="group" aria-label="Direction in time"><button id="dFwd">Forward</button><button id="dBwd">Backward</button></div>
@@ -3188,26 +3309,31 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 <p class="mut">Shows the whole planet; anything outside your map starts as ocean. Lines are plate borders. Point at the map for a plate’s name and speed.</p>
 <div class="mut" id="dPlates" style="columns:2"></div><p class="mut" id="dSrc"></p></div>
 <div id="sPane" hidden><h2>Satellite view</h2>
-<label class="r"><span>Time of year</span><select id="sWhen"><option value="year">Lasting ice only</option><option value="jan">January</option><option value="jul">July</option></select></label>
+<label class="r"><span>Month</span><input type="range" id="sMon" min="0" max="11" value="0"><output></output></label>
+<div class="tools"><button id="sPlay">Play the year</button></div>
+<label class="mut"><input type="checkbox" id="sYear" checked> Only show ice that lasts all year</label>
+<label class="r"><span>Ice amount</span><input type="range" id="sIce" min="-15" max="15" value="0"><output></output></label>
 <label class="mut"><input type="checkbox" id="sCloud"> Show clouds</label>
-<p class="mut">Ice and snow follow the simulated temperature. A warmer planet has less, or none.</p></div>
+<p class="mut">Ice follows the simulated temperature. “Ice amount” only changes this picture. To change the climate too, use Warming.</p></div>
 <div id="hPane" hidden><h2>Heightmap</h2>
 <label class="r"><span>White means</span><input type="range" id="hTop" min="300" max="9000" step="100" value="6000"><output></output></label>
-<div class="tools"><button id="hInv">Swap high and low</button><button id="hOff">Remove</button></div>
-<p class="mut" id="hT"></p></div>
+<div class="tools"><button id="hInv">Swap high and low</button></div>
+<p class="mut">This sets up your starting terrain. Once you change the terrain, these settings go away.</p></div>
 <div id="wPane" hidden><h2>Rivers and wetlands</h2>
 <label class="r"><span>River detail</span><input type="range" id="wd" min="1" max="10" value="6"><output></output></label>
 <label class="mut"><input type="checkbox" id="wAll"> Show rivers on every result map</label>
 <p class="mut" id="wT"></p><div id="wList"></div></div>
 <h2>Result</h2><div id="report"><p class="mut">Paint some climates, then press “Build my world”.</p></div></aside>
 <script>
+const MONTHS=["January","February","March","April","May","June","July","August","September","October","November","December"];
 const C=/*CLASSES*/, B=/*BIOMES*/, $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
-let mode="paint",store={},tect=false,faults=[],fUndo=[],fEdited=false,fSel=-1,pSel=-1,fTool="edit",drawKind="converge",draft=null,drag=null,seed=0,isEarth=false;
-let zone,priority="elevation",stale=false,built=null,autoF=false,traceDue=false,handed=false,hraw=null,hInfo=null,wet=null,veil=null,wSel=-1;
+let mode="paint",tect=null,faults=[],fUndo=[],fEdited=false,synced=false,fCur=null,fland=null,fSel=-1,pSel=-1,fTool="edit",drawKind="converge",draft=null,drag=null,seed=0,isEarth=false;
+let zone,priority="climate",stale=false,built=null,traceDue=false,handed=false,full=false,base=null,himp=null,wet=null,veil=null,wSel=-1;
 let W=0,H=0,land,paint,mount,world=null,result=null,view="paint",tool="paint",sel=0,undo=[],scale=1,imgs={},mark=null,mouse=null,busy=0,dirty=false;
 const map=$("#map"),over=$("#over"),mc=map.getContext("2d");let oc=over.getContext("2d");
 const VIEWS=[["paint","My painting"],["natural","Natural climate"],["climate","Final climate"],["biomes","Biomes"],["sat","Satellite"],["terrain","Terrain"],["water","Rivers"],["rain","Rain"],["temp","Temperature"]];
 const enc=u=>{let s="";for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode.apply(null,u.subarray(i,i+32768));return btoa(s)};
+const enc16=a=>enc(new Uint8Array(a.buffer,a.byteOffset,a.byteLength)),decU16=s=>new Uint16Array(dec(s).buffer);
 const dec=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0)), dec16=s=>new Int16Array(dec(s).buffer);
 async function api(path,q){const r=await fetch("/api/"+path,{method:"POST",headers:{"X-Koppen":"1"},body:JSON.stringify(q)});const j=await r.json();if(!r.ok)throw Error(j.error||"The program did not answer.");return j}
 let msgT;function say(t,ms=7000){$("#msg").textContent=t;$("#msg").hidden=!t;clearTimeout(msgT);if(t)msgT=setTimeout(()=>$("#msg").hidden=true,ms)}
@@ -3221,16 +3347,20 @@ C.forEach((c,i)=>{if(c.code[0]!==g){g=c.code[0];$("#list").insertAdjacentHTML("b
  const b=document.createElement("button");b.className="cls";b.title=c.name+": "+c.need;b.innerHTML=`<i style="background:rgb(${c.rgb})"></i><b>${c.code}</b><span>${c.name}</span>`;
  b.onclick=()=>{sel=i;setTool("paint");setView("paint")};$("#list").append(b)});
 VIEWS.forEach(([k,n])=>{const b=document.createElement("button");b.textContent=n;b.dataset.v=k;b.role="tab";b.onclick=()=>setView(k);$("#tabs").append(b)});
-const TIP={paint:"",unpaint:"Removes painted climates only.",mount:"Builds up natural ridges. Hold still or go over a spot again to make it higher, up to the peak height.",lower:"Wears land down, all the way to sea level if you keep going.",unmount:"Removes mountains only, imported ones too. Climates and marked areas stay.",avoid:"Marks land where nothing may rise above about 1,000 m.",low:"Marks land that should stay below about 200 m.",unzone:"Removes “No mountains” and “Keep low” marks only.",erase:"Removes climates, mountains and marks."};
-function setTool(t){tool=t;$$("[data-tool]").forEach(b=>b.classList.toggle("on2",b.dataset.tool===t));$("#hRow").hidden=t!=="mount";$("#sRow").hidden=t!=="mount"&&t!=="lower";$("#toolT").textContent=TIP[t];$("#toolT").hidden=!TIP[t];
- if(/^(mount|lower|unmount)$/.test(t)&&result&&built&&mode==="paint")absorb();
+const TIP={paint:"",unpaint:"Removes painted climates only.",mount:"Builds up natural ridges. Hold still or go over a spot again to make it higher, up to the peak height.",lower:"Wears land down, all the way to sea level if you keep going.",unmount:"Flattens the terrain. Climates and marked areas stay.",avoid:"Marks land where nothing may rise above about 1,000 m.",low:"Marks land that should stay below about 200 m.",unzone:"Removes “No mountains” and “Keep low” marks only.",erase:"Removes climates, mountains and marks."};
+function setTool(t){tool=t;$$("[data-tool]").forEach(b=>b.classList.toggle("on2",b.dataset.tool===t));$("#hRow").hidden=t!=="mount";$("#sRow").hidden=t!=="mount"&&t!=="lower";$("#toolT").textContent=TIP[t];$("#toolT").hidden=!TIP[t];moveMode=null;
  refresh();if(t==="paint")fresh()}
 function setView(v){view=v;driftHide();refresh();if(v==="sat")loadSat();if(v==="natural")fresh()}
 // Terrain strokes only mark the climate as out of date. It is worked out again when it is needed.
 async function fresh(){if(stale&&W&&!busy)await makeWorld()}
-function setPriority(p){if(busy)return;priority=p;if(W&&(hraw||zone.some(v=>v)||mount.some(v=>v)))terrainChanged();refresh();if(tool==="paint"&&mode==="paint")fresh()}
+function setPriority(p){if(busy)return;priority=p;if(W&&(zone.some(v=>v)||hasTerrain())){stale=true;dirty=true;dropResult()}refresh();if(tool==="paint"&&mode==="paint")fresh()}
 $$("[data-pri]").forEach(b=>b.onclick=()=>setPriority(b.dataset.pri));
-function terrainChanged(){stale=true;dirty=true;traceDue=true;if(result||store.paint){result=mode==="paint"?null:result;if(mode==="paint"){imgs={};view="paint";mark=null;emptyReport()}else delete store.paint}}
+const hasTerrain=()=>mount.some(v=>v);
+function dropResult(){if(!result)return;result=null;imgs={};wet=null;view="paint";mark=null;emptyReport()}
+// There is one terrain. Brushes, faults, heightmaps, moved land and builds all change it, so everything worked out from it goes stale.
+function terrainChanged(){stale=true;dirty=true;traceDue=true;synced=false;base=null;built=null;fCur=null;fland=null;dropResult()}
+const terrain=()=>({land,mount,tect,full,base,fland,synced,traceDue,built,fCur,himp});
+function putTerrain(t){const same=t.mount===mount&&t.land===land;({land,mount,tect,full,base,fland,synced,traceDue,built,fCur,himp}=t);if(!same){stale=true;dirty=true;dropResult()}}
 $$("[data-tool]").forEach(b=>b.onclick=()=>{setView("paint");setTool(b.dataset.tool)});
 
 function cell(i){const y=i/W|0,x=i%W;return Math.min(y*world.gh/H|0,world.gh-1)*world.gw+Math.min(x*world.gw/W|0,world.gw-1)}
@@ -3238,30 +3368,33 @@ let cellOf=null;
 function tierAt(c,i){return world?world.tier[c*world.gw*world.gh+cellOf[i]]:1}
 function refresh(){
  const ready=!!W&&!!world;$("#start").hidden=!!W;$("#zoom").hidden=!W;
- $("#swap").disabled=!W;$("#addH").disabled=!world;$("#hPane").hidden=!hraw;$("#sPane").hidden=view!=="sat"||!result;$("#hKeepL").hidden=!hraw;waterUI();$("#saveP").disabled=!W;$("#solve").disabled=!ready;$("#dRun").disabled=!ready;$("#exp").disabled=!result;$("#undo").disabled=!undo.length;$("#clear").disabled=!W;
+ $("#swap").disabled=!W;$("#addH").disabled=!world;$("#hPane").hidden=mode!=="paint"||!himp||(base||terrain()).mount!==himp.ref;$$("[data-move]").forEach(b=>{b.disabled=!ready;b.classList.toggle("on2",b.dataset.move===moveMode);b.setAttribute("aria-pressed",b.dataset.move===moveMode)});$("#sPane").hidden=view!=="sat"||!result;waterUI();$("#saveP").disabled=!W;$("#solve").disabled=!ready;$("#dRun").disabled=!ready;$("#exp").disabled=!ready;[...$("#exp").options].forEach(o=>o.disabled=!!o.value&&o.value!=="height"&&!result);$("#undo").disabled=!undo.length;$("#clear").disabled=!W;
  $$("#tabs button").forEach(b=>{b.setAttribute("aria-selected",b.dataset.v===view);b.disabled=b.dataset.v==="paint"?!W:b.dataset.v==="natural"?!world:!result;
   if(b.dataset.v==="paint")b.textContent=mode==="fault"?"My faults":"My painting";if(b.dataset.v==="natural")b.textContent=mode==="fault"?"Without mountains":"Natural climate"});
  $$("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.mode===mode));$("#paintPane").hidden=mode!=="paint";$("#faultPane").hidden=mode!=="fault";
  $("#solve").textContent=mode==="fault"?"Raise mountains":"Build my world";faultUI();
  $$("[data-pri]").forEach(b=>{b.classList.toggle("on2",b.dataset.pri===priority);b.setAttribute("aria-pressed",b.dataset.pri===priority)});
- $("#priT").textContent=priority==="climate"?"Your climates win. The program may build on marked areas and lower mountains you painted.":"Your mountains and marked areas win. Climates change to fit them.";
- $$(".cls").forEach((b,i)=>{b.classList.toggle("on",i===sel&&tool==="paint");b.classList.toggle("no",ready&&world.never[i])});
- $$("input[type=range]").forEach(r=>{const o=r.nextElementSibling;if(o)o.textContent=r.id==="warming"?(r.value>0?"+":"")+r.value+" °C":r.id==="tilt"?r.value+"°":r.id==="mh"?(+r.value).toLocaleString()+" m":r.id==="ms"?r.value+"%":r.id==="fSpeed"?r.value+" cm/yr":r.id==="hc"||r.id==="hh"?(+r.value).toLocaleString()+" m":r.id==="hw"?r.value+" km":r.id==="hTop"?(+r.value).toLocaleString()+" m":r.id==="wd"?r.value+" of 10":r.id==="dt"?(dBack&&+r.value?"-":"")+r.value+" Myr from now":r.value});
+ $("#priT").textContent=priority==="climate"?"Your climates win. The terrain changes to fit them: ground is raised, lowered or carved away where needed.":"Your terrain and marked areas win. The program may add mountains, but never lowers yours.";
+ $$("[data-tool]").forEach(b=>b.classList.toggle("on2",b.dataset.tool===tool&&!moveMode));
+ $$(".cls").forEach((b,i)=>{b.classList.toggle("on",i===sel&&tool==="paint"&&!moveMode);b.classList.toggle("no",ready&&world.never[i])});
+ $$("input[type=range]").forEach(r=>{const o=r.nextElementSibling;if(o)o.textContent=r.id==="warming"?(r.value>0?"+":"")+r.value+" °C":r.id==="tilt"?r.value+"°":r.id==="mh"?(+r.value).toLocaleString()+" m":r.id==="ms"?r.value+"%":r.id==="fSpeed"?r.value+" cm/yr":r.id==="hc"||r.id==="hh"?(+r.value).toLocaleString()+" m":r.id==="hw"?r.value+" km":r.id==="hTop"?(+r.value).toLocaleString()+" m":r.id==="wd"?r.value+" of 10":r.id==="sMon"?MONTHS[r.value]:r.id==="sIce"?(+r.value?Math.abs(r.value)+(r.value>0?"° more":"° less"):"Normal"):r.id==="dt"?(dBack&&+r.value?"-":"")+r.value+" Myr from now":r.value});
  draw()}
 let dpr=1,z=1,ox=0,oy=0,sw=1,sh=1;
-function layout(){if(!W)return;const s=$("#stage").getBoundingClientRect(),cx=(sw/2-ox)/scale,cy=(sh/2-oy)/scale,keep=z>1;sw=s.width;sh=s.height;dpr=Math.max(1,devicePixelRatio||1);
+const round=()=>!!world&&world.lonspan>340,wx=x=>round()?((x%W)+W)%W:x;
+function layout(){if(!W)return;const s=$("#stage").getBoundingClientRect(),cx=(sw/2-ox)/scale,cy=(sh/2-oy)/scale,keep=z>1||round();sw=s.width;sh=s.height;dpr=Math.max(1,devicePixelRatio||1);
  if(map.width!==W||map.height!==H){map.width=W;map.height=H}over.width=Math.round(sw*dpr);over.height=Math.round(sh*dpr);over.style.width=sw+"px";over.style.height=sh+"px";
  scale=fit()*z;if(keep){ox=sw/2-cx*scale;oy=sh/2-cy*scale}place();draw()}
 const fit=()=>Math.max(.01,Math.min((sw-16)/W,(sh-16)/H));
-function place(){const lim=(o,s,m)=>z===1?(s-m)/2:Math.max(s/2-m,Math.min(s/2,o));ox=lim(ox,sw,W*scale);oy=lim(oy,sh,H*scale);
+function place(){const lim=(o,s,m)=>z===1?(s-m)/2:Math.max(s/2-m,Math.min(s/2,o));if(round()){const w=W*scale,c=isFinite(ox)?(sw/2-ox)/w:.5;ox=sw/2-(((c%1)+1)%1)*w}else ox=lim(isFinite(ox)?ox:(sw-W*scale)/2,sw,W*scale);oy=lim(oy,sh,H*scale);
  map.style.width=W*scale+"px";map.style.height=H*scale+"px";map.style.left=ox+"px";map.style.top=oy+"px";
  $("#zFit").textContent=Math.round(z*100)+"%";$("#zOut").disabled=z<=1;$("#zIn").disabled=z>=16}
 function zoomTo(n,x=sw/2,y=sh/2){if(!W)return;const mx=(x-ox)/scale,my=(y-oy)/scale;z=Math.max(1,Math.min(16,n));if(z<1.02)z=1;scale=fit()*z;ox=x-mx*scale;oy=y-my*scale;place();drawOver()}
-function centre(fx,fy){if(z===1)return;ox=sw/2-fx*W*scale;oy=sh/2-fy*H*scale;place()}
+function centre(fx,fy){if(z===1&&!round())return;ox=sw/2-fx*W*scale;oy=sh/2-fy*H*scale;place()}
 new ResizeObserver(layout).observe($("#stage"));
 let raf=0;function draw(){if(!raf)raf=requestAnimationFrame(()=>{raf=0;drawNow()})}
 function drawNow(){if(!W||map.width!==W)return;
  const key=$("#key");key.hidden=true;if(!$("#driftImg").hidden)return;
+ if(view==="sat"&&!imgs.sat){drawOver();return}
  if(imgs[view]||view==="water"&&imgs.terrain){mc.drawImage(imgs[view]||imgs.terrain,0,0);
   if(view==="water"&&veil)mc.drawImage(veil,0,0);
   if(wet&&(view==="water"||$("#wAll").checked&&view!=="sat"))mc.drawImage(wet,0,0);
@@ -3270,33 +3403,40 @@ function drawNow(){if(!W||map.width!==W)return;
   if(view==="biomes")legend(B.filter((b,i)=>result.biomes.has(i)).map(([n,c])=>[`rgb(${c})`,n]));
   if(view==="rain")legend([["rgb(226,214,160)","250 mm a year"],["rgb(170,208,158)","500 mm"],["rgb(92,178,168)","1,000 mm"],["rgb(40,116,168)","2,000 mm"]]);
   if(view==="temp")legend([["rgb(64,100,190)","-20 °C yearly average"],["rgb(170,212,230)","0 °C"],["rgb(214,226,170)","10 °C"],["rgb(240,180,90)","20 °C"],["rgb(196,62,44)","30 °C"]])}
- else{const im=mc.createImageData(W,H),d=im.data,hTopV=+$("#hTop").value,el=i=>Math.max(mode==="paint"?mount[i]*50:0,hraw?hraw[i]/65535*hTopV:0),lit=-.05,show=view==="paint"&&tool==="paint"&&world&&mode==="paint",pt=mode==="paint";
+ else{const im=mc.createImageData(W,H),d=im.data,ring=round(),el=i=>mount[i],lit=-.05,show=view==="paint"&&tool==="paint"&&world&&mode==="paint",pt=mode==="paint";
   for(let i=0,p=0;i<W*H;i++,p+=4){let r=28,g=52,b=74;
    if(land[i]){let k=view==="natural"&&world?(pt?world.g:world.bare).k[cellOf[i]]:pt?paint[i]:255;
     if(k>=0&&k<C.length)[r,g,b]=C[k].rgb;else{r=214;g=212;b=202;
      if(show){const t=tierAt(sel,i),x=i%W,y=i/W|0;if(t===2){r=122;g=122;b=124;if((x+y)%9<2){r=g=b=88}}else if(t===0){r=168;g=214;b=178}}}
     if(zone[i]&&view==="paint"){const q=((i%W)+(i/W|0))%10<4,Z=zone[i]===1?[232,176,74]:[79,168,216],a=q?.85:pt?.3:.12;r=r*(1-a)+Z[0]*a;g=g*(1-a)+Z[1]*a;b=b*(1-a)+Z[2]*a}
-    if(view==="paint"&&(pt||hraw)){const h=el(i);if(h>40){const m=Math.min(.86,.12+h/4600),x=i%W,sl=Math.max(-52,Math.min(52,(2*h-el(x?i-1:i)-el(i>=W?i-W:i))*lit));let R=112,G=88,Bl=68;if(h>3400){const w=Math.min(1,(h-3400)/2200);R+=(238-R)*w;G+=(238-G)*w;Bl+=(240-Bl)*w}r=r*(1-m)+R*m-sl;g=g*(1-m)+G*m-sl;b=b*(1-m)+Bl*m-sl}}}
+    if(view==="paint"){const h=mount[i];if(h>40){const m=Math.min(.86,.12+h/4600),x=i%W,sl=Math.max(-52,Math.min(52,(2*h-el(x?i-1:ring?i+W-1:i)-el(i>=W?i-W:i))*lit));let R=112,G=88,Bl=68;if(h>3400){const w=Math.min(1,(h-3400)/2200);R+=(238-R)*w;G+=(238-G)*w;Bl+=(240-Bl)*w}r=r*(1-m)+R*m-sl;g=g*(1-m)+G*m-sl;b=b*(1-m)+Bl*m-sl}}}
    d[p]=r;d[p+1]=g;d[p+2]=b;d[p+3]=255}
   mc.putImageData(im,0,0);
   if(show)legend([["rgb(168,214,178)",C[sel].code+" happens here naturally"],["rgb(214,212,202)","May be possible with mountains or high ground"],["rgb(100,100,102)","Impossible, painting is blocked"]])}
  drawOver()}
 function legend(a){$("#key").innerHTML=a.map(([c,t])=>`<div><i style="background:${c}"></i>${t}</div>`).join("");$("#key").hidden=false}
-function drawOver(){oc.setTransform(1,0,0,1,0,0);oc.clearRect(0,0,over.width,over.height);oc.setTransform(scale*dpr,0,0,scale*dpr,ox*dpr,oy*dpr);oc.save();oc.beginPath();oc.rect(0,0,W,H);oc.clip();drawMarks();oc.restore()}
-function drawMarks(){const vx=Math.max(0,-ox/scale);
+const wraps=()=>round()?[0,-W,W]:[0];
+function drawOver(){const vw=Math.min(sw,W*scale),x0=round()?(sw-vw)/2:Math.max(0,ox),x1=round()?x0+vw:Math.min(sw,ox+W*scale);oc.setTransform(1,0,0,1,0,0);oc.clearRect(0,0,over.width,over.height);oc.save();
+ oc.beginPath();oc.rect(Math.round(x0*dpr),Math.round(oy*dpr),Math.round((x1-x0)*dpr),Math.round(H*scale*dpr));oc.clip();oc.imageSmoothingQuality="high";
+ for(const o of wraps()){const a=Math.round((ox+o*scale)*dpr),b=Math.round((ox+(o+W)*scale)*dpr),t=Math.round(oy*dpr);if(b>0&&a<over.width)oc.drawImage(map,a,t,b-a,Math.round((oy+H*scale)*dpr)-t)}
+ oc.setTransform(scale*dpr,0,0,scale*dpr,ox*dpr,oy*dpr);drawMarks((x0-ox)/scale,(x1-ox)/scale);oc.restore()}
+function drawMarks(vx,ve){
  if(world&&view!=="sat"){oc.font=`${11/scale}px system-ui`;oc.lineWidth=1/scale;
-  for(const l of[0,30,-30,60,-60]){const L=world.lat;if(l>L[0]||l<L[H-1])continue;let y=L.findIndex(v=>v<=l);oc.strokeStyle=l?"#ffffff55":"#ffffffaa";oc.beginPath();oc.moveTo(0,y);oc.lineTo(W,y);oc.stroke();oc.fillStyle="#fffc";oc.fillText(l?Math.abs(l)+"°"+(l>0?"N":"S"):"Equator",vx+4/scale,y-3/scale)}}
+  for(const l of[0,30,-30,60,-60]){const L=world.lat;if(l>L[0]||l<L[H-1])continue;let y=L.findIndex(v=>v<=l);oc.strokeStyle=l?"#ffffff55":"#ffffffaa";oc.beginPath();oc.moveTo(vx,y);oc.lineTo(ve,y);oc.stroke();oc.fillStyle="#fffc";oc.fillText(l?Math.abs(l)+"°"+(l>0?"N":"S"):"Equator",vx+4/scale,y-3/scale)}}
  if(result&&result.water&&(view==="water"||$("#wAll").checked&&imgs[view]&&view!=="sat"))drawRivers();
- if(mark){oc.strokeStyle="#fff";oc.lineWidth=5/scale;const c=()=>{oc.beginPath();oc.arc(mark[0]*W,mark[1]*H,20/scale,0,7);oc.stroke()};c();oc.strokeStyle="#111";oc.lineWidth=2/scale;c()}
+ if(mark)for(const o of wraps()){oc.strokeStyle="#fff";oc.lineWidth=5/scale;const c=()=>{oc.beginPath();oc.arc(mark[0]*W+o,mark[1]*H,20/scale,0,7);oc.stroke()};c();oc.strokeStyle="#111";oc.lineWidth=2/scale;c()}
+ if(mv){drawMove();return}
  if(mode==="fault"){if(view==="paint"||$("#fShow").checked)drawFaults();return}
- if(mouse&&view==="paint"){oc.strokeStyle="#111";oc.lineWidth=2.5/scale;const r=+$("#size").value/scale;const c=()=>{oc.beginPath();oc.arc(mouse[0],mouse[1],r,0,7);oc.stroke()};c();oc.strokeStyle="#fff";oc.lineWidth=1.2/scale;c()}}
+ if(mouse&&view==="paint"&&!moveMode)for(const o of wraps()){oc.strokeStyle="#111";oc.lineWidth=2.5/scale;const r=+$("#size").value/scale;const c=()=>{oc.beginPath();oc.arc(mouse[0]+o,mouse[1],r,0,7);oc.stroke()};c();oc.strokeStyle="#fff";oc.lineWidth=1.2/scale;c()}}
 function pos(e){const r=over.getBoundingClientRect();return[(e.clientX-r.left-ox)/scale,(e.clientY-r.top-oy)/scale]}
-function snap(){undo.push([paint.slice(),mount.slice(),tect,zone.slice(),hraw&&/unmount|erase|lower/.test(tool)?hraw.slice():hraw]);if(undo.length>20)undo.shift()}
+// The old arrays go on the undo pile and stay as they are. Work goes on with copies.
+function snap(){undo.push({paint,zone,...terrain(),faults:structuredClone(faults),fEdited,handed});paint=paint.slice();zone=zone.slice();mount=mount.slice();if(undo.length>20)undo.shift()}
+function unsnap(u){paint=u.paint;zone=u.zone;handed=u.handed;faults=u.faults;fEdited=u.fEdited;fSel=pSel=-1;putTerrain(u)}
 let down=false,last=null,blocked=0,placed=0;
 // Brush strokes follow the grain of the land: a warped outline and ridges instead of a smooth dome.
 let grain=null;function makeGrain(){if(grain&&grain.w===W&&grain.h===H)return;const N=W*H,A=new Float32Array(N),B=new Float32Array(N),ridge=new Float32Array(N),keep=new Float32Array(N).fill(1);
- const field=c=>{const n=128,g=new Float32Array(n*n*2);for(let i=0;i<n*n;i++){const a=Math.random()*6.2832;g[2*i]=Math.cos(a);g[2*i+1]=Math.sin(a)}
-  return(x,y)=>{x=x/c+900;y=y/c+900;const i=Math.floor(x),j=Math.floor(y),a=x-i,b=y-j,u=a*a*a*(a*(a*6-15)+10),v=b*b*b*(b*(b*6-15)+10),q=(p,r,s,t)=>{const k=2*((r&127)*128+(p&127));return g[k]*s+g[k+1]*t},t=q(i,j,a,b),l=q(i,j+1,a,b-1);
+ const field=c=>{const n=128,cols=Math.max(3,Math.round(W/c)),cx=W/cols,mod=p=>((p%cols)+cols)%cols,g=new Float32Array(n*n*2);for(let i=0;i<n*n;i++){const a=Math.random()*6.2832;g[2*i]=Math.cos(a);g[2*i+1]=Math.sin(a)}
+  return(x,y)=>{x=x/cx;y=y/c+900;const i=Math.floor(x),j=Math.floor(y),a=x-i,b=y-j,u=a*a*a*(a*(a*6-15)+10),v=b*b*b*(b*(b*6-15)+10),q=(p,r,s,t)=>{const k=2*((r&127)*128+(mod(p)&127));return g[k]*s+g[k+1]*t},t=q(i,j,a,b),l=q(i,j+1,a,b-1);
    return(t+(q(i+1,j,a-1,b)-t)*u)*(1-v)+(l+(q(i+1,j+1,a-1,b-1)-l)*u)*v}};
  const base=Math.max(12,W/42);
  for(let o=0,a=1,c=base*1.7;o<4;o++,a*=.55,c/=2.1){const f=field(c),g=field(c);for(let p=0,y=0;y<H;y++)for(let x=0;x<W;x++,p++){A[p]+=f(x,y)*a;B[p]+=g(x,y)*a}}
@@ -3304,73 +3444,78 @@ let grain=null;function makeGrain(){if(grain&&grain.w===W&&grain.h===H)return;co
  let tot=0;for(let o=0,a=1,c=base*.95;c>1.6&&o<5;o++,a*=.52,c/=2){const f=field(c);tot+=a;for(let p=0,y=0;y<H;y++)for(let x=0;x<W;x++,p++){let v=1-Math.min(1,Math.abs(f(x+A[p]*base*.8,y+B[p]*base*.8))*2.3);v*=v;ridge[p]+=v*a*keep[p];keep[p]=Math.min(1,.25+v*1.3)}}
  for(let p=0;p<N;p++)ridge[p]=Math.min(1,ridge[p]/tot*1.5);grain={w:W,h:H,warp:A,ridge}}
 let cov=null,crest=null,holdT=0;
-function sculpt(x,y){const r=+$("#size").value/scale,R=r*1.3,flow=$("#ms").value/100*.32,top=+$("#mh").value,up=tool==="mount",u=undo.at(-1),m0=u[1],h0=u[4],k=$("#hTop").value/65535,{warp,ridge}=grain;
- for(let j=Math.max(0,Math.ceil(y-R));j<=Math.min(H-1,y+R);j++)for(let i=Math.max(0,Math.ceil(x-R));i<=Math.min(W-1,x+R);i++){const p=j*W+i;if(!land[p])continue;const d=Math.hypot(i-x,j-y)/r+warp[p]*.5;if(d>=1)continue;
-  const f=Math.min(1,(1-d)*1.2),e=crest[p]=Math.max(crest[p],f*f*(3-2*f)),c=cov[p]+=(1-cov[p])*flow*f*f*(3-2*f),was=Math.max(m0[p]*50,h0?h0[p]*k:0);
-  if(up){const goal=Math.max(was,top*Math.pow(e,.8)*(.42+.66*ridge[p]));mount[p]=Math.max(mount[p],Math.min(175,Math.round((was+(goal-was)*Math.min(1,c*1.06))/50)));zone[p]=0}
-  else{const left=Math.max(0,1-c*1.12);mount[p]=Math.round(m0[p]*left);if(h0)hraw[p]=h0[p]*left;if(tect&&priority==="elevation"&&was>300&&was*left<60)zone[p]=2}}}
+// Runs over the pixels under the brush. On a globe the brush carries on at the other edge.
+function under(x,y,R,fn){const ring=round();for(let j=Math.max(0,Math.ceil(y-R));j<=Math.min(H-1,y+R);j++)for(let i=Math.ceil(x-R);i<=x+R;i++){if(!ring&&(i<0||i>=W))continue;const p=j*W+((i%W)+W)%W;if(land[p])fn(p,i-x,j-y)}}
+function sculpt(x,y){const r=+$("#size").value/scale,flow=$("#ms").value/100*.32,top=+$("#mh").value,up=tool==="mount",m0=undo.at(-1).mount,{warp,ridge}=grain;
+ under(x,y,Math.min(r*1.3,W/2-1),(p,dx,dy)=>{const d=Math.hypot(dx,dy)/r+warp[p]*.5;if(d>=1)return;
+  const f=Math.min(1,(1-d)*1.2),e=crest[p]=Math.max(crest[p],f*f*(3-2*f)),c=cov[p]+=(1-cov[p])*flow*f*f*(3-2*f),was=m0[p];
+  if(up){const goal=Math.max(was,top*Math.pow(e,.8)*(.42+.66*ridge[p]));mount[p]=Math.max(mount[p],Math.min(8750,Math.round(was+(goal-was)*Math.min(1,c*1.06))));zone[p]=0}
+  else{const left=Math.max(0,1-c*1.12);mount[p]=Math.round(was*left);if(tect&&priority==="elevation"&&was>300&&was*left<60)zone[p]=2}})}
 const sculpts=()=>tool==="mount"||tool==="lower";
 function dab(x,y){if(sculpts())return sculpt(x,y);const r=+$("#size").value/scale,r2=r*r,free=$("#free").checked;
- for(let j=Math.max(0,Math.ceil(y-r));j<=Math.min(H-1,y+r);j++)for(let i=Math.max(0,Math.ceil(x-r));i<=Math.min(W-1,x+r);i++){if((i-x)**2+(j-y)**2>r2)continue;const p=j*W+i;if(!land[p])continue;
-  if(tool==="erase"){paint[p]=255;mount[p]=0;zone[p]=0;if(hraw)hraw[p]=0}else if(tool==="unpaint")paint[p]=255;else if(tool==="unmount"){mount[p]=0;if(hraw)hraw[p]=0}else if(tool==="unzone")zone[p]=0;
-  else if(tool==="avoid"||tool==="low"){zone[p]=tool==="low"?2:1;mount[p]=0}
-  else if(free||tierAt(sel,p)!==2){paint[p]=sel;placed++}else blocked++}}
+ under(x,y,Math.min(r,W/2-1),(p,dx,dy)=>{if(dx*dx+dy*dy>r2)return;
+  if(tool==="erase"){paint[p]=255;mount[p]=0;zone[p]=0}else if(tool==="unpaint")paint[p]=255;else if(tool==="unmount")mount[p]=0;else if(tool==="unzone")zone[p]=0;
+  else if(tool==="avoid"||tool==="low"){zone[p]=tool==="low"?2:1;mount[p]=Math.min(mount[p],tool==="low"?200:1000)}
+  else if(free||tierAt(sel,p)!==2){paint[p]=sel;placed++}else blocked++})}
 function stroke(a,b){const n=Math.max(1,Math.ceil(Math.hypot(b[0]-a[0],b[1]-a[1])/(+$("#size").value/scale/3)));for(let i=1;i<=n;i++)dab(a[0]+(b[0]-a[0])*i/n,a[1]+(b[1]-a[1])*i/n);dirty=true;draw()}
 const touch=new Map;let pan=null,pinch=null,space=false;
 function startPan(e,tap){over.setPointerCapture(e.pointerId);pan={x:e.clientX,y:e.clientY,ox,oy,tap,moved:false};over.style.cursor="grabbing"}
-function abandon(){if(down){down=false;const u=undo.pop();if(u)[paint,mount,tect,zone,hraw]=u}if(drag){if(drag.t==="new"){draft.pts.pop();if(!draft.pts.length)draft=null}else if(drag.moved)faults=JSON.parse(drag.before)[0];drag=null}pan=null;refresh()}
+function abandon(){if(down){down=false;const u=undo.pop();if(u)unsnap(u)}mv=null;if(drag){if(drag.t==="new"){draft.pts.pop();if(!draft.pts.length)draft=null}else if(drag.moved)faults=drag.before.faults;drag=null}pan=null;refresh()}
 function endPan(){const p=pan;pan=null;over.style.cursor="";if(p&&!p.moved&&p.tap)say(p.tap,3000)}
 over.addEventListener("wheel",e=>{e.preventDefault();if(!W||busy)return;const r=over.getBoundingClientRect(),d=e.deltaY*(e.deltaMode===1?30:1);zoomTo(z*Math.exp(-Math.max(-120,Math.min(120,d))*(e.ctrlKey?.01:.002)),e.clientX-r.left,e.clientY-r.top);mouse=pos(e);drawOver()},{passive:false});
 over.oncontextmenu=e=>e.preventDefault();
-$("#zIn").onclick=()=>zoomTo(z*1.5);$("#zOut").onclick=()=>zoomTo(z/1.5);$("#zFit").onclick=()=>zoomTo(1);
+$("#zIn").onclick=()=>zoomTo(z*1.5);$("#zOut").onclick=()=>zoomTo(z/1.5);$("#zFit").onclick=()=>fitView();function fitView(){ox=NaN;z=1;scale=fit();place();drawOver()}
 addEventListener("keydown",e=>{if(e.ctrlKey||e.metaKey||e.altKey||/INPUT|SELECT|TEXTAREA/.test(e.target.tagName)||!W||busy)return;
- if(e.key==="+"||e.key==="=")zoomTo(z*1.5);else if(e.key==="-")zoomTo(z/1.5);else if(e.key==="0")zoomTo(1);else if(e.key===" "&&e.target.tagName!=="BUTTON"){e.preventDefault();space=true;over.style.cursor="grab"}});
+ if(e.key==="+"||e.key==="=")zoomTo(z*1.5);else if(e.key==="-")zoomTo(z/1.5);else if(e.key==="0")fitView();else if(e.key===" "&&e.target.tagName!=="BUTTON"){e.preventDefault();space=true;over.style.cursor="grab"}});
 addEventListener("keyup",e=>{if(e.key===" "){space=false;if(!pan)over.style.cursor=""}});addEventListener("blur",()=>space=false);
 over.onpointerdown=e=>{if(!world||busy)return;
  if(e.pointerType==="touch"){touch.set(e.pointerId,[e.clientX,e.clientY]);if(touch.size===2){abandon();const[a,b]=[...touch.values()];pinch={d:Math.hypot(a[0]-b[0],a[1]-b[1])||1,z,x:(a[0]+b[0])/2,y:(a[1]+b[1])/2};return}if(touch.size>2)return}
  if(e.button===1||e.button===2||space){e.preventDefault();startPan(e);return}if(e.button)return;
  if(view!=="paint"){startPan(e,mode==="fault"?"Switch to “My faults” to edit the lines.":"Switch to “My painting” to change the map.");return}
- if(mode==="fault")return fDown(e); over.setPointerCapture(e.pointerId);snap();if(sculpts()){makeGrain();cov=new Float32Array(W*H);crest=new Float32Array(W*H);if(tool==="lower"&&hraw)hraw=hraw.slice()}down=true;blocked=placed=0;last=pos(e);stroke(last,last);
+ if(moveMode)return moveDown(e);
+ if(mode==="fault")return fDown(e); over.setPointerCapture(e.pointerId);snap();if(sculpts()){makeGrain();cov=new Float32Array(W*H);crest=new Float32Array(W*H);}down=true;blocked=placed=0;last=pos(e);stroke(last,last);
  clearInterval(holdT);if(sculpts())holdT=setInterval(()=>{if(down)stroke(last,last);else clearInterval(holdT)},70)};
 over.onpointermove=e=>{if(touch.has(e.pointerId))touch.set(e.pointerId,[e.clientX,e.clientY]);
  if(pinch){if(touch.size>=2){const[a,b]=[...touch.values()],r=over.getBoundingClientRect(),x=(a[0]+b[0])/2,y=(a[1]+b[1])/2;ox+=x-pinch.x;oy+=y-pinch.y;pinch.x=x;pinch.y=y;zoomTo(pinch.z*Math.hypot(a[0]-b[0],a[1]-b[1])/pinch.d,x-r.left,y-r.top)}return}
  if(pan){const dx=e.clientX-pan.x,dy=e.clientY-pan.y;if(Math.hypot(dx,dy)>3)pan.moved=true;ox=pan.ox+dx;oy=pan.oy+dy;place();drawOver();return}
- mouse=pos(e);if(mode==="fault"){fMove(e);info();return}if(down){stroke(last,mouse);last=mouse}else drawOver();info()};
+ mouse=pos(e);if(mv){moveDrag();return}if(mode==="fault"&&!moveMode){fMove(e);info();return}if(down){stroke(last,mouse);last=mouse}else drawOver();info()};
 over.onpointerleave=()=>{mouse=null;drawOver()};
 over.onpointercancel=e=>{touch.delete(e.pointerId);if(!touch.size)pinch=null;abandon()};
-over.onpointerup=async e=>{touch.delete(e.pointerId);if(pinch){if(!touch.size)pinch=null;return}if(pan){endPan();return}if(mode==="fault")return fUp(e);if(!down)return;down=false;const p=pos(e);
+over.onpointerup=async e=>{touch.delete(e.pointerId);if(pinch){if(!touch.size)pinch=null;return}if(pan){endPan();return}if(mv)return moveUp();if(mode==="fault")return fUp(e);if(!down)return;down=false;const p=pos(e);
  const u=undo.at(-1),differs=(a,b)=>a.some((v,i)=>v!==b[i]);
- if(tool!=="paint"&&tool!=="unpaint"&&u&&(differs(u[1],mount)||differs(u[3],zone)||hraw&&differs(u[4],hraw)))terrainChanged();
- else if(tool==="paint"&&blocked>placed){try{const q=await api("why",{x:p[0]/W,y:p[1]/H,code:sel});if(q.why.length)say(C[sel].code+" cannot exist here. "+q.why[0],11000)}catch{}}
+ if(tool!=="paint"&&tool!=="unpaint"&&u){if(differs(u.mount,mount))terrainChanged();else{mount=u.mount;if(differs(u.zone,zone)){stale=true;dirty=true;dropResult()}}}else if(u){mount=u.mount;zone=u.zone}
+ else if(tool==="paint"&&blocked>placed){try{const q=await api("why",{x:wx(p[0])/W,y:p[1]/H,code:sel});if(q.why.length)say(C[sel].code+" cannot exist here. "+q.why[0],11000)}catch{}}
  refresh()};
 function info(){const el=$("#info");if(!mouse||!world){return}
- const x=mouse[0]|0,y=mouse[1]|0;if(x<0||y<0||x>=W||y>=H)return;const la=world.lat[y],i=y*W+x,lt=Math.abs(la).toFixed(1)+"°"+(la>=0?"N":"S");
+ const x=Math.floor(wx(mouse[0])),y=Math.floor(mouse[1]);if(x<0||y<0||x>=W||y>=H)return;const la=world.lat[y],i=y*W+x,lt=Math.abs(la).toFixed(1)+"°"+(la>=0?"N":"S");
  const done=result&&["climate","biomes","sat","terrain","water","rain","temp"].includes(view);
  if(!(done&&result.land||land)[i]){el.innerHTML=lt+", sea";return}
  const g=done?result.g:mode==="fault"?world.bare:world.g,c=cellOf[i];let k=done?result.final[c]:g.k[c];if(k<0){el.innerHTML=lt+", coast";return}
  let s=`${lt} · ${done?"Final":mode==="fault"?"Without mountains the":"Natural"} climate${!done&&mode==="fault"?" is":""} <b>${C[k].code} ${C[k].name}</b> · coldest month ${g.tmin[c]} °C, hottest ${g.tmax[c]} °C · ${g.rain[c].toLocaleString()} mm of rain a year`;
- const h=g.high[c]+g.ridge[c];if(h>150)s+=` · ground ${g.high[c].toLocaleString()} m`+(g.ridge[c]>150?`, crests ${h.toLocaleString()} m`:"");
+ const h=g.high[c]+g.ridge[c];if(done&&h>150)s+=` · ground ${g.high[c].toLocaleString()} m`+(g.ridge[c]>150?`, crests ${h.toLocaleString()} m`:"");else if(!done&&mount[i]>40)s+=` · ${mount[i].toLocaleString()} m high`;
  if(zone[i]&&!done)s+=zone[i]===1?" · marked: no mountains":" · marked: keep low";
- if(done)s+=waterAt(i,mouse[0],mouse[1]);
+ if(done)s+=waterAt(i,x,mouse[1]);
  if(mode==="fault"){}
  else if(paint[i]<C.length){s+=`<br>You painted <b>${C[paint[i]].code} ${C[paint[i]].name}</b>`;if(done)s+=result.status[c]===2?" · refused here":result.status[c]===1?" · accepted":""}
  else if(view==="paint"&&tool==="paint")s+=`<br>${C[sel].code} needs: ${C[sel].need}`;
  el.innerHTML=s}
 
 // loading
-function setMap(j){driftClear();W=j.w;H=j.h;land=dec(j.land);paint=new Uint8Array(W*H).fill(255);mount=new Uint8Array(W*H);zone=new Uint8Array(W*H);stale=false;built=null;traceDue=false;handed=false;hraw=null;hInfo=null;wet=null;wSel=-1;undo=[];result=null;world=null;imgs={};mark=null;view="paint";tect=false;faults=[];fUndo=[];fEdited=false;fSel=-1;pSel=-1;draft=null;seed=0;isEarth=false;$("#info").textContent="";mouse=null;z=1;emptyReport();layout()}
+function setMap(j){driftClear();clearTimeout(gT);gT=0;W=j.w;H=j.h;land=dec(j.land);paint=new Uint8Array(W*H).fill(255);mount=new Uint16Array(W*H);zone=new Uint8Array(W*H);stale=false;built=null;traceDue=false;handed=false;full=false;base=null;himp=null;fland=null;synced=false;fCur=null;moveMode=mv=null;wet=null;wSel=-1;undo=[];result=null;world=null;imgs={};mark=null;view="paint";tect=null;faults=[];fUndo=[];fEdited=false;fSel=-1;pSel=-1;draft=null;seed=0;isEarth=false;$("#info").textContent="";mouse=null;z=1;ox=NaN;emptyReport();layout()}
 const grid=g=>Object.fromEntries(Object.entries(g).map(([k,v])=>[k,dec16(v)]));
-async function newWorld(){const q={mountains:mount.some(v=>v)?enc(mount):null,tectonic:!!tect,kept:tect&&tect.m0?{high:tect.high,ridge:tect.ridge,m0:enc(tect.m0)}:null,zones:zone.some(v=>v)?enc(zone):null,priority,height:heightNow()};for(const k of["top","bottom","warming","tilt"]){if($("#"+k).value==="")throw Error("Fill in both latitudes.");q[k]=+$("#"+k).value}q.projection=$("#projection").value;
+async function newWorld(){const t=base||{land,mount,tect,full},q={land:enc(t.land),terrain:t.mount.some(v=>v)?enc16(t.mount):null,full:t.full,kept:t.tect?{high:t.tect.high,ridge:t.tect.ridge,m0:enc16(t.tect.m0)}:null,zones:zone.some(v=>v)?enc(zone):null,priority,wrap:$("#globe").checked};for(const k of["top","bottom","warming","tilt"]){if($("#"+k).value==="")throw Error("Fill in both latitudes.");q[k]=+$("#"+k).value}q.projection=$("#projection").value;
  const j=await api("world",q);driftClear();j.tier=dec(j.tier);j.g=grid(j.grid);j.bare=grid(j.bare);world=j;stale=false;cellOf=new Uint32Array(W*H);for(let i=0;i<W*H;i++)cellOf[i]=cell(i);
  const n=j.gw*j.gh;j.never=C.map((_,c)=>{for(let i=0;i<n;i++)if(j.tier[c*n+i]<2)return false;return true});
- result=null;imgs={};store={};wet=null;if(built)built.currents=null;if(!["paint","natural"].includes(view))view="paint";mark=null;emptyReport();
+ if(!result&&!["paint","natural"].includes(view))view="paint";place();
  $("#scale").textContent=`This map is about ${j.km.toLocaleString()} km wide. South latitudes are negative.`;
- if(mode==="fault"&&!fEdited)await loadSuggestion()}
+ if(mode==="fault"&&!fEdited&&!hasTerrain())await loadSuggestion()}
 const makeWorld=()=>work("Simulating the climate of your map",newWorld);
-function preset(v){$("#preset").value=v;const[a,b,c]=v.split(",");$("#top").value=a;$("#bottom").value=b;$("#projection").value=c}
-$("#preset").onchange=e=>{if(e.target.value!=="custom"){preset(e.target.value);if(W)makeWorld()}};
-for(const k of["top","bottom","projection"])$("#"+k).onchange=()=>{$("#preset").value="custom";if(W)makeWorld()};
-for(const k of["warming","tilt"]){$("#"+k).oninput=refresh;$("#"+k).onchange=()=>{if(W)makeWorld()}}
+// Another planet or another part of it: the old result no longer holds.
+const newPlanet=()=>{if(!W)return;dropResult();fCur=null;if(built)built.currents=null;stale=true;makeWorld()};
+function preset(v){$("#preset").value=v;const[a,b,c]=v.split(",");$("#top").value=a;$("#bottom").value=b;$("#projection").value=c;$("#globe").checked=+a>=80}
+$("#preset").onchange=e=>{if(e.target.value!=="custom"){preset(e.target.value);newPlanet()}};$("#globe").onchange=newPlanet;
+for(const k of["top","bottom","projection"])$("#"+k).onchange=()=>{$("#preset").value="custom";if(k!=="projection")$("#globe").checked=+$("#top").value>=75&&+$("#bottom").value<=-75;newPlanet()};
+for(const k of["warming","tilt"]){$("#"+k).oninput=refresh;$("#"+k).onchange=newPlanet}
 for(const k of["size","mh","ms"])$("#"+k).oninput=refresh;
 const b64file=f=>new Promise((ok,no)=>{const r=new FileReader;r.onload=()=>ok(r.result.split(",")[1]);r.onerror=no;r.readAsDataURL(f)});
 const sure=()=>!dirty||confirm("This replaces your current painting. Continue?");
@@ -3378,8 +3523,8 @@ $("#open").onclick=$("#open2").onclick=()=>$("#fMap").click();
 $("#fMap").onchange=e=>{const f=e.target.files[0];e.target.value="";if(f&&sure())work("Reading the map",async()=>{const j=await api("map",{image:await b64file(f)});setMap(j);dirty=false;const a=j.w/j.h;preset(a>1.7&&a<2.4?"90,-90,equirectangular":"85,-85,mercator");await newWorld();say("Loaded. If this map is not a whole planet, pick what it shows on the right.",9000)})};
 $("#earth").onclick=$("#earth2").onclick=()=>{if(sure())work("Loading",async()=>{setMap(await api("map",{sample:"earth"}));isEarth=true;dirty=false;preset("90,-90,equirectangular");await newWorld()})};
 $("#swap").onclick=()=>{if(sure())work("Swapping",async()=>{setMap(await api("map",{land:enc(land),w:W,h:H,invert:true}));dirty=false;await newWorld()})};
-$("#undo").onclick=async()=>{const u=undo.pop();if(!u)return;const m=u[1].some((v,i)=>v!==mount[i])||u[3].some((v,i)=>v!==zone[i])||(u[4]?!hraw||u[4].some((v,i)=>v!==hraw[i]):!!hraw);[paint,mount,tect,zone,hraw]=u;if(m)terrainChanged();setView("paint");if(tool==="paint")await fresh()};
-$("#clear").onclick=async()=>{snap();const m=mount.some(v=>v)||zone.some(v=>v)||!!hraw;hraw=null;paint.fill(255);handed=false;mount.fill(0);zone.fill(0);tect=false;if(m)terrainChanged();setView("paint");if(tool==="paint")await fresh()};
+$("#undo").onclick=async()=>{const u=undo.pop();if(!u)return;if(u.zone.some((v,i)=>v!==zone[i])){stale=true;dropResult()}unsnap(u);setView("paint");if(tool==="paint")await fresh()};
+$("#clear").onclick=async()=>{snap();paint.fill(255);handed=false;mount.fill(0);zone.fill(0);tect=null;full=false;terrainChanged();setView("paint");if(tool==="paint")await fresh()};
 addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key==="z"&&!busy&&!/number/.test(e.target.type)){e.preventDefault();$(mode==="fault"?"#fUndo":"#undo").click()}
  if(mode==="fault"&&!busy&&!/INPUT|SELECT|BUTTON/.test(e.target.tagName)||mode==="fault"&&draft&&!busy){if(e.key==="Enter"&&draft){e.preventDefault();finish()}else if(e.key==="Escape"){draft=null;pSel=fSel=-1;refresh()}else if(/Delete|Backspace/.test(e.key)&&!draft){e.preventDefault();removeSel()}}});
 
@@ -3387,23 +3532,24 @@ addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key==="z"&&!busy&&!/
 const BO=/*BIOMEOF*/,biomesIn=f=>new Set([...f].filter(k=>k>=0).map(k=>BO[k]));
 const V={natural:"Natural",possible:"Possible",unusual:"Unusual",partly:"Partly possible",impossible:"Refused"};
 $("#solve").onclick=()=>mode==="fault"?raise():work("Planning",()=>build());
-async function build(show="climate"){if(stale)await newWorld();const j=await api("solve",{paint:enc(paint),smooth:handed});j.g=grid(j.grid);j.final=dec16(j.final);j.status=dec(j.status);j.biomes=biomesIn(j.final);result=j;mark=null;
+async function build(show="climate"){if(stale)await newWorld();if(paint.some(v=>v<255)){snap();({mount,zone}=undo.at(-1))}const from=base||{land,mount,tect,full};
+ const j=await api("solve",{paint:enc(paint),smooth:handed});j.g=grid(j.grid);j.final=dec16(j.final);j.status=dec(j.status);j.biomes=biomesIn(j.final);result=j;mark=null;
  for(const k in j.images){const i=new Image;i.src="data:image/png;base64,"+j.images[k];await i.decode();imgs[k]=i}
  setWater();view=show;driftHide();const n=j.report.length,no=j.report.filter(r=>r.verdict==="impossible").length,pa=j.report.filter(r=>r.verdict==="partly").length;
  const box=$("#report");box.innerHTML=`<p>${n-no-pa} of ${n} painted ${n===1?"region":"regions"} built in full${pa?`, ${pa} in part`:""}${no?`, ${no} refused`:""}.${no||pa?" Refused areas show the climate they would really have.":""}</p>`;
- if(!n)box.innerHTML=!hraw&&!mount.some(v=>v)?"<p>Nothing painted, so this is the world as it is: flat land with its natural climates.</p>":`<p>No climates painted. These are the climates your ${hraw?"heightmap":"mountains"} cause${hraw?"s":""}. Highest point ${j.top.toLocaleString()} m.</p>`;
+ if(!n)box.innerHTML=!from.mount.some(v=>v)?"<p>Nothing painted, so this is the world as it is: flat land with its natural climates.</p>":`<p>No climates painted. These are the climates your terrain causes. Highest point ${j.top.toLocaleString()} m.</p>`;
  j.lowered.forEach(t=>{const p=document.createElement("p");p.textContent=t.text;box.append(p)});
- built={faults:j.faults,currents:j.currents,mount:dec(j.mount),grid:j.grid};traceDue=false;fromBuild();
+ // The finished ground becomes the terrain. Later builds still start from the ground before it, unless the terrain is edited in between.
+ if(n){base=from;mount=decU16(j.terrain);tect={high:j.grid.high,ridge:j.grid.ridge,m0:mount}}
+ built={faults:j.faults,currents:j.currents};if(n||!synced)traceDue=true;if(n){synced=false;fland=null}
  const many=n>20,calm=j.report.filter(r=>r.verdict==="natural").length;if(many&&calm)box.insertAdjacentHTML("beforeend",`<p>${calm} of them form without any changes and are not listed.</p>`);
  j.report.filter(r=>!many||r.verdict!=="natural").forEach(r=>{const b=document.createElement("button");b.className="res";
   b.innerHTML=`<div class="t"><i style="background:${r.colour}"></i><b>${r.code}</b><span class="v ${r.verdict}">${V[r.verdict]}${r.verdict==="partly"?` (${r.share}%)`:""}</span></div><div class="m">${r.name}, ${r.where}</div>`+
   (r.verdict==="natural"?"<p>This climate forms here without any changes.</p>":"")+r.built.map(t=>`<p>${t}</p>`).join("")+r.why.map(t=>`<p>${r.verdict==="partly"?"In the refused part: ":""}${t}</p>`).join("")+r.fix.map(t=>`<p>${t}</p>`).join("")+
   (r.instead&&r.share<85?`<p>Becomes ${r.instead} instead.</p>`:"")+`<p class="m">${r.verdict==="impossible"?"Now: ":""}${r.climate}</p>`;
   b.onclick=()=>{mark=r.at;centre(...r.at);$$(".res").forEach(x=>x.classList.toggle("on",x===b));drawOver()};box.append(b)});
- if(j.faults.length){const h=document.createElement("h2");h.textContent="Use these mountains";box.append(h);
-  const add=(t,d,fn)=>{const b=document.createElement("button"),p=document.createElement("p");b.textContent=t;b.style.width="100%";b.onclick=fn;p.className="mut";p.textContent=d;p.style.margin="4px 0 10px";box.append(b,p)};
-  add(`Edit them as faults (${j.faults.length})`,"Opens Faults → climates with these mountains as fault lines you can change.",()=>useFaults());
-  add("Keep these mountains","Puts them on your painting, so the terrain brushes can erase or add to them.",()=>keepMountains())}
+ const p=document.createElement("p");p.className="mut";p.textContent=n?"Your terrain now includes these changes. Undo takes them back.":"";box.append(p);
+ if(j.faults.length){const b=document.createElement("button");b.textContent=synced?"Edit the faults":`Edit this terrain as faults (${j.faults.length})`;b.style.width="100%";b.onclick=()=>setMode("fault");box.append(b)}
 }
 
 // ---- continental drift ----
@@ -3412,12 +3558,15 @@ function driftStop(){clearInterval(dTimer);dTimer=0;$("#dPlay").textContent="Pla
 function driftHide(){driftStop();if(!$("#driftImg").hidden)$("#info").textContent="";$("#driftImg").hidden=true;$("#dPane").hidden=true}
 function driftClear(){driftHide();drifted={};dBack=false;$("#dt").value=0}
 function driftShow(){const d=drifted[+dBack],n=$("#dt").value/d.step;
- $("#driftImg").src="data:image/png;base64,"+(dAge?d.ages:d.images)[n];$("#driftImg").hidden=false;$("#dPane").hidden=false;
+ driftPic((dAge?d.ages:d.images)[n]);$("#driftImg").hidden=false;driftPic();$("#dPane").hidden=false;
  for(const[id,on]of[["dFwd",!dBack],["dBwd",dBack],["dElev",!dAge],["dAge",dAge]]){$("#"+id).classList.toggle("on2",on);$("#"+id).setAttribute("aria-pressed",on)}
  $("#dScale").hidden=!dAge;$("#dGrey").hidden=$("#dNote").hidden=!dBack;
  $("#dPlates").innerHTML=Object.entries(d.speeds[n]).map(([i,v])=>`<div>${d.names[i]} ${v.toFixed(1)} cm/yr</div>`).join("");
  $("#dSrc").textContent=d.measured?"Data: NNR-MORVEL56 plate motions (Argus et al. 2011); plate outlines simplified from PB2002 (Bird 2003).":"Made-up plates for this world, not measured data.";
  refresh()}
+let dOff=0,dGrab=null;const dSize=()=>{const r=$("#driftImg").getBoundingClientRect(),k=Math.min((r.width-16)/360,(r.height-16)/180);return{r,k}};
+function driftPic(b){if(b)$("#driftImg").style.backgroundImage=`url(data:image/png;base64,${b})`;const{r,k}=dSize();$("#driftImg").style.backgroundSize=`${360*k}px ${180*k}px`;$("#driftImg").style.backgroundPosition=`${(r.width-360*k)/2+dOff*k}px ${(r.height-180*k)/2}px`;const m=(r.width-360*k)/2;$("#driftImg").style.clipPath=`inset(0 ${Math.max(0,m)}px)`}
+new ResizeObserver(()=>{if(!$("#driftImg").hidden)driftPic()}).observe($("#stage"));
 const driftTo=back=>{driftStop();work("Moving the plates",async()=>{if(stale)await newWorld();drifted[+back]=drifted[+back]||await api("drift",{back});dBack=back;driftShow()})};
 $("#dRun").onclick=()=>driftTo(dBack);$("#dFwd").onclick=()=>driftTo(false);$("#dBwd").onclick=()=>driftTo(true);
 $("#dElev").onclick=()=>{dAge=false;driftShow()};$("#dAge").onclick=()=>{dAge=true;driftShow()};
@@ -3425,10 +3574,11 @@ $("#dBar").style.background="linear-gradient(90deg,#e5484d,#f0b45a,#d6e2aa,#5cb2
 $("#dt").oninput=()=>{driftStop();driftShow()};
 $("#dPlay").onclick=()=>{if(dTimer)return driftStop();const s=$("#dt");if(+s.value>=+s.max)s.value=0;driftShow();$("#dPlay").textContent="Pause";
  dTimer=setInterval(()=>{s.value=+s.value+drifted[+dBack].step;driftShow();if(+s.value>=+s.max)driftStop()},250)};
-for(const[id,look]of[["dClim","climate"],["dSat","satellite"]])$("#"+id).onclick=()=>{driftStop();work("Simulating the climate of that time",async()=>{const j=await api("drift/climate",{t:+$("#dt").value,back:dBack,look});$("#driftImg").src="data:image/png;base64,"+j.image;$("#dScale").hidden=true})};
+for(const[id,look]of[["dClim","climate"],["dSat","satellite"]])$("#"+id).onclick=()=>{driftStop();work("Simulating the climate of that time",async()=>{const j=await api("drift/climate",{t:+$("#dt").value,back:dBack,look});driftPic(j.image);$("#dScale").hidden=true})};
 $("#dClose").onclick=()=>{driftHide();draw()};
-// The picture is the whole 360x180 degree globe, letterboxed inside the element.
-$("#driftImg").onpointermove=e=>{const d=drifted[+dBack],r=e.target.getBoundingClientRect(),k=Math.min(r.width/360,r.height/180),x=Math.floor((e.clientX-r.left-(r.width-360*k)/2)/k),y=Math.floor((e.clientY-r.top-(r.height-180*k)/2)/k),n=$("#dt").value/d.step;
+// The picture is the whole 360x180 degree globe. Dragging turns it.
+$("#driftImg").onpointerdown=e=>{dGrab=[e.clientX,dOff];e.target.setPointerCapture(e.pointerId)};$("#driftImg").onpointerup=$("#driftImg").onpointercancel=()=>dGrab=null;
+$("#driftImg").onpointermove=e=>{const d=drifted[+dBack],{r,k}=dSize();if(dGrab){dOff=(dGrab[1]+(e.clientX-dGrab[0])/k)%360;driftPic()}const x=((Math.floor((e.clientX-r.left-(r.width-360*k)/2)/k-dOff)%360)+360)%360,y=Math.floor((e.clientY-r.top-(r.height-180*k)/2)/k),n=$("#dt").value/d.step;
  if(x<0||y<0||x>=360||y>=180){$("#info").textContent="";return}
  const i=dec(d.owners[n])[y*360+x];$("#info").innerHTML=`<b>${d.names[i]}</b> plate · ${d.speeds[n][i].toFixed(1)} cm/yr`};
 $("#driftImg").onpointerleave=()=>$("#info").textContent="";
@@ -3438,29 +3588,35 @@ const K={converge:["Pushing together","#ff5a55"],diverge:["Pulling apart","#ffb2
 for(const id of["drawKind","propKind"])for(const k in K){const b=document.createElement("button");b.dataset.k=k;b.innerHTML=`<i style="background:${K[k][1]}"></i>${K[k][0]}`;
  b.onclick=()=>{if(id==="drawKind")drawKind=k;else edit(f=>{f.type=k;f.note=""});refresh()};$("#"+id).append(b)}
 // ---- moving work between the modes ----
-function fromBuild(){if((!fEdited||autoF)&&built.faults.length){$("#hKeep").checked=false;delete store.fault;autoF=true;fSnap();faults=structuredClone(built.faults);fSel=pSel=-1;fEdited=true;seed=0;$("#sugT").textContent="Not loaded. Press Next to replace the lines above with a suggestion.";built.loaded=true}
- else built.loaded=false}
-async function useFaults(){if(!built||busy)return;$("#hKeep").checked=false;fSnap();faults=structuredClone(built.faults);fSel=pSel=-1;draft=null;fEdited=true;built.loaded=true;autoF=true;delete store.fault;if(mode!=="fault")await setMode("fault");view="paint";refresh();
- say(`${faults.length} fault ${faults.length===1?"line":"lines"} from your mountains. Edit them, then press “Raise mountains”. Undo brings your earlier faults back.`,9000)}
-$("#fromUse").onclick=useFaults;
-function absorb(){const b=built;snap();const m0=b.mount.slice();if(m0.some(v=>v)){mount=m0.slice();tect={high:b.grid.high,ridge:b.grid.ridge,m0};say("The mountains the program made are now part of your painting, so you can shape them.",6000)}terrainChanged();view="paint"}
-async function keepMountains(){const b=built;if(!b)return;snap();const m0=b.mount.slice();mount=m0.slice();tect={high:b.grid.high,ridge:b.grid.ridge,m0};terrainChanged();setTool("lower");view="paint";refresh();
- say("The mountains are on your painting now. Shape them with “Raise land” and “Lower land”, then build again.",9000)}
-function emptyReport(){$("#report").innerHTML=`<p class="mut">${mode==="fault"?"Edit the fault lines, then press “Raise mountains”.":"Paint some climates, then press “Build my world”."}</p>`}
-async function setMode(m){if(m===mode||busy)return;driftHide();
- const box=document.createDocumentFragment();box.append(...$("#report").childNodes);store[mode]={result,imgs,view,box,wet,veil};mode=m;mark=null;draft=null;
- const o=store[m];if(o){({result,imgs,view,wet,veil}=o);wSel=-1;$("#report").replaceChildren(o.box)}else{result=null;imgs={};wet=null;view="paint";emptyReport()}
- refresh();if(m==="fault"&&world&&traceDue&&(hraw||mount.some(v=>v)))await work("Tracing your mountains as fault lines",async()=>{if(stale)await newWorld();const j=await api("trace",{}),hand=fEdited&&!autoF;j.mount=dec(j.mount);built=j;traceDue=false;view="paint";fromBuild();
-   if(j.faults.length)say(hand?"Your brushed mountains were traced as faults too. Press “Load these faults” to use them instead of the ones you edited.":`${j.faults.length} fault ${j.faults.length===1?"line":"lines"} traced from your mountains.`,8000)});
- if(m==="fault"&&world&&!faults.length&&!fEdited)await work("Reading the coastlines for likely faults",loadSuggestion)}
+function takeFaults(f){fSnap();faults=structuredClone(f);fSel=pSel=-1;draft=null;fEdited=true;seed=0;$("#sugT").textContent="Not loaded. Press Next to use a suggestion instead."}
+function emptyReport(){$("#report").innerHTML=`<p class="mut">${mode==="fault"?"Edit the fault lines, then press “Raise mountains” to see the climates.":"Paint some climates, then press “Build my world”."}</p>`}
+async function setMode(m){if(m===mode||busy)return;driftHide();mv=moveMode=null;await follow(true);mode=m;mark=null;draft=null;if(!result)emptyReport();refresh();
+ if(m==="paint"){if(tool==="paint"&&view==="paint")await fresh();return}
+ if(!world)return;
+ await retrace();
+ if(!faults.length&&!fEdited&&!hasTerrain())await work("Reading the coastlines for likely faults",async()=>{if(stale)await newWorld();if(!faults.length)await loadSuggestion()})}
+// The terrain changed since the faults were last in step with it, so they are read from it again.
+async function retrace(){if(traceDue&&hasTerrain())await work("Turning your terrain into fault lines",async()=>{let f=built;if(!f){if(stale)await newWorld();f=await api("trace",{})}takeFaults(f.faults);fCur=f.currents||null;traceDue=false;fland=land;view="paint";
+   if(faults.length)say(`${faults.length} fault ${faults.length===1?"line":"lines"} traced from your terrain. Change a line and the terrain changes with it.`,8000);else say("This terrain is too flat to need any faults.",5000)});
+ else if(traceDue&&fEdited){traceDue=false;fSnap();faults=[];fSel=pSel=-1;fEdited=false}}
 $$("[data-mode]").forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
-async function loadSuggestion(){const j=await api("suggest",{seed,earth:isEarth});faults=j.faults;fSel=pSel=-1;draft=null;fEdited=false;autoF=false;if(built)built.loaded=false;$("#hKeep").checked=true;$("#sugT").textContent=`${j.title}: ${faults.length} fault ${faults.length===1?"line":"lines"}.`;view="paint"}
-const sug=d=>{if(!world)return;work("Reading the coastlines for likely faults",async()=>{fSnap();seed=Math.max(0,seed+d);await loadSuggestion()})};
+async function loadSuggestion(){const j=await api("suggest",{seed,earth:isEarth});faults=j.faults;fSel=pSel=-1;draft=null;fEdited=false;synced=false;fCur=null;$("#sugT").textContent=`${j.title}: ${faults.length} fault ${faults.length===1?"line":"lines"}.`;view="paint"}
+const sug=d=>{if(!world)return;work("Reading the coastlines for likely faults",async()=>{fSnap();seed=Math.max(0,seed+d);const had=hasTerrain();await loadSuggestion();if(had){fEdited=true;await raiseGround()}})};
 $("#sNext").onclick=()=>sug(1);$("#sPrev").onclick=()=>sug(-1);
-function fSnap(){fUndo.push(JSON.stringify([faults,seed,fEdited,$("#sugT").textContent]));if(fUndo.length>60)fUndo.shift()}
+const fState=()=>({faults:structuredClone(faults),seed,fEdited,sug:$("#sugT").textContent,t:terrain()});
+function fSnap(){fUndo.push(fState());if(fUndo.length>40)fUndo.shift()}
 function edit(fn){if(!faults[fSel])return;fSnap();fn(faults[fSel]);touched()}
-function touched(){fEdited=true;autoF=false;dirty=true;view="paint";refresh()}
-$("#fUndo").onclick=()=>{const u=fUndo.pop();if(!u)return;let t;[faults,seed,fEdited,t]=JSON.parse(u);autoF=false;$("#sugT").textContent=t;fSel=pSel=-1;draft=null;view="paint";refresh()};
+function touched(){fEdited=true;synced=false;dirty=true;view="paint";clearTimeout(gT);gT=setTimeout(()=>follow(),300);refresh()}
+// The terrain follows the faults shortly after every change. No climate is worked out yet, so this is quick.
+let gT=0,gRun=null;
+async function raiseGround(){clearTimeout(gT);gT=0;const f=JSON.stringify(faults),from=fland||land,j=await api("ground",{faults,islands:$("#isl").checked,land:enc(from),zones:zonesNow()});if(JSON.stringify(faults)!==f)return false;
+ putGround(from,dec(j.land),decU16(j.terrain),j.high,j.ridge);refresh();return true}
+function putGround(from,l,m,high,ridge){putTerrain({land:l,mount:m,tect:{high,ridge,m0:m},full:false,base:null,fland:from,synced:true,traceDue:false,built:null,fCur,himp:null});const cut=paint.some((v,i)=>v<255&&!l[i]);if(cut)paint=paint.map((v,i)=>l[i]?v:255)}
+const zonesNow=()=>priority==="elevation"&&zone.some(v=>v)?enc(zone):null;
+async function follow(now){if(gRun)await gRun;if(!gT&&now)return;if(busy&&!now||drag){if(gT){clearTimeout(gT);gT=setTimeout(()=>follow(),300)}return}
+ clearTimeout(gT);gT=0;gRun=raiseGround().catch(e=>{say(e.message==="Failed to fetch"?"The program is not running any more. Start it again from your terminal.":e.message);return true});const ok=await gRun;gRun=null;if(!ok&&now)await follow(true)}
+$("#fUndo").onclick=()=>{const u=fUndo.pop();if(!u)return;clearTimeout(gT);gT=0;faults=u.faults;seed=u.seed;fEdited=u.fEdited;$("#sugT").textContent=u.sug;putTerrain(u.t);fSel=pSel=-1;draft=null;view="paint";refresh()};
+$("#isl").onchange=()=>{if(fEdited){fSnap();touched()}};
 $("#fClear").onclick=()=>{if(!faults.length)return;fSnap();faults=[];fSel=pSel=-1;touched()};
 $$("[data-ft]").forEach(b=>b.onclick=()=>{fTool=b.dataset.ft;draft=null;view="paint";refresh()});
 $("#fFlip").onclick=()=>edit(f=>f.side*=-1);$("#fDel").onclick=()=>{pSel=-1;removeSel()};$("#pDel").onclick=()=>removeSel();$("#pAuto").onclick=()=>edit(f=>{f.pts[pSel].hx=f.pts[pSel].hy=null});
@@ -3473,7 +3629,7 @@ for(const id of["hc","hh","hw"]){const e=$("#"+id);e.onpointerdown=()=>{if(fault
   if(id==="hw")scale(["w","v","r"],mean("h")>0?Math.max(1,(mean("w")+mean("v"))/2):Math.max(1,mean("r")));
   else{const k=id==="hc"?"c":"h",m=mean(k);if(m<1||v===0){for(const q of p){q[k]=v;if(k==="h")q.g=0}}else scale(k==="h"?["h","g"]:["c"],m)}touched()};e.onchange=()=>e.blur()}
 function removeSel(){if(!faults[fSel])return;fSnap();if(pSel>=0&&faults[fSel].pts.length>2)faults[fSel].pts.splice(pSel,1);else{faults.splice(fSel,1);fSel=-1}pSel=-1;touched()}
-function faultUI(){const f=faults[fSel];{const m=W&&zone.some(v=>v);$("#zoneT").hidden=!m;if(m)$("#zoneT").textContent=priority==="elevation"?"The areas you marked as “No mountains” or “Keep low” also hold these mountains down.":"“Climate first” is on, so your marked areas do not limit these mountains."}$("#fromB").hidden=!built||!built.faults.length;if(built)$("#fromT").textContent=`${built.faults.length} fault ${built.faults.length===1?"line":"lines"} traced from the mountains in “Climates → mountains”.`;$$("[data-ft]").forEach(b=>b.classList.toggle("on2",b.dataset.ft===fTool));$("#drawPane").hidden=fTool!=="draw";$("#editPane").hidden=fTool!=="edit";
+function faultUI(){const f=faults[fSel];{const m=W&&zone.some(v=>v);$("#zoneT").hidden=!m;if(m)$("#zoneT").textContent=priority==="elevation"?"The areas you marked as “No mountains” or “Keep low” also hold these mountains down.":"“Climate first” is on, so your marked areas do not limit these mountains."}$$("[data-ft]").forEach(b=>b.classList.toggle("on2",b.dataset.ft===fTool));$("#drawPane").hidden=fTool!=="draw";$("#editPane").hidden=fTool!=="edit";
  $$("#drawKind button").forEach(b=>b.classList.toggle("on2",b.dataset.k===drawKind));$("#fUndo").disabled=!fUndo.length;$("#fClear").disabled=!faults.length;$("#sPrev").disabled=!world||!seed;$("#sNext").disabled=!world;
  $("#prop").hidden=!f;if(!f)return;$("#pName").textContent=`Fault ${fSel+1} of ${faults.length}`;$$("#propKind button").forEach(b=>b.classList.toggle("on2",b.dataset.k===f.type));
  $("#fSpeed").value=f.speed;$("#fSpeed").nextElementSibling.textContent=f.speed+" cm/yr";$("#fAge").value=f.age;$("#fFlip").disabled=f.type!=="converge"||!!f.hand;
@@ -3481,7 +3637,6 @@ function faultUI(){const f=faults[fSel];{const m=W&&zone.some(v=>v);$("#zoneT").
  if(hand&&document.activeElement?.closest?.("#handRows")==null){const w=mean("h")>0?(mean("w")+mean("v"))/2:mean("r");for(const[id,v]of[["hc",mean("c")],["hh",mean("h")],["hw",w]]){$("#"+id).value=v;$("#"+id).nextElementSibling.textContent=(+$("#"+id).value).toLocaleString()+(id==="hw"?" km":" m")}}$("#ptTools").hidden=pSel<0;
  $("#fNote").textContent=(f.note?f.note.replace(/[.]?$/,". "):"")+(f.type==="converge"&&f.hand?"The mountains stand right on this line. Range and plateau heights are set here instead of by plate speed.":f.type==="converge"?"The teeth point to the plate that rides on top. Mountains or islands rise on that side.":f.type==="diverge"?"On land this makes a rift valley. At sea it makes an underwater ridge.":"Makes short, broken ridges where it crosses land.")}
 // geometry, in map pixels
-const wraps=()=>world&&world.lonspan>340?[0,-W,W]:[0];
 function handle(f,i){const p=f.pts,q=p[i],n=p.length;if(q.hx!=null&&q.hy!=null)return[q.hx*W,q.hy*H];if(n<2)return[0,0];
  const a=p[Math.max(0,i-1)],b=p[Math.min(n-1,i+1)],k=i===0||i===n-1?3:6;return[(b.x-a.x)*W/k,(b.y-a.y)*H/k]}
 // Handles are shown longer than they are, so short curves stay easy to grab.
@@ -3521,7 +3676,7 @@ function fDown(e){const m=pos(e),dbl=e.timeStamp-lastDown<380&&Math.hypot(m[0]-l
  if(fTool==="draw"){if(dbl&&draft){finish();return}const[x,y]=snapEnd(m[0],m[1]);if(!draft)draft={type:drawKind,side:1,speed:5,age:"active",note:"",pts:[]};draft.pts.push({x:x/W,y:y/H,hx:null,hy:null});drag={t:"new",x,y};draw();return}
  const h=hit(m);if(!h){fSel=pSel=-1;refresh();startPan(e);return}
  if(h.t==="line"&&dbl){fSnap();fSel=h.f;insert(faults[h.f],h.seg,Math.min(.95,Math.max(.05,h.u)));touched();return}
- const before=JSON.stringify([faults,seed,fEdited,$("#sugT").textContent]);
+ const before=fState();
  if(h.t==="handle")drag={...h,before};
  else if(h.t==="pt"){fSel=h.f;pSel=h.i;const q=faults[h.f].pts[h.i],mates=isEnd(faults[h.f],h.i)?faults.flatMap((f,k)=>k===h.f?[]:[0,f.pts.length-1].map(i=>f.pts[i]).filter(p=>Math.abs((p.x-q.x+1.5)%1-.5)*W<1.5&&Math.abs(p.y-q.y)*H<1.5)):[];drag={...h,before,mates}}
  else{fSel=h.f;pSel=-1;drag={...h,before,from:m,orig:JSON.stringify(faults[h.f].pts)}}
@@ -3535,39 +3690,80 @@ function fMove(){if(!drag){if(view==="paint"){const h=fTool==="edit"&&hit(mouse)
  else if(drag.t==="pt"){let[x,y]=m;if(isEnd(f,pSel)&&!drag.mates.length)[x,y]=snapEnd(x,y,f);y=Math.max(0,Math.min(H,y));const q=f.pts[pSel],dx=x/W-q.x,dy=y/H-q.y;for(const p of[q,...drag.mates]){p.x+=dx;p.y+=dy}}
  else{const p=JSON.parse(drag.orig),dx=(mouse[0]-drag.from[0])/W,dy=(mouse[1]-drag.from[1])/H;f.pts=p.map(q=>({...q,x:q.x+dx,y:q.y+dy}))}
  drawOver()}
-function fUp(){if(!drag)return;const d=drag;drag=null;if(d.moved){fUndo.push(d.before);touched()}else refresh()}
+function fUp(){if(!drag)return;const d=drag;drag=null;if(d.moved){fUndo.push(d.before);const f=faults[fSel];if(f&&round()){const k=Math.floor(f.pts.reduce((a,q)=>a+q.x,0)/f.pts.length);if(k)for(const q of f.pts)q.x-=k}touched()}else refresh()}
 function finish(){if(draft){const p=draft.pts;while(p.length>1&&Math.hypot((p.at(-1).x-p.at(-2).x)*W,(p.at(-1).y-p.at(-2).y)*H)<4/scale)p.pop();if(p.length>1){fSnap();faults.push(draft);fSel=faults.length-1;pSel=-1;fTool="edit";draft=null;touched()}else{draft=null;say("A fault needs at least two points.",3500)}}refresh()}
-const raise=()=>{if(draft)finish();if(!faults.length){say("Draw at least one fault line first, or use a suggestion.");return}work("Raising mountains along the faults",async()=>{
- const j=await api("tectonics",{faults,islands:$("#isl").checked,zones:priority==="elevation"&&zone.some(v=>v)?enc(zone):null,currents:built&&built.loaded?built.currents:null,height:$("#hKeep").checked?heightNow():null});j.grid0=j.grid;j.g=grid(j.grid);j.final=dec16(j.final);j.land=dec(j.land);j.mount=dec(j.mount);j.classes=dec(j.classes);j.status=new Uint8Array(j.final.length);j.biomes=biomesIn(j.final);result=j;const im={};
+const raise=()=>{if(draft)finish();if(!faults.length){say("Draw at least one fault line first, or use a suggestion.");return}work("Raising mountains along the faults",async()=>{clearTimeout(gT);gT=0;if(gRun)await gRun;if(!synced)fSnap();fEdited=true;const from=fland||land;
+ const j=await api("tectonics",{faults,islands:$("#isl").checked,zones:zonesNow(),currents:fCur,land:enc(from)});j.grid0=j.grid;j.g=grid(j.grid);j.final=dec16(j.final);j.land=dec(j.land);putGround(from,j.land,decU16(j.terrain),j.grid.high,j.grid.ridge);j.classes=dec(j.classes);j.status=new Uint8Array(j.final.length);j.biomes=biomesIn(j.final);result=j;const im={};
  for(const k in j.images){const i=new Image;i.src="data:image/png;base64,"+j.images[k];await i.decode();im[k]=i}imgs=im;setWater();view="biomes";driftHide();pSel=-1;
  const box=$("#report"),n=j.islands;box.innerHTML=`<p>Highest point ${j.top.toLocaleString()} m.${n?` The faults made ${n} new ${n===1?"island or stretch":"islands or stretches"} of coast.`:""}</p><h2>Climates and biomes</h2>`+j.world.map(c=>`<div class="bar"><i style="background:${c.colour}"></i><span><b>${c.code}</b> ${c.name}</span><em>${c.share<1?"&lt;1":Math.round(c.share)}%</em></div>`).join("")+"<h2>What each fault did</h2>";
  j.report.forEach(r=>{const b=document.createElement("button");b.className="res";b.innerHTML=`<div class="t"><b>${r.title}</b>${r.km?`<span class="v">${r.km.toLocaleString()} km</span>`:""}</div>`+r.text.map(t=>`<p>${t}</p>`).join("");
-  b.onclick=()=>{fSel=r.index;pSel=-1;fTool="edit";{const q=faults[r.index]?.pts;if(q)centre(...["x","y"].map(k=>q.reduce((a,p)=>a+p[k],0)/q.length))}$$(".res").forEach(x=>x.classList.toggle("on",x===b));view="paint";refresh()};box.append(b)});
+  b.onclick=async()=>{if(mode!=="fault")await setMode("fault");fSel=r.index;pSel=-1;fTool="edit";{const q=faults[r.index]?.pts;if(q)centre(...["x","y"].map(k=>q.reduce((a,p)=>a+p[k],0)/q.length))}$$(".res").forEach(x=>x.classList.toggle("on",x===b));view="paint";refresh()};box.append(b)});
  const add=(t,d,fn)=>{const b=document.createElement("button"),p=document.createElement("p");b.textContent=t;b.style.width="100%";b.onclick=fn;p.className="mut";p.textContent=d;p.style.margin="4px 0 10px";box.append(b,p)};
- box.insertAdjacentHTML("beforeend","<h2>Continue in Climates → mountains</h2>");
- add("Take the terrain and climates","Your painting becomes these climates, so you can repaint parts of them.",()=>useTerrain(j,true));
- add("Take the terrain only","Keeps the climates you already painted.",()=>useTerrain(j,false))})};
-async function useTerrain(j,withClimates){if((paint.some(v=>v<255)||mount.some(v=>v))&&!confirm(withClimates?"This replaces your painted climates, land and mountains. Continue?":"Your painted climates stay, but the land and mountains will be replaced. Continue?"))return;
- await work("Moving the terrain over",async()=>{const l=j.land.slice(),m=j.mount.slice(),p=withClimates?j.classes.slice():paint.map((v,i)=>l[i]?v:255);await api("map",{land:enc(l),w:W,h:H});land=l;paint=p;handed=withClimates;mount=m;hraw=null;zone=zone.map((v,i)=>l[i]?v:0);tect={high:j.grid0.high,ridge:j.grid0.ridge,m0:m.slice()};undo=[];built=null;fEdited=true;dirty=true;mode="paint";view=withClimates?"paint":"natural";await newWorld();
-  say(withClimates?"Terrain and climates are now your painting. Repaint what you want to change, then build.":"Your mountains are in place. This is the climate they cause. Go to “My painting” to ask for changes.",9000)})}
+ box.insertAdjacentHTML("beforeend","<h2>Continue with climates</h2>");
+ add("Paint these climates","Puts the climates of this result on your painting, so you can repaint parts of them.",()=>useClimates(j));
+ add("Go to the climate brushes","The terrain is already there. Your painted climates stay as they are.",()=>setMode("paint"))})};
+async function useClimates(j){snap();paint=j.classes.slice();handed=true;dirty=true;await setMode("paint");setView("paint");say("These climates are now your painting. Repaint what you want to change, then build.",7000)}
 const faultText=()=>"Climates, share of land:\n"+result.world.map(c=>`  - ${c.code} ${c.name} (${c.biome}): ${c.share}%`).join("\n")+"\n\nFaults:\n"+result.report.map((r,i)=>`${i+1}. ${r.title}, ${r.km||0} km\n`+r.text.map(t=>"  - "+t).join("\n")).join("\n");
 
-// ---- imported heightmap ----
-function heightNow(){if(!hraw)return null;const k=+$("#hTop").value/65535,a=new Uint16Array(hraw.length);for(let i=0;i<a.length;i++)a[i]=land[i]?Math.round(hraw[i]*k):0;return enc(new Uint8Array(a.buffer))}
+// ---- heightmap: only a way to fill in the terrain ----
+function fromHeights(raw,ref){const k=+$("#hTop").value/65535;mount=new Uint16Array(W*H);for(let i=0;i<mount.length;i++)mount[i]=land[i]?Math.round(raw[i]*k):0;tect=null;full=true;terrainChanged();himp={raw,ref:mount}}
 $("#addH").onclick=()=>$("#fH").click();
 $("#fH").onchange=e=>{const f=e.target.files[0];e.target.value="";if(f&&world)work("Reading the heightmap",async()=>{const j=await api("height",{image:await b64file(f)});
- snap();hraw=new Uint16Array(dec(j.raw).buffer);hInfo=j;dirty=true;traceDue=true;if(mode!=="paint"){busy=0;await setMode("paint");busy=1}await grow();
- say((j.stretched?"The heightmap has a different shape from your map, so it was stretched to fit. ":"")+(j.sea>j.land?"The sea is brighter than the land in this picture. If mountains look like holes, press “Swap high and low”. ":"")+"Heightmap added. Set how high pure white is under “Heightmap” on the right.",11000)})};
-async function grow(){await newWorld();if(paint.every(v=>v===255))await build("terrain");else{view="paint";say("Heightmap added. Press “Build my world” to see how your climates fit it.",7000)}}
-$("#hTop").oninput=refresh;$("#hTop").onchange=()=>{if(hraw){dirty=true;work("Rebuilding the terrain",grow)}};
-$("#hInv").onclick=()=>{if(!hraw)return;snap();hraw=hraw.map((v,i)=>land[i]?65535-v:0);dirty=true;work("Rebuilding the terrain",grow)};
-$("#hOff").onclick=()=>{if(!hraw)return;snap();hraw=null;hInfo=null;dirty=true;view="paint";makeWorld()};
+ snap();if(j.white)$("#hTop").value=j.white;fromHeights(decU16(j.raw));if(mode!=="paint"){busy=0;await setMode("paint");busy=1}await grow();
+ say((j.stretched?"The heightmap has a different shape from your map, so it was stretched to fit. ":"")+(j.sea>j.land?"The sea is brighter than the land in this picture. If mountains look like holes, press “Swap high and low”. ":"")+"This is now your terrain. Change it with brushes, climates or faults."+(j.white?"":" Set how high pure white is under “Heightmap” on the right first."),11000)})};
+async function grow(){await newWorld();if(paint.every(v=>v===255))await build("terrain");else view="paint"}
+const redo=raw=>{if(!himp||busy)return;snap();fromHeights(raw);work("Rebuilding the terrain",grow)};
+$("#hTop").oninput=refresh;$("#hTop").onchange=()=>redo(himp?.raw);
+$("#hInv").onclick=()=>redo(himp?.raw.map((v,i)=>land[i]?65535-v:0));
+
+// ---- moving land over the globe ----
+let moveMode=null,mv=null;
+const RAD=Math.PI/180,asinh=v=>Math.asinh(Math.tan(v*RAD)),span=()=>world.lonspan;
+const latOf=f=>{const t=+$("#top").value,b=+$("#bottom").value;return $("#projection").value==="mercator"?Math.atan(Math.sinh(asinh(t)+(asinh(b)-asinh(t))*f))/RAD:t+(b-t)*f};
+const rowOf=la=>{const t=+$("#top").value,b=+$("#bottom").value;return $("#projection").value==="mercator"?(asinh(Math.max(-89.9,Math.min(89.9,la)))-asinh(t))/(asinh(b)-asinh(t)):(la-t)/(b-t)};
+// Turn the globe so that place a lands on place b, with north staying up there. back: from the new place to the old one.
+function turn(a,b){const d=(b[1]-a[1])*RAD,c=Math.cos(d),s=Math.sin(d);return(lo,la,back)=>{const l=(lo-(back?b[0]:a[0]))*RAD,q=Math.cos(la*RAD),x=q*Math.cos(l),y=q*Math.sin(l),z=Math.sin(la*RAD),k=back?s:-s,X=x*c+z*k,Z=-x*k+z*c;return[Math.atan2(y,X)/RAD+(back?a[0]:b[0]),Math.asin(Math.max(-1,Math.min(1,Z)))/RAD]}}
+const lonAt=x=>(x/W-.5)*span(),xAt=lo=>(lo/span()+.5)*W;
+$$("[data-move]").forEach(b=>b.onclick=()=>{moveMode=moveMode===b.dataset.move?null:b.dataset.move;setViewKeep();$("#moveT").textContent=!moveMode?"Drag a continent to another latitude. Its mountains, climates and faults go with it.":moveMode==="one"?"Drag a landmass on the map. Press the button again to stop.":round()?"Drag anywhere to turn the whole globe under the map. Press the button again to stop.":"Drag up or down to change the latitudes of the whole map. Press the button again to stop."});
+function setViewKeep(){const m=moveMode;setView("paint");moveMode=m;refresh()}
+function landmass(x,y){const ring=round();let s=-1;for(let r=0;r<14&&s<0;r++)for(let j=-r;j<=r&&s<0;j++)for(let i=-r;i<=r;i++){const Y=y+j,X=ring?((x+i)%W+W)%W:x+i;if(Y>=0&&Y<H&&X>=0&&X<W&&land[Y*W+X]){s=Y*W+X;break}}
+ if(s<0)return null;const m=new Uint8Array(W*H),q=[s];m[s]=1;while(q.length){const p=q.pop(),X=p%W,Y=p/W|0;for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++){let a=X+i,b=Y+j;if(b<0||b>=H)continue;if(ring)a=(a+W)%W;else if(a<0||a>=W)continue;const n=b*W+a;if(land[n]&&!m[n]){m[n]=1;q.push(n)}}}return m}
+function moveDown(e){const p=pos(e),x=wx(p[0]),y=p[1];if(y<0||y>=H||x<0||x>=W)return;const all=moveMode==="all",m=all?(round()?land:null):landmass(x|0,y|0);if(!all&&!m){say("Press on the land you want to move.",3000);return}
+ over.setPointerCapture(e.pointerId);over.style.cursor="grabbing";mv={all,m,a:[lonAt(x),latOf(y/H)],x0:p[0],top:+$("#top").value,bottom:+$("#bottom").value,at:null,pic:document.createElement("canvas")};mv.pic.width=Math.ceil(W/3);mv.pic.height=Math.ceil(H/3)}
+function moveDrag(){const y=Math.max(0,Math.min(H-1,mouse[1]));if(!mv.at&&Math.hypot(mouse[0]-mv.x0,mouse[1]-rowOf(mv.a[1])*H)*scale<3)return;mv.at=[lonAt(mouse[0]),latOf(y/H)];
+ const N=v=>Math.abs(v).toFixed(0)+"°"+(v>=0?"N":"S");
+ if(!mv.m){const lim=$("#projection").value==="mercator"?85:90;mv.shift=Math.max(-lim-mv.bottom,Math.min(lim-mv.top,mv.at[1]-mv.a[1]));$("#info").innerHTML=`The map will run from <b>${N(mv.top+mv.shift)}</b> to <b>${N(mv.bottom+mv.shift)}</b>`;drawOver();return}
+ const go=turn(mv.a,mv.at),w=mv.pic.width,h=mv.pic.height,c=mv.pic.getContext("2d"),im=c.createImageData(w,h),d=im.data;
+ for(let j=0,p=0;j<h;j++){const la=latOf((j+.5)/h);for(let i=0;i<w;i++,p+=4){const[lo,l]=go(((i+.5)/w-.5)*span(),la,true),X=Math.floor(wx(xAt(lo))),Y=Math.floor(rowOf(l)*H);if(Y<0||Y>=H||X<0||X>=W||!mv.m[Y*W+X])continue;const t=Math.min(1,mount[Y*W+X]/4500);d[p]=236-90*t;d[p+1]=206-100*t;d[p+2]=120-50*t;d[p+3]=225}}
+ c.putImageData(im,0,0);$("#info").innerHTML=`Moving from <b>${N(mv.a[1])}</b> to <b>${N(mv.at[1])}</b>`;drawOver()}
+function drawMove(){if(!mv.at||!mv.m)return;for(const o of wraps()){oc.fillStyle="#1c344a88";oc.fillRect(o,0,W,H);oc.drawImage(mv.pic,o,0,W,H)}}
+async function moveUp(){const v=mv;mv=null;over.style.cursor="";if(!v.at){refresh();return}
+ if(!v.m){if(Math.abs(v.shift)<.3)return refresh();$("#preset").value="custom";$("#top").value=+(v.top+v.shift).toFixed(1);$("#bottom").value=+(v.bottom+v.shift).toFixed(1);return newPlanet()}
+ await follow(true);snap();const f0=fState(),go=turn(v.a,v.at),L=new Uint8Array(W*H),M=new Uint16Array(W*H),P=new Uint8Array(W*H).fill(255),Z=new Uint8Array(W*H),ring=round(),sp=span();
+ if(!v.all)for(let i=0;i<W*H;i++)if(land[i]&&!v.m[i]){L[i]=1;M[i]=mount[i];P[i]=paint[i];Z[i]=zone[i]}
+ const X1=x=>ring?((x%W)+W)%W:x<0||x>=W?-1:x;let had=0,got=0;
+ for(let j=0,p=0;j<H;j++){const la=latOf((j+.5)/H),c=Math.cos(la*RAD);for(let i=0;i<W;i++,p++){const[lo,l]=go(((i+.5)/W-.5)*sp,la,true),x=xAt(lo)-.5,y=rowOf(l)*H-.5;if(y<-.5||y>H-.5)continue;
+  const i0=Math.floor(x),j0=Math.floor(y),fx=x-i0,fy=y-j0;let a=0,h=0;for(let q=0;q<4;q++){const X=X1(i0+(q&1)),Y=Math.max(0,Math.min(H-1,j0+(q>>1)));if(X<0)continue;const n=Y*W+X,k=((q&1)?fx:1-fx)*((q>>1)?fy:1-fy);if(v.m[n]){a+=k;h+=k*mount[n]}}
+  if(a<.5)continue;let X=X1(Math.round(x)),n=X<0?-1:Math.max(0,Math.min(H-1,Math.round(y)))*W+X;got+=c;L[p]=1;M[p]=Math.round(h/a);P[p]=n>=0&&v.m[n]?paint[n]:255;Z[p]=n>=0&&v.m[n]?zone[n]:0}}
+ for(let j=0;j<H;j++){const c=Math.cos(latOf((j+.5)/H)*RAD);for(let i=0;i<W;i++)if(v.m[j*W+i])had+=c}
+ if(!L.some(q=>q)||got<had*.02){undo.pop();refresh();say("That would move the land off the map.",4000);return}
+ // Faults that belong to the land travel with it.
+ const near=q=>{const x=Math.floor(q.x*W),y=Math.floor(q.y*H),r=Math.round(W/45);for(let j=-r;j<=r;j+=3)for(let i=-r;i<=r;i+=3){const X=X1(x+i),Y=y+j;if(X>=0&&Y>=0&&Y<H&&v.m[Y*W+X])return true}return false};
+ const place1=(x,y)=>{const[lo,l]=go((x-.5)*sp,latOf(y),false);return[lo/sp+.5,rowOf(l)]};
+ const inStep=!traceDue&&fEdited,F=!inStep?faults:faults.map(f=>{if(!v.all&&f.pts.filter(near).length*2<f.pts.length)return f;let last=null;return{...f,pts:f.pts.map((q,i)=>{const h=handle(f,i),[x0,y]=place1(q.x,q.y);let x=x0;if(last!=null&&ring)x-=Math.round(x-last);last=x;const e=.02,hx=h[0]/W,hy=h[1]/H,[a,b]=place1(q.x+hx*e,q.y+hy*e);let dx=a-x;if(ring)dx-=Math.round(dx);return{...q,x,y,hx:q.hx==null?null:dx/e,hy:q.hx==null?null:(b-y)/e}})}});
+ land=L;mount=M;paint=P;zone=Z;tect=null;isEarth=false;handed=false;terrainChanged();if(inStep){fUndo.push(f0);faults=F;traceDue=false;fland=land}else if(mode==="fault")traceDue=hasTerrain();
+ if(!fEdited)faults=[];refresh();await makeWorld();if(mode==="fault")await retrace();if(got<had*.9)say("Part of the land moved off the map. Undo brings it back.",6000)}
 
 // ---- satellite view ----
-const satKey=()=>$("#sWhen").value+($("#sCloud").checked?"+clouds":"");
-async function satPicture(){const k=satKey(),r=result;r.sat=r.sat||{};if(!r.sat[k]){const j=await api("satellite",{scene:r.scene,when:$("#sWhen").value,clouds:$("#sCloud").checked}),i=new Image;i.src="data:image/png;base64,"+j.image;await i.decode();r.sat[k]=i}return r.sat[k]}
-async function loadSat(){if(!result||busy)return;const r=result;if(r.sat&&r.sat[satKey()]){imgs.sat=r.sat[satKey()];refresh();return}await work("Taking the satellite picture",async()=>{const i=await satPicture();if(result===r)imgs.sat=i})}
-$("#sWhen").onchange=$("#sCloud").onchange=loadSat;
+const satQ=(m=+$("#sMon").value)=>({when:$("#sYear").checked?"year":m,clouds:$("#sCloud").checked,ice:+$("#sIce").value});
+async function satPicture(q=satQ()){const r=result,k=JSON.stringify(q);r.sat=r.sat||{};if(!r.sat[k]){const j=await api("satellite",{scene:r.scene,...q}),i=new Image;i.src="data:image/png;base64,"+j.image;await i.decode();r.sat[k]=i}return r.sat[k]}
+// The slider can move faster than pictures are drawn. Only the newest position counts.
+let satBusy=false,satNext=false,satT=0;
+async function loadSat(){if(!result)return;if(satBusy){satNext=true;return}satBusy=true;try{do{satNext=false;const r=result,i=await satPicture();if(result!==r)break;imgs.sat=i;draw()}while(satNext)}catch(e){say(e.message)}satBusy=false}
+function satStop(){clearInterval(satT);satT=0;$("#sPlay").textContent="Play the year"}
+$("#sMon").oninput=()=>{satStop();$("#sYear").checked=false;refresh();loadSat()};$("#sIce").oninput=()=>{satStop();refresh();loadSat()};$("#sYear").onchange=$("#sCloud").onchange=()=>{satStop();loadSat()};
+$("#sPlay").onclick=()=>{if(satT)return satStop();if(!result||busy)return;$("#sYear").checked=false;const r=result;work("Taking a picture of every month",async()=>{for(let m=0;m<12;m++)await satPicture(satQ(m))}).then(()=>{if(result!==r||view!=="sat")return;$("#sPlay").textContent="Pause";
+ satT=setInterval(()=>{if(view!=="sat"||result!==r)return satStop();const m=(+$("#sMon").value+1)%12;$("#sMon").value=m;imgs.sat=r.sat[JSON.stringify(satQ(m))]||imgs.sat;refresh()},550)})};
 
 // ---- rivers and wetlands ----
 const WC={1:[58,128,108],2:[128,116,150],3:[112,172,112],4:[24,150,124],5:[62,130,204],6:[176,206,222]};
@@ -3598,15 +3794,20 @@ async function riverPicture(){const c=document.createElement("canvas");c.width=W
 // saving
 function dl(name,href){const a=document.createElement("a");a.href=href;a.download=name;a.click()}
 const text=(n,t,k="text/plain")=>{const u=URL.createObjectURL(new Blob([t],{type:k}));dl(n,u);setTimeout(()=>URL.revokeObjectURL(u),2000)};
-$("#exp").onchange=e=>{const v=e.target.value;e.target.value="";if(!v||!result)return;
+$("#exp").onchange=e=>{const v=e.target.value;e.target.value="";if(!v||!world||busy)return;
+ if(v==="height"){work("Drawing the heightmap",async()=>{await follow(true);const j=await api("export",{terrain:enc16(mount),land:enc(land),full});dl("heightmap.png","data:image/png;base64,"+j.image);say("Heightmap saved. Black is 0 m and white is 9,000 m.",5000)});return}
+ if(!result)return;
  if(v==="report")text("world report.txt","GEOMAKER REPORT\n\n"+(result.world?faultText():result.report.map(r=>`${r.code} ${r.name} (${r.where}): ${V[r.verdict]}, ${r.share}% of the painted area\n`+[...r.built,...r.why,...r.fix,r.climate].map(t=>"  - "+t).join("\n")).join("\n\n"))+waterText()+`\n\nHeightmap scale: black = 0 m (sea), white = 9,000 m. Highest point ${result.top.toLocaleString()} m.\n`);
  else if(v==="sat")work("Taking the satellite picture",async()=>dl("satellite picture.png",(await satPicture()).src));
  else if(v==="water")riverPicture().then(u=>dl("river map.png",u));
- else dl({climate:"climate map",biomes:"biome map",terrain:"terrain map",height:"heightmap",rain:"rain map",temp:"temperature map"}[v]+".png","data:image/png;base64,"+(v==="height"?result.height16:result.images[v]))};
-$("#saveP").onclick=()=>{const s={};for(const k of["top","bottom","projection","warming","tilt","preset"])s[k]=$("#"+k).value;text("koppen project.json",JSON.stringify({app:"koppen",w:W,h:H,land:enc(land),paint:enc(paint),mount:enc(mount),zone:enc(zone),hraw:hraw?enc(new Uint8Array(hraw.buffer)):null,hTop:$("#hTop").value,priority,handed,built:built?{faults:built.faults,currents:built.currents,loaded:built.loaded,grid:built.grid,mount:enc(built.mount)}:null,faults,tect:tect&&tect.m0?{...tect,m0:enc(tect.m0)}:tect,isEarth,seed,mode,s}),"application/json");dirty=false};
+ else dl({climate:"climate map",biomes:"biome map",terrain:"terrain map",rain:"rain map",temp:"temperature map"}[v]+".png","data:image/png;base64,"+result.images[v])};
+$("#saveP").onclick=async()=>{await follow(true);const s={};for(const k of["top","bottom","projection","warming","tilt","preset"])s[k]=$("#"+k).value;s.globe=$("#globe").checked;text("koppen project.json",JSON.stringify({app:"koppen",w:W,h:H,land:enc(land),paint:enc(paint),terrain:enc16(mount),full,fland:fland?enc(fland):null,synced,traceDue,fEdited,zone:enc(zone),priority,handed,faults,tect:tect?{...tect,m0:enc16(tect.m0)}:null,isEarth,seed,mode,s}),"application/json");dirty=false};
 $("#loadP").onclick=()=>$("#fPro").click();
 $("#fPro").onchange=e=>{const f=e.target.files[0];e.target.value="";if(f&&sure())work("Loading project",async()=>{let p;try{p=JSON.parse(await f.text())}catch{}if(p?.app!=="koppen")throw Error("That is not a GeoMaker project.");
- setMap(await api("map",{land:p.land,w:p.w,h:p.h}));paint=dec(p.paint);mount=dec(p.mount);faults=p.faults||[];fEdited=!!faults.length;tect=p.tect?.m0?{...p.tect,m0:dec(p.tect.m0)}:!!p.tect;if(p.zone)zone=dec(p.zone);if(p.hraw)hraw=new Uint16Array(dec(p.hraw).buffer);if(p.hTop)$("#hTop").value=p.hTop;priority=p.priority||"elevation";handed=!!p.handed;isEarth=!!p.isEarth;seed=p.seed||0;mode=p.mode||"paint";for(const k in p.s)if($("#"+k))$("#"+k).value=p.s[k];dirty=false;const cur=p.built?.currents;await newWorld();if(p.built)built={...p.built,mount:dec(p.built.mount),currents:cur};})};
+ setMap(await api("map",{land:p.land,w:p.w,h:p.h}));paint=dec(p.paint);faults=p.faults||[];if(p.zone)zone=dec(p.zone);
+ if(p.terrain){mount=decU16(p.terrain);full=!!p.full;tect=p.tect?{...p.tect,m0:decU16(p.tect.m0)}:null;fland=p.fland?dec(p.fland):null;synced=!!p.synced;traceDue=!!p.traceDue;fEdited=!!p.fEdited}
+ else{mount=Uint16Array.from(dec(p.mount),v=>v*50);const k=(p.hTop||6000)/65535;if(p.hraw){new Uint16Array(dec(p.hraw).buffer).forEach((v,i)=>{if(land[i])mount[i]=Math.max(mount[i],Math.round(v*k))});full=true}else if(p.tect?.m0)tect={...p.tect,m0:Uint16Array.from(dec(p.tect.m0),v=>v*50)};fEdited=!!faults.length;traceDue=p.mode!=="fault"&&hasTerrain()}
+ priority=p.priority||"climate";handed=!!p.handed;isEarth=!!p.isEarth;seed=p.seed||0;mode=p.mode||"paint";for(const k in p.s)if($("#"+k)&&k!=="globe")$("#"+k).value=p.s[k];$("#globe").checked=p.s.globe??(+p.s.top>=75&&+p.s.bottom<=-75);dirty=false;await newWorld()})};
 addEventListener("beforeunload",e=>{if(dirty)e.preventDefault()});
 setTool("paint");
 </script></body></html>
@@ -3642,7 +3843,7 @@ class Handler(BaseHTTPRequestHandler):
         # The custom header keeps other web pages from talking to this program.
         if not self.local() or self.headers.get("X-Koppen") != "1":
             return self.reply(b"{}", code=403)
-        job = {"/api/map": APP.load, "/api/world": APP.make_world, "/api/why": APP.why, "/api/solve": APP.solve, "/api/height": APP.height, "/api/satellite": APP.satellite, "/api/trace": APP.trace,
+        job = {"/api/map": APP.load, "/api/world": APP.make_world, "/api/why": APP.why, "/api/solve": APP.solve, "/api/height": APP.height, "/api/satellite": APP.satellite, "/api/trace": APP.trace, "/api/ground": APP.ground, "/api/export": APP.export,
                "/api/suggest": APP.suggest, "/api/tectonics": APP.tectonics, "/api/drift": APP.drift,
                "/api/drift/climate": APP.drift_climate}.get(self.path)
         if job is None:
