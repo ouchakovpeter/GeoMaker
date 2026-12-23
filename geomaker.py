@@ -1432,20 +1432,22 @@ def bare_ground(world, sim, elev, water=None):
                 at = (at * a * (.8 + .6 * (fine + .5)))[..., None]
                 ground = ground * (1 - np.minimum(at, 1)) + np.array(c) * np.minimum(at, 1)
         # Rivers, and the green strips they feed in dry country.
-        lines, strips = Image.new("L", (W, H)), Image.new("L", (W, H))
+        # The lines are drawn three times larger and then shrunk, so that they can be about a pixel wide.
+        fat = 3
+        lines, strips = Image.new("L", (W * fat, H * fat)), Image.new("L", (W, H))
         d, g = ImageDraw.Draw(lines), ImageDraw.Draw(strips)
         least = water["levels"][6]
         for r_ in water["rivers"]:
             pts = [(x * W, y * H, v) for x, y, v in zip(r_["x"], r_["y"], r_["v"]) if v >= least]
             for turn in ((-W, 0, W) if world.wrap else (0,)):
                 for (x0, y0, _), (x1, y1, v) in zip(pts, pts[1:]):
-                    wide = 1 + min(3, int(math.log10(max(v / least, 1)) * 1.6))
+                    size = min(1., math.log10(max(v / least, 1)) / 2)          # 0 = smallest shown, 1 = major
                     seg = (x0 + turn, y0, x1 + turn, y1)
-                    d.line(seg, fill=min(255, 110 + 60 * wide), width=wide)
-                    g.line(seg, fill=255, width=4 + 2 * wide)
+                    d.line([c * fat for c in seg], fill=round(170 + 85 * size), width=2 + round(2 * size))
+                    g.line(seg, fill=255, width=3 + round(2 * size))
         green = np.asarray(strips.filter(ImageFilter.GaussianBlur(2.2))).astype(float) / 255 * dry * .85 * lift(warmest, 8, 14)
         ground = ground * (1 - green[..., None]) + np.array([66, 92, 46]) * green[..., None]
-        flow = (np.asarray(lines.filter(ImageFilter.GaussianBlur(.5))).astype(float) / 255 * .8)[..., None]
+        flow = (np.asarray(lines.resize((W, H), Image.Resampling.BOX)).astype(float) / 255 * .8)[..., None]
         ground = ground * (1 - flow) + np.array([34, 62, 78]) * flow
         ground = np.where((kinds == 5)[..., None], np.array([22, 54, 80]), ground)
         ground = np.where((kinds == 6)[..., None], np.array([204, 206, 198]) * (1 + .15 * grain)[..., None], ground)
