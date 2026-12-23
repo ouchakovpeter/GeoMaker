@@ -16,9 +16,11 @@ but there is no mantle convection, no slab pull or other forces, and poles never
   see `isostatic_elevation`), so elevation and thickness are one and the same state;
 * mountains wear down slowly.
 
-The built-in Earth gets its 14 major plates and measured present-day rates
-(data/earth_plates.json), held constant. Other worlds get generated plates moving at
-1-10 cm/yr, which continental collisions slow down.
+Where the plates come from:
+* `plates_from_faults`: drawn faults become plate borders, and the plates move the way those faults say;
+* `make_plates`: the built-in Earth gets its 14 major plates and measured present-day rates
+  (data/earth_plates.json), held constant. Other worlds get generated plates moving at 1-10 cm/yr.
+Continental collisions slow down all plates but the measured ones.
 
 Each frame has t (Myr), elevation (m), plate_id, seafloor_age (Myr, NaN on land) and
 speed_cm_yr ({plate id: mean speed of that plate}).
@@ -61,6 +63,7 @@ class Plate:
     speed: float            # degrees per Myr, positive = anticlockwise seen from above the pole
     name: str = ""
     measured: bool = False  # a real present-day rate: collisions do not slow it
+    lift: int = None        # who rides on top when plates overlap (higher wins); None: worked out from land and age
 
 
 def ocean_depth(age):
@@ -286,6 +289,165 @@ def make_plates(elevation, seed=0, n=8, earth=None):
     return plates
 
 
+def _fault_samples(line, step=.5):
+    """Points every `step` degrees along a (lon, lat) line, with the directions along it and to its right."""
+    lon, lat = np.radians(np.asarray(line["pts"], float)).T
+    p = np.stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)], 1)
+    s = np.concatenate([[0], np.cumsum(np.degrees(np.linalg.norm(np.diff(p, axis=0), axis=1)))])
+    p, s = p[np.append(True, np.diff(s) > 1e-6)], np.unique(s)
+    if len(s) < 2 or s[-1] < .02:
+        return None
+    at = np.linspace(0, s[-1], max(3, int(np.ceil(s[-1] / step)) + 1))
+    q = np.stack([np.interp(at, s, p[:, i]) for i in range(3)], 1)
+    q /= np.linalg.norm(q, axis=1, keepdims=True)
+    t = np.gradient(q, axis=0)
+    t -= (t * q).sum(1, keepdims=True) * q
+    t /= np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-12)
+    return q, t, np.cross(t, q), s[-1]
+
+
+def plates_from_faults(elevation, faults, most=12):
+    """Plates whose borders and motions follow drawn faults.
+
+    faults: {"pts": [(lon, lat), ...], "type": converge|diverge|transform, "side": 1|-1, "speed": cm/yr, "age"}.
+
+    1. Every cell belongs to its nearest fault, on the left or the right of it. A border therefore runs along
+       each fault and carries on in the same direction past its ends, until it meets the land of another fault.
+    2. Each plate turns about one pole. All poles are fitted together, so that across every fault the plates
+       close in, part or slide past at the speed given for that fault.
+    3. Neighbours that can move as one without disturbing any fault are joined. The two sides of a fault never are.
+    The net rotation of all plates together is zero.
+
+    Only active faults count, unless there are none. Returns the plates and
+    {"used": faults used, "idle": faults left out as no longer active, "off": faults whose motion could not be met}."""
+    H, W = elevation.shape
+    lines = [(f, _fault_samples(f)) for f in faults]
+    lines = [(f, g) for f, g in lines if g]
+    active = [(f, g) for f, g in lines if f.get("age", "active") == "active"]
+    idle, lines = (len(lines) - len(active), active) if active else (0, lines)
+    if not lines:
+        raise ValueError("Draw at least one fault line first.")
+    V = _vectors(H, W)
+    area = np.cos(np.arcsin(V[:, 2]))
+    n = 2 * len(lines)                                     # region 2f is left of fault f, 2f + 1 right of it
+    q, right = (np.concatenate([g[k] for _, g in lines]) for k in (0, 2))
+    number = np.repeat(np.arange(len(lines)), [len(g[0]) for _, g in lines])
+    owner = np.empty(H * W, int)
+    for part in np.array_split(np.arange(H * W), H * W // 4000 + 1):
+        near = np.einsum("ik,jk->ij", V[part], q).argmax(1)
+        owner[part] = 2 * number[near] + ((V[part] * right[near]).sum(1) > 0)
+    owner = _whole(owner.reshape(H, W), area, 1.).ravel()
+
+    # Least squares for the poles: cost = x A x - 2 b x + c, with three numbers per region (cm/yr).
+    A, b, c = np.zeros((n, 3, n, 3)), np.zeros((n, 3)), 0.
+    def want(i, j, rows, value, weight):                   # motion of j relative to i along some directions
+        nonlocal c
+        M, v = np.einsum("ij,ik->jk", rows, rows) * weight, rows.sum(0) * value * weight
+        A[i, :, i] += M
+        A[j, :, j] += M
+        A[i, :, j] -= M
+        A[j, :, i] -= M
+        b[i] -= v
+        b[j] += v
+        c += len(rows) * value ** 2 * weight
+    for k, (f, (p, t, nr, length)) in enumerate(lines):
+        speed = float(np.clip(f.get("speed") or 5, .5, 20))
+        side = 1 if f.get("side", 1) >= 0 else -1
+        across, along = {"converge": (-speed, 0.), "diverge": (speed, 0.)}.get(f["type"], (0., -side * speed))
+        w = float(np.clip(length / 20, .5, 2)) / len(p)
+        slip = f["type"] == "transform"
+        want(2 * k, 2 * k + 1, np.cross(p, nr), across, w)
+        want(2 * k, 2 * k + 1, np.cross(p, t), along, w * (1 if slip else .15))
+    # Borders between regions that nobody drew. As little as possible should happen there.
+    grid = owner.reshape(H, W)
+    shared = np.zeros((n, n))
+    on_land = elevation > 0
+    for axis in (0, 1):
+        g2, l2 = np.roll(grid, -1, axis), np.roll(on_land, -1, axis)
+        edge = grid != g2
+        if axis == 0:
+            edge[-1] = False
+        size = np.broadcast_to(np.cos(np.radians(90 - (np.arange(H) + .5) * 180 / H))[:, None] if axis == 0 else 1., (H, W))
+        np.add.at(shared, (grid[edge], g2[edge]), (size * np.where(on_land & l2, 4, 1))[edge])      # rather not through a continent
+        where = V.reshape(H, W, 3)[edge]
+        for i, j in set(zip(grid[edge].tolist(), g2[edge].tolist())):
+            if i // 2 != j // 2:
+                at = where[(grid[edge] == i) & (g2[edge] == j)]
+                M = (np.eye(3) * len(at) - at.T @ at) * .02 / 20
+                for u, v, sign in ((i, i, 1), (j, j, 1), (i, j, -1), (j, i, -1)):
+                    A[u, :, v] += sign * M
+    shared = shared + shared.T
+    groups = [[i] for i in range(n)]
+    size = np.bincount(owner, area, n)
+
+    def fit(A, b):
+        m = len(b)
+        weak = np.eye(3 * m) * 1e-4                        # keeps rotations that nothing asks for at zero
+        x = np.linalg.solve(A.reshape(3 * m, 3 * m) + weak, b.ravel())
+        return x.reshape(m, 3), c - b.ravel() @ x
+    def join(M, i, j, axes):
+        for a in axes:
+            M = np.moveaxis(M, a, 0).copy()
+            M[i] += M[j]
+            M = np.moveaxis(np.delete(M, j, 0), 0, a)
+        return M
+    empty = [i for i in range(n) if not size[i]]
+    mean = np.mean([float(np.clip(f.get("speed") or 5, .5, 20)) for f, _ in lines])
+    now = fit(A, b)[1]
+    while len(groups) > 2:
+        apart = np.zeros((len(groups),) * 2, bool)
+        for i, g in enumerate(groups):
+            for j, h in enumerate(groups):
+                apart[i, j] = i >= j or bool({k // 2 for k in g} & {k // 2 for k in h})
+        pairs = np.argwhere(~apart & (shared > 0))
+        if not len(pairs):
+            break
+        pairs = pairs[np.argsort(-shared[pairs[:, 0], pairs[:, 1]])][:24]
+        cost = [fit(join(A, i, j, (0, 2)), join(b, i, j, (0,)))[1] - now for i, j in pairs]
+        k = int(np.argmin(np.array(cost) / shared[pairs[:, 0], pairs[:, 1]] ** .5))
+        if cost[k] > (.25 * mean) ** 2 and len(groups) <= most + len(empty):
+            break
+        i, j = pairs[k]
+        A, b, shared = join(A, i, j, (0, 2)), join(b, i, j, (0,)), join(shared, i, j, (0, 1))
+        groups[i] += groups.pop(j)
+        now += cost[k]
+    x = fit(A, b)[0]
+    lookup = np.empty(n, int)
+    for i, g in enumerate(groups):
+        lookup[g] = i
+    owner = lookup[owner].reshape(H, W)
+    size = np.bincount(owner.ravel(), area, len(groups))
+    # No net rotation: take away the turn that all plates share.
+    spin = np.zeros((len(groups), 3, 3))
+    for i in range(len(groups)):
+        v = V[owner.ravel() == i]
+        a = area[owner.ravel() == i]
+        spin[i] = np.eye(3) * a.sum() - np.einsum("ij,ik,i->jk", v, v, a)
+    x -= np.linalg.solve(spin.sum(0), np.einsum("ijk,ik->j", spin, x))
+
+    # Who rides on top: the plates that the faults put there, then the ones with more land.
+    votes, off = np.zeros(len(groups)), []
+    for k, (f, (p, t, nr, length)) in enumerate(lines):
+        i, j = lookup[2 * k], lookup[2 * k + 1]
+        if f["type"] == "converge":
+            votes[[i, j]] += np.array([-1, 1]) * length * (1 if f.get("side", 1) >= 0 else -1)
+        v = np.cross(x[j] - x[i], p)
+        got = (v * (t if f["type"] == "transform" else nr)).sum(1).mean()
+        speed = float(np.clip(f.get("speed") or 5, .5, 20))
+        aim = {"converge": -speed, "diverge": speed}.get(f["type"], -speed * (1 if f.get("side", 1) >= 0 else -1))
+        if got * np.sign(aim) < .5 * abs(aim):
+            off.append(k)
+    ground = np.bincount(owner.ravel(), area * (elevation.ravel() > 0), len(groups))
+    lift = np.argsort(np.lexsort((ground, votes)))
+    plates = []
+    for i in np.flatnonzero(size > 0):
+        rate = float(np.linalg.norm(x[i]))
+        k = x[i] / rate if rate > 1e-9 else np.array([0., 0., 1.])
+        plates.append(Plate(len(plates), owner == i, float(np.degrees(np.arcsin(np.clip(k[2], -1, 1)))),
+                            float(np.degrees(np.arctan2(k[1], k[0]))), rate / CM_YR, lift=int(lift[i])))
+    return plates, {"used": len(lines), "idle": idle, "off": len(off)}
+
+
 def _initial_age(V, owner, sea, omega):
     """Guess the age of the sea floor: distance to the nearest spreading boundary / half its rate."""
     H, W = sea.shape
@@ -313,8 +475,10 @@ def _initial_age(V, owner, sea, omega):
     return age
 
 
-def _elevation_of(world):
-    """A whole-globe elevation grid from an elevation array or a geomaker.World."""
+def _elevation_of(world, ground=None):
+    """A whole-globe elevation grid from an elevation array or a geomaker.World.
+
+    ground: heights (m) at the full size of the World. Without it, all land is equally high."""
     if not hasattr(world, "land_hi"):
         e = np.asarray(world, np.float32)
         if e.ndim != 2 or not np.isfinite(e).all():
@@ -329,9 +493,35 @@ def _elevation_of(world):
     lon = (np.arange(W) + .5) * 360 / W - 180
     col = (lon / world.lon_span + .5) * world.W
     inside = ((lat <= lats[0]) & (lat >= lats[-1]))[:, None] & ((col >= 0) & (col < world.W))[None, :]
-    land = world.land_hi[np.ix_(np.clip(row.astype(int), 0, world.H - 1),
-                                np.clip(col.astype(int), 0, world.W - 1))] & inside
-    return np.where(land, LAND, SEA_FLOOR).astype(np.float32)
+    at = np.ix_(np.clip(row.astype(int), 0, world.H - 1), np.clip(col.astype(int), 0, world.W - 1))
+    high = LAND
+    if ground is not None:
+        from geomaker import blur
+        share = np.maximum(blur(world.land_hi.astype(float), max(world.W / 700, .3), world.wrap), .1)
+        high = np.clip(blur(ground * world.land_hi, max(world.W / 700, .3), world.wrap)[at] / share[at], LAND, PEAK)
+    return np.where(world.land_hi[at] & inside, high, SEA_FLOOR).astype(np.float32)
+
+
+def _closing(owner, below, V, omega):
+    """How squarely the plate below runs into the one on top: 1 head-on, 0 sliding past or moving apart."""
+    H, W = owner.shape
+    out = np.zeros(H * W)
+    r = V.reshape(H, W, 3)
+    flat = np.maximum(np.hypot(r[..., 0], r[..., 1]), .05)
+    east = np.stack([-r[..., 1], r[..., 0], np.zeros((H, W))], -1) / flat[..., None]
+    north = np.cross(r, east)
+    for i in np.unique(owner[below >= 0]):
+        at = (owner == i) & (below >= 0)
+        m = _smooth(owner == i, 5)                         # falls off towards the other plate
+        gx, gy = (np.roll(m, 1, 1) - np.roll(m, -1, 1)) / flat, np.zeros((H, W))
+        gy[1:-1] = m[2:] - m[:-2]
+        g = np.stack([gx[at], gy[at]], 1)
+        g /= np.maximum(np.linalg.norm(g, axis=1, keepdims=True), 1e-9)
+        v = np.cross(omega[below[at]] - omega[i], r[at])
+        v /= np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-12)
+        into = -((v * east[at]).sum(1) * g[:, 0] + (v * north[at]).sum(1) * g[:, 1])
+        out[at.ravel()] = np.clip((into - .2) / .3, 0, 1)
+    return out
 
 
 def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
@@ -379,6 +569,8 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
     mean_age = np.array([np.average(first_age[m], weights=area[m]) if (m := have[i] & (start.ravel() <= 0)).any() else 0.
                          for i in range(n)])
     sea_rank = np.argsort(np.argsort(-mean_age, kind="stable"))
+    if all(p.lift is not None for p in plates):            # the faults say who rides on top
+        rank = sea_rank = np.array([p.lift for p in plates])
     native = np.stack([p.mask.ravel() & (start.ravel() > 0) for p in plates])    # land from the start
     bumps = np.stack([_texture(H, W, rng).ravel() for _ in range(2)])     # uneven mountains, island spacing
 
@@ -456,12 +648,15 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
             ocean_trench = (~top_land & sunk_sea).reshape(H, W)
             # Thickening crust floats higher, fast at first, levelling off at the thickest crust.
             # The push fades with distance, and some stretches of a range grow higher than others.
+            # Plates that only slide past each other hardly raise anything.
+            below = np.where(under.any(0), np.where(under, e_all, -np.inf).argmax(0), -1).reshape(H, W)
+            square = _closing(owner, below, V, omega * drag[:, None])
             uneven = .45 + .55 * bumps[0].take(src[top, cells])
             grown = np.zeros(H * W)
             for zone, limit, uplift in ((crash, isostatic_elevation(MAX_CRUST), UPLIFT),
                                         (trench, isostatic_elevation(60), UPLIFT / 4)):
                 if zone.any():
-                    push = np.minimum(1, 2.2 * _smooth(_grow(zone, 1), 3)).ravel() * uneven
+                    push = np.minimum(1, 2.2 * _smooth(_grow(zone & (square.reshape(H, W) > .5), 1), 3)).ravel() * uneven
                     grown = np.maximum(grown, np.maximum(limit * push - e, 0) * (1 - np.exp(-uplift * dt / limit)))
             lift = grown * top_land
             e = e + lift

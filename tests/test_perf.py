@@ -1,7 +1,7 @@
-"""Performance regression tests for geothing's main computation paths.
+"""Performance regression tests for GeoMaker's main computation paths.
 
 Ceilings are intentionally loose (~4-5x the post-optimization timings recorded in
-geothing/bench.py, with a small floor for sub-100ms calls) so loaded PCs or CI
+bench.py, with a small floor for sub-100ms calls) so loaded PCs or CI
 runners do not flake while still catching major slowdowns.
 """
 import sys
@@ -11,24 +11,24 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-GEOTHING_DIR = Path(__file__).resolve().parent.parent
-if str(GEOTHING_DIR) not in sys.path:
-    sys.path.insert(0, str(GEOTHING_DIR))
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import drift  # noqa: E402
-import geomaker as kwb  # noqa: E402
+import geomaker as gm  # noqa: E402
 
 
 def _clear_caches():
     """Clear any module-level LRU caches so timed calls do real work."""
-    for mod in (drift, kwb):
+    for mod in (drift, gm):
         for fn in list(vars(mod).values()):
             if callable(getattr(fn, "cache_clear", None)):
                 fn.cache_clear()
 
 
 def _earth_land_360():
-    land = kwb.rough_earth(width=360)
+    land = gm.rough_earth(width=360)
     assert land.shape == (180, 360)
     return land
 
@@ -90,7 +90,7 @@ def test_perf_drift_frame_to_image():
 
 
 def test_perf_world_simulate():
-    """kwb.World(kwb.rough_earth(width=360), max_cells=120).simulate().
+    """gm.World(gm.rough_earth(width=360), max_cells=120).simulate().
 
     Post-optimization bench.py baseline on 900x450: World() ~20ms + simulate() ~39ms.
     Ceiling: 1.5s.
@@ -98,7 +98,7 @@ def test_perf_world_simulate():
     _clear_caches()
 
     t0 = time.perf_counter()
-    world = kwb.World(kwb.rough_earth(width=360), max_cells=120)
+    world = gm.World(gm.rough_earth(width=360), max_cells=120)
     sim = world.simulate()
     elapsed = time.perf_counter() - t0
 
@@ -114,14 +114,14 @@ def test_perf_world_simulate():
 
 
 def test_perf_label_land_mask():
-    """kwb.label() on a 180x360 land mask (with longitude wrap).
+    """gm.label() on a 180x360 land mask (with longitude wrap).
 
     Ceiling: 0.5s.
     """
     land = _earth_land_360()
 
     t0 = time.perf_counter()
-    labels, count = kwb.label(land, wrap=True)
+    labels, count = gm.label(land, wrap=True)
     elapsed = time.perf_counter() - t0
 
     assert labels.shape == (180, 360)
@@ -130,4 +130,4 @@ def test_perf_label_land_mask():
     assert (labels[land] > 0).all()
     assert (labels[~land] == 0).all()
 
-    assert elapsed < 0.5, f"kwb.label (180x360) took {elapsed:.3f}s (ceiling 0.5s)"
+    assert elapsed < 0.5, f"gm.label (180x360) took {elapsed:.3f}s (ceiling 0.5s)"

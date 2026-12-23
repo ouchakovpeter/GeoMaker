@@ -1,8 +1,8 @@
-"""Timings of geothing's main paths, best of 3 (time.perf_counter).
+"""Timings of GeoMaker's main paths, best of 3 (time.perf_counter).
 
-    python geothing/bench.py                 time every path
-    python geothing/bench.py drift world     only paths whose name contains one of these
-    python geothing/bench.py --profile       top 10 functions by cumulative time, per path
+    python bench.py                 time every path
+    python bench.py drift world     only paths whose name contains one of these
+    python bench.py --profile       top 10 functions by cumulative time, per path
 
 Before and after the speed work (2026-12-22, 24-thread Windows PC, Python 3.13, numpy 2.4).
 The "after" code gives the same results as the "before" code.

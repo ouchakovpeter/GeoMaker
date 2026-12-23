@@ -34,8 +34,7 @@ GeoMaker keeps one terrain, and everything works on it:
 - A **heightmap** you import fills it in. After that it is ordinary terrain, and the picture you imported is no longer used.
 - The **brushes** raise and lower it.
 - The **climates** you paint reshape it when you build: ground is raised, lowered or carved away where a climate needs it.
-- **Rivers** you draw carve valleys into it when you build.
-- **Faults** are a simplified version of it. When you change a fault, the terrain changes with it. When you change the terrain, the faults are traced again.
+- **Faults** raise mountains in it. When you change a fault, only the ground around that fault changes. When you change the terrain, your faults stay as they are, and new mountains get faults of their own.
 - **Export → Heightmap** saves it at any time.
 
 ## Quick start
@@ -69,7 +68,16 @@ The brush stays the same size on screen, so zoom in to paint small details. Poin
 
 **Export.** Choose **Export → Heightmap**. It is a 16-bit PNG in which black is 0 m and white is 9,000 m. If you open it in GeoMaker again, the right height is set for you.
 
-Turning a detailed heightmap into faults simplifies it. Up to 40 faults carry the largest mountains, and small hills are lost once you change a fault or click **Raise mountains**. Undo brings the detailed version back.
+A heightmap keeps its detail when you edit faults: only the ground that a changed fault affects is redrawn. Up to 40 faults carry the largest mountains.
+
+## Seas and lakes
+
+Use **Make sea or lake** under the terrain brushes to turn land into water, and **Make land** for the opposite. Any size works, from a small lake to an inland sea, and you can redraw coasts the same way.
+
+- The climate follows when you build. Large water makes the land around it milder and usually wetter. A lake much smaller than about 1/170 of the map's width shows on the map but does not change the climate.
+- Rivers run into inland seas and lakes and end there. The program does not work out an outflow.
+- Your faults stay. A fault that runs through new water raises islands there only when you change that fault.
+- Separately, the river model finds likely small lakes in hollows of the terrain by itself.
 
 ## Moving land
 
@@ -88,19 +96,6 @@ Every result has a **Rivers** view with likely rivers, lakes, swamps, bogs, mars
 - **Show rivers on every result map** adds them to the other views.
 - Click a river in the list to highlight it, or point at the map to read what is there.
 - Dashed rivers are often dry.
-
-### Draw your own rivers
-
-1. In **Climates → mountains**, click **Draw river**.
-2. Drag a line from the source to the sea, or to another river. Or click a single spot: the river finds its own way down from there.
-3. Click **Build my world** (or **Raise mountains** in fault mode). A valley is carved into the terrain along your line, and the water follows it.
-
-- The result tells you how long each river is, how much water it carries, how deep it had to cut, and whether it would often be dry. The program does not invent water: a river through a desert stays dashed unless rain falls somewhere along it.
-- Two rivers that meet become one. The later one ends where it reaches the earlier one.
-- A line that starts at the sea and ends inland is turned round.
-- Drawn rivers always cut their valley, also with **Elevation first**.
-- **Erase river** removes them, and the next build fills their valleys back in. If you change the terrain with a brush, a fault or **Edit current biomes** after a build, the valleys up to then become ordinary terrain and stay.
-- With drawn rivers, the exported heightmap includes the same lowlands that the river model uses, so the valleys in it lead to the sea.
 
 Rivers follow the terrain downhill, fed by the simulated rain minus evaporation. Hollows fill up until they spill over. In dry places they may never spill, which leaves a salt lake. Wetlands appear on flat, wet ground close to the level of a river.
 
@@ -138,18 +133,12 @@ Each painted region gets one of these results:
 
 **Let me paint impossible places too** turns off the block. Those places are still checked when you build.
 
-### Edit the biomes of a finished world
-
-- **Edit current biomes** copies the climates of the whole map onto your painting. Repaint the parts you want to change and build again: the terrain changes to fit, and stays as it was where nothing needs to change.
-- **Save biomes** (also **Export → Biomes to edit**) saves them as a PNG in flat colours. **Load biomes** opens it again, on this map or another version of it. You can edit the picture in a paint program first: use the same colours, and grey (214, 212, 202) or white for land that the program may decide.
-- Under **Paint with**, choose **Biomes** to paint whole biomes such as desert or taiga instead of single climates. At every spot the program paints the climate of that biome that is easiest to get there.
-
-A saved biome picture holds only the biomes. To keep the terrain and rivers too, use **Save project**.
-
 ### Terrain brushes
 
 | Brush | What it does |
 |---|---|
+| Make sea or lake | Turns land into water |
+| Make land | Turns water into flat land |
 | Raise land | Builds up ridges, spurs and valleys. Hold still or go over a spot again to make it higher, up to **Peak height** |
 | Lower land | Wears the land down. Keep going to reach 0 m, which is sea level |
 | Erase mountains | Flattens the terrain. Climates and marked areas stay |
@@ -157,9 +146,9 @@ A saved biome picture holds only the biomes. To keep the terrain and rivers too,
 | Keep low | Marks land that should stay below about 200 m |
 | Erase areas | Removes the "No mountains" and "Keep low" marks only |
 | Erase climate | Removes painted climates only |
-| Erase all | Removes everything under the brush, drawn rivers included |
+| Erase all | Removes everything under the brush |
 
-**Strength** sets how fast Raise land and Lower land work. Lowering land doesn't turn it into sea.
+**Strength** sets how fast Raise land and Lower land work. Lowering land doesn't turn it into sea: use **Make sea or lake** for that.
 
 ### If they disagree
 
@@ -174,7 +163,7 @@ You can also build with only mountains, or with nothing painted at all, to see t
 
 ## Mode 2: Faults → climates
 
-The program looks at your coastlines and suggests likely faults. If you already have terrain, its own faults are shown instead. Click **Next** for a different suggestion, which replaces the terrain. Coastlines only hint at faults, so treat each one as a possible history and change what you like.
+The program looks at your coastlines and suggests likely faults. If you already have terrain, its own faults are shown instead. Click **Next** for a different suggestion, which replaces your faults and the mountains they made. Coastlines only hint at faults, so treat each one as a possible history and change what you like.
 
 **Edit a fault**
 
@@ -211,20 +200,32 @@ Click **Raise mountains** to see the result.
 
 Switch at the top of the window. The terrain is the same in both.
 
-- **To faults:** if the terrain changed, it is traced as new fault lines, replacing the old ones. Undo brings the old ones back.
-- **In fault mode:** the terrain follows every change to a fault within a second or so. Click **Raise mountains** to see the climates too.
+- **To faults:** your faults are exactly as you left them, whatever you did to the terrain. Mountains that are new get fault lines of their own, added to yours. If you have no faults yet, or imported a heightmap, the whole terrain is traced.
+- **In fault mode:** the terrain follows every change to a fault within a second or so. Ground that the fault does not affect, and everything you made with brushes or climates, stays. Click **Raise mountains** to see the climates too.
+- **Trace all from terrain** replaces all fault lines with new ones that fit the terrain. Undo brings yours back.
+- Erasing a mountain with a brush does not delete its fault. It rises again if you change that fault, so delete the fault too if you want it gone for good.
+- Undo works within one visit to a mode. It does not reach back past work you did in the other mode.
 - **To climates:** the terrain from your faults, including new islands, is already there. **Paint these climates** under a result also puts its climates on your painting.
 
 ## Continental drift
 
 Open a map, then click **Simulate drift** to watch the plates move up to 200 million years forward or backward.
 
+**Your faults decide what happens.** Every active fault is a plate border, and the plates push together, pull apart or slide past there at the speed you set. Your mountains are there from the start.
+
+- Lines that end in the open carry on in the same direction until they meet another plate border, because plates have no loose ends.
+- The speed of a fault is how fast its two plates move against each other, so each plate itself is slower.
+- Faults that are no longer active are left out, unless you have no others.
+- On a sliding fault, the arrows show which way each side moves. **Slide the other way** turns them round.
+- Many faults can ask for motions that rigid plates cannot do all at once. The program finds the best fit, and the panel tells you how many faults did not get theirs.
+- If you have not made any faults, it uses the ones that fault mode would show you: traced from your terrain, or suggested by your coastline. The untouched sample Earth uses real plate data.
+
 - Drag the time slider or press **Play**. Drag the picture sideways to turn the globe.
 - Plates are listed with their speed in cm per year. Point at the map to see which plate is where.
 - Switch to the sea-floor age view to see where new ocean has formed.
 - Click **Climate then** or **Satellite then** to see the climate, or the view from space, at the time shown.
 
-The sample Earth uses real plate data. It is a simplified model: see [Science and sources](#science-and-sources).
+It is a simplified model: see [Science and sources](#science-and-sources).
 
 ## Planet settings
 
@@ -235,7 +236,7 @@ Changing any planet or map setting clears the last result, but keeps your painti
 
 ## Saving
 
-- **Save project** stores the map, painting, faults, drawn rivers and settings in one file. **Load project** opens it again.
+- **Save project** stores the map, painting, faults and settings in one file. **Load project** opens it again.
 - **Export** saves the climate, biome, satellite, terrain, river, rain and temperature maps and a 16-bit heightmap as PNG images, plus a text report.
 
 `Ctrl+Z` (`Cmd+Z` on a Mac) undoes the last change.
@@ -253,7 +254,7 @@ Good to know:
 - Anything beyond the edge of the map counts as ocean, except on maps that wrap around the whole planet.
 - Magic and volcanic heat are not included.
 - River flow figures are rough. On the sample Earth, rivers carried about a third of the water that real ones do, so use them to compare rivers, not as exact values.
-- Going from mountains to faults is close but not exact. In testing, 87-99% of the land kept the same climate, lowest on a small island. Details can shift.
+- Tracing mountains as faults is close but not exact. It does not change the terrain itself, but a traced fault that you then edit is redrawn in the program's own style.
 - "No mountains" and "Keep low" areas also limit mountains in mode 2, unless **Climate first** is on.
 
 ## Problems
@@ -269,9 +270,13 @@ Good to know:
 
 This section explains where the Earth plate data comes from, what equations `drift.py` uses, and what is simplified.
 
+### Plates from your faults
+
+Every place belongs to its nearest fault, on one side or the other, which gives the plate borders. The Euler poles of all plates are then fitted together (least squares) to the direction and speed of every fault, with no net rotation overall. Neighbouring plates that can move as one without disturbing a fault are joined. Where plates overlap, the one your fault puts on top stays on top.
+
 ### Plate motion and boundary data
 
-When you simulate Earth (using the built-in Earth map or `make_plates(elevation, earth=True)`), the 14 major plates and their present-day rotation rates come from `data/earth_plates.json`:
+When you simulate the untouched sample Earth (or call `make_plates(elevation, earth=True)`), the 14 major plates and their present-day rotation rates come from `data/earth_plates.json`:
 
 - **Euler poles and reference frame:** Taken from **NNR-MORVEL56** (Table 1 of Argus, Gordon, and DeMets, 2011, *Geochem. Geophys. Geosyst.*, 12, Q11001, doi:10.1029/2011GC003751). The reference frame is **no-net-rotation (NNR)**, meaning the global average rotation of all plates together is zero, with anticlockwise rotation seen from above the pole treated as positive. The Africa plate uses the paper's Nubia plate.
 - **Plate boundary outlines:** Hand-simplified polygons based on **Bird (2003) PB2002** (doi:10.1029/2001GC000252). Each boundary uses only a small number of vertices, and smaller microplates (such as Somalia, Sunda, Amur, Okhotsk, and Scotia) are merged into their neighboring major plates.
@@ -312,8 +317,7 @@ This is a fast, worldbuilding-grade model rather than a research geodynamics sim
 - **Filling hollows** uses the priority-flood method (Barnes, Lehman and Mulla, 2014, *Computers & Geosciences*, 62, 117-127).
 - **Flow** goes from each cell to its steepest lower neighbour. Rivers lose some water while crossing dry land.
 - **Wetlands** are scored from slope, height above the nearest river, and rain compared with evaporation. The wettest few percent of land are shown.
-- **Drawn rivers** are carved with a bed that never rises on its way down. Where a line stops inland, the rest is the shortest way to water that climbs as little as possible. Valleys are about as wide as a cell of the river grid (420 across), and are too narrow to change the simulated climate.
-- **Not included:** groundwater, glaciers, dams, and natural rivers carving their own valleys.
+- **Not included:** groundwater, glaciers, dams, and rivers carving their own valleys.
 
 ## Running tests
 

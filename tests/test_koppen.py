@@ -4,11 +4,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-GEOTHING_DIR = Path(__file__).resolve().parent.parent
-if str(GEOTHING_DIR) not in sys.path:
-    sys.path.insert(0, str(GEOTHING_DIR))
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-import geomaker as kwb
+import geomaker as gm
 
 
 # ---------------------------------------------------------------------------
@@ -61,10 +61,10 @@ def test_koppen_five_main_groups():
     P = np.array([c[2] for c in cases], dtype=float).T  # shape (12, 6)
     north = np.array([c[3] for c in cases], dtype=bool)
 
-    got = kwb.koppen(T, P, north)
+    got = gm.koppen(T, P, north)
     assert got.shape == (len(cases),)
     for i, (code, _, _, _) in enumerate(cases):
-        assert kwb.CODES[got[i]] == code
+        assert gm.CODES[got[i]] == code
 
 
 def test_koppen_southern_hemisphere_dry_summer():
@@ -72,8 +72,8 @@ def test_koppen_southern_hemisphere_dry_summer():
     # Jan-Mar and Oct-Dec are warm & dry in the southern hemisphere
     T_south = np.array([26, 25, 22, 18, 14, 11, 10, 11, 14, 18, 22, 25], dtype=float)[:, None]
     P_south = np.array([10, 10, 20, 60, 100, 130, 140, 120, 80, 40, 20, 10], dtype=float)[:, None]
-    got = kwb.koppen(T_south, P_south, np.array([False]))
-    assert kwb.CODES[got[0]] == "Csa"
+    got = gm.koppen(T_south, P_south, np.array([False]))
+    assert gm.CODES[got[0]] == "Csa"
 
 
 # ---------------------------------------------------------------------------
@@ -82,13 +82,13 @@ def test_koppen_southern_hemisphere_dry_summer():
 
 def test_blur_preserves_constant_and_smooths_spike():
     const = np.full((10, 12), 7.5)
-    out_const = kwb.blur(const, sigma=1.5)
+    out_const = gm.blur(const, sigma=1.5)
     assert out_const.shape == const.shape
     assert np.allclose(out_const, 7.5)
 
     spike = np.zeros((11, 11))
     spike[5, 5] = 100.0
-    blurred = kwb.blur(spike, sigma=1.2)
+    blurred = gm.blur(spike, sigma=1.2)
     assert blurred.shape == spike.shape
     assert blurred[5, 5] < 100.0
     assert blurred[5, 5] > blurred[5, 6] > 0.0
@@ -104,13 +104,13 @@ def test_label_without_and_with_wrap():
     mask[3, 2] = True
     mask[4, 3] = True
 
-    lab_no_wrap, n_no_wrap = kwb.label(mask, wrap=False)
+    lab_no_wrap, n_no_wrap = gm.label(mask, wrap=False)
     assert n_no_wrap == 3
     assert lab_no_wrap[1, 0] != lab_no_wrap[1, 5]
     assert lab_no_wrap[3, 2] == lab_no_wrap[4, 3] > 0
     assert (lab_no_wrap[~mask] == 0).all()
 
-    lab_wrap, n_wrap = kwb.label(mask, wrap=True)
+    lab_wrap, n_wrap = gm.label(mask, wrap=True)
     assert n_wrap == 2
     assert lab_wrap[1, 0] == lab_wrap[1, 5] > 0
     assert lab_wrap[3, 2] == lab_wrap[4, 3] > 0
@@ -120,21 +120,21 @@ def test_shift_wrap_and_fill():
     a = np.arange(12).reshape(3, 4)
 
     # Shift right-neighbour (dx=1) without wrap: last column filled
-    s_nowrap = kwb.shift(a, dy=0, dx=1, wrap=False, fill=-1)
+    s_nowrap = gm.shift(a, dy=0, dx=1, wrap=False, fill=-1)
     assert np.array_equal(s_nowrap[:, :-1], a[:, 1:])
     assert np.all(s_nowrap[:, -1] == -1)
 
     # Shift right-neighbour (dx=1) with wrap: last column wraps to column 0
-    s_wrap = kwb.shift(a, dy=0, dx=1, wrap=True, fill=-1)
+    s_wrap = gm.shift(a, dy=0, dx=1, wrap=True, fill=-1)
     assert np.array_equal(s_wrap[:, :-1], a[:, 1:])
     assert np.array_equal(s_wrap[:, -1], a[:, 0])
 
     # Vertical shift always fills top/bottom regardless of wrap
-    s_down = kwb.shift(a, dy=1, dx=0, wrap=True, fill=-9)
+    s_down = gm.shift(a, dy=1, dx=0, wrap=True, fill=-9)
     assert np.array_equal(s_down[:-1, :], a[1:, :])
     assert np.all(s_down[-1, :] == -9)
 
-    s_up = kwb.shift(a, dy=-1, dx=0, wrap=True, fill=-9)
+    s_up = gm.shift(a, dy=-1, dx=0, wrap=True, fill=-9)
     assert np.array_equal(s_up[1:, :], a[:-1, :])
     assert np.all(s_up[0, :] == -9)
 
@@ -144,12 +144,12 @@ def test_shift_wrap_and_fill():
 # ---------------------------------------------------------------------------
 
 def test_rough_earth_and_world_init():
-    land = kwb.rough_earth(width=180)
+    land = gm.rough_earth(width=180)
     assert land.dtype == bool
     assert land.shape == (90, 180)
     assert land.any() and (~land).any()
 
-    world = kwb.World(land, top=90.0, bottom=-90.0, projection="equirectangular", max_cells=60)
+    world = gm.World(land, top=90.0, bottom=-90.0, projection="equirectangular", max_cells=60)
     assert world.wrap is True
     assert world.H == 90 and world.W == 180
     assert world.h <= 60 and world.w <= 60
@@ -163,15 +163,15 @@ def test_rough_earth_and_world_init():
     assert sim["K"].shape == (world.h, world.w)
     assert np.all(sim["P"] >= 0)
     assert np.all(sim["K"][~world.land] == -1)
-    assert np.all((sim["K"][world.land] >= 0) & (sim["K"][world.land] < len(kwb.CLASSES)))
+    assert np.all((sim["K"][world.land] >= 0) & (sim["K"][world.land] < len(gm.CLASSES)))
 
 
 def test_world_invalid_settings():
-    land = kwb.rough_earth(width=120)
+    land = gm.rough_earth(width=120)
     with pytest.raises(ValueError):
-        kwb.World(land, top=-10, bottom=10)
+        gm.World(land, top=-10, bottom=10)
     with pytest.raises(ValueError):
-        kwb.World(land, top=89, bottom=-89, projection="mercator")
+        gm.World(land, top=89, bottom=-89, projection="mercator")
 
 
 # ---------------------------------------------------------------------------
@@ -179,10 +179,10 @@ def test_world_invalid_settings():
 # ---------------------------------------------------------------------------
 
 def test_suggest_plates_and_tectonics_invariants():
-    land = kwb.rough_earth(width=180)
-    world = kwb.World(land, top=90.0, bottom=-90.0, projection="equirectangular", max_cells=60)
+    land = gm.rough_earth(width=180)
+    world = gm.World(land, top=90.0, bottom=-90.0, projection="equirectangular", max_cells=60)
 
-    faults = kwb.suggest_plates(world, seed=0)
+    faults = gm.suggest_plates(world, seed=0)
     assert isinstance(faults, list)
     assert len(faults) > 0
 
@@ -191,12 +191,12 @@ def test_suggest_plates_and_tectonics_invariants():
         assert f["type"] in valid_types
         assert f["side"] in (-1, 1)
         assert f["speed"] > 0
-        assert f["age"] in kwb.AGES
+        assert f["age"] in gm.AGES
         assert len(f["pts"]) >= 2
         for pt in f["pts"]:
             assert "x" in pt and "y" in pt
 
-    res = kwb.Tectonics(world).run(faults, islands=True, seed=1)
+    res = gm.Tectonics(world).run(faults, islands=True, seed=1)
     assert set(res.keys()) >= {"land", "new", "elev", "sea", "info"}
     assert res["land"].shape == land.shape
     assert res["new"].shape == land.shape

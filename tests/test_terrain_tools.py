@@ -9,7 +9,7 @@ import pytest
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import geomaker as kwb
+import geomaker as gm
 
 H, W = 105, 210
 Y, X = np.mgrid[:H, :W]
@@ -25,7 +25,7 @@ def picture(a):
 
 
 def app(**world):
-    a = kwb.App()
+    a = gm.App()
     a.load({"land": b64(LAND.astype(np.uint8)), "w": W, "h": H})
     a.make_world(dict(PLANET, **world))
     return a
@@ -34,7 +34,7 @@ def app(**world):
 def wish(*spots):
     p = np.full((H, W), 255, np.uint8)
     for code, y, x, r in spots:
-        p[((Y - y) ** 2 + (X - x) ** 2 < r * r) & LAND] = kwb.IDX[code]
+        p[((Y - y) ** 2 + (X - x) ** 2 < r * r) & LAND] = gm.IDX[code]
     return {"paint": b64(p)}
 
 
@@ -136,7 +136,7 @@ def test_faults_traced_from_a_world_rebuild_it():
 
 def test_flat_land_has_no_faults():
     w = app().world
-    assert kwb.faults_from_terrain(w, np.zeros((w.h, w.w)), np.zeros((w.h, w.w))) == []
+    assert gm.faults_from_terrain(w, np.zeros((w.h, w.w)), np.zeros((w.h, w.w))) == []
 
 
 def test_kept_terrain_is_exact_until_it_is_erased():
@@ -195,20 +195,69 @@ def test_exported_heightmap_opens_again_at_the_same_height():
 def test_turning_the_globe_does_not_change_the_climate(projection, top):
     k = []
     for turn in (0, 30 * W // 210 * 3):
-        w = kwb.World(np.roll(LAND, turn, 1), top, -top, projection, wrap=True)
+        w = gm.World(np.roll(LAND, turn, 1), top, -top, projection, wrap=True)
         assert w.wrap and w.lon_span == 360
         k.append(np.roll(w.simulate()["K"], -turn * w.w // W, 1))
     assert (k[0] == k[1]).mean() > .97
 
 
 def test_pictures_match_at_the_seam():
-    n = kwb.noise(100, 200, 12, 5)
+    n = gm.noise(100, 200, 12, 5)
     assert np.abs(n[:, 0] - n[:, -1]).mean() < 1.5 * np.abs(np.diff(n, axis=1)).mean()
-    w = kwb.World(np.roll(LAND, 105, 1), 90, -90, wrap=True)      # land across the edge
+    w = gm.World(np.roll(LAND, 105, 1), 90, -90, wrap=True)      # land across the edge
     sim = w.simulate()
-    for e in (kwb.heights(w, sim), np.asarray(kwb.satellite(w, sim, kwb.heights(w, sim))).mean(2)):
+    for e in (gm.heights(w, sim), np.asarray(gm.satellite(w, sim, gm.heights(w, sim))).mean(2)):
         assert np.abs(e[:, 0] - e[:, -1]).mean() < 2 * np.abs(np.diff(e, axis=1)).mean() + 1
 
 
 def test_part_of_a_planet_does_not_wrap():
-    assert not kwb.World(LAND, 60, 0, wrap=False).wrap
+    assert not gm.World(LAND, 60, 0, wrap=False).wrap
+
+
+# -- faults stay when the terrain changes --------------------------------------------
+def heap(x, y, top=3000):
+    return top * np.clip(1.4 - np.hypot(X - x, Y - y) / 9, 0, 1) * LAND
+
+
+def u16(a):
+    return b64(np.asarray(a).astype("<u2"))
+
+
+def test_only_new_mountains_get_faults():
+    a, old = app(), heap(75, 50)
+    ask = lambda now: a.trace({"land": b64(LAND.astype(np.uint8)), "old": u16(old), "terrain": u16(now)})["faults"]
+    assert ask(old) == []
+    assert ask(old * 1.15) == [] and ask(old * .5) == []                # taller or lower is not new
+    new = ask(np.maximum(old, heap(135, 50)))
+    assert new and all(.55 < q["x"] < .75 for f in new for q in f["pts"])
+    assert len(ask(np.maximum(old, heap(135, 50)) * 0 + heap(135, 50))) == len(new)
+
+
+def test_fault_climates_use_the_terrain_of_the_page():
+    a = app()
+    f = {"type": "converge", "side": 1, "speed": 6, "age": "active", "pts": [{"x": .4, "y": y, "hx": None, "hy": None} for y in (.3, .7)]}
+    plain = a.tectonics({"faults": [f]})
+    g = np.frombuffer(base64.b64decode(plain["terrain"]), "<u2").reshape(H, W)
+    ground = {"land": plain["land"], "terrain": plain["terrain"], "kept": {"high": plain["grid"]["high"], "ridge": plain["grid"]["ridge"], "m0": plain["terrain"]}}
+    assert a.tectonics({"faults": [f], "ground": ground})["final"] == plain["final"]
+    hand = np.maximum(g, heap(140, 50, 5000)).astype("<u2")
+    both = a.tectonics({"faults": [f], "ground": dict(ground, terrain=b64(hand))})
+    assert both["terrain"] == b64(hand) and both["final"] != plain["final"]
+
+
+# -- inland seas and lakes -------------------------------------------------------------
+def test_inland_sea_makes_its_surroundings_milder_and_takes_rivers():
+    yy, xx = np.mgrid[:180, :360]
+    land = (np.abs(xx - 180) < 75) & (np.abs(yy - 45) < 32)
+    sea = land & ~(np.hypot((xx - 180) / 24, (yy - 45) / 12) < 1)
+    ring = sea & (np.hypot((xx - 180) / 32, (yy - 45) / 18) < 1)
+    span = {}
+    for name, m in (("dry", land), ("sea", sea)):
+        w = gm.World(m, 90, -90, wrap=True)
+        sim = w.simulate()
+        cells = np.unique(w.flat_hi[ring])
+        cells = cells[w.land.ravel()[cells]]
+        span[name] = np.ptp(sim["T"], 0).ravel()[cells].mean(), sim["P"].sum(0).ravel()[cells].mean()
+    assert span["sea"][0] < span["dry"][0] - 3 and span["sea"][1] > span["dry"][1]
+    ends = {r["end"] for r in gm.waters(w, sim, np.zeros(sea.shape), True)[0]["rivers"]}
+    assert {"sea", "lake"} <= ends

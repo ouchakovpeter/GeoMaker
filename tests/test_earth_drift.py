@@ -5,15 +5,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-GEOTHING_DIR = Path(__file__).resolve().parent.parent
-if str(GEOTHING_DIR) not in sys.path:
-    sys.path.insert(0, str(GEOTHING_DIR))
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import drift
-import geomaker as kwb
+import geomaker as gm
 
 
-EARTH_DATA_PATH = GEOTHING_DIR / "data" / "earth_plates.json"
+EARTH_DATA_PATH = ROOT / "data" / "earth_plates.json"
 
 MAJOR_EARTH_PLATES = {
     "Antarctica",
@@ -58,7 +58,7 @@ def _earth_elevation_grid(H=90, W=180):
     from PIL import Image
 
     land = np.asarray(
-        Image.fromarray(kwb.rough_earth(360)).resize((W, H), Image.Resampling.NEAREST)
+        Image.fromarray(gm.rough_earth(360)).resize((W, H), Image.Resampling.NEAREST)
     )
     return np.where(land, drift.LAND, drift.SEA_FLOOR).astype(np.float32)
 
