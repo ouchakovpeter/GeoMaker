@@ -24,7 +24,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 from PIL.PngImagePlugin import PngInfo
 from drift import POOL
-from rivers import KINDS, water_map
+from rivers import KINDS, fill_hollows, make_rivers, water_map
 
 # ===========================================================================
 # 1. KÖPPEN CLASSES
@@ -1387,10 +1387,73 @@ def over_relief(world, relief, sim, high0, ridge0):
     return np.where(world.land_hi, np.clip(np.maximum(relief * keep, added), 0, 8800), 0)
 
 
-def waters(world, sim, elev, plains):
+def with_rivers(world, raised, full, courses, zones=None, over=None):
+    """Complete ground, lowlands included, with a valley carved for every drawn river. Also the routes for `waters`."""
+    e = raised
+    if not full:           # the same lowlands that the river model uses, so that all other rivers stay where they were
+        e = np.where(world.land_hi, np.clip(np.maximum(raised, 0) + fill_hollows(lowlands(world), world.land_hi, world.wrap), 5, 8800), 0)
+        e = hold_down(world, e, zones, over)
+    return make_rivers(e, world.land_hi, courses, world.dx, world.dy, world.w, world.wrap, noise(world.H, world.W, 60, 61, 3))
+
+
+def describe_rivers(routes, made):
+    """What became of every drawn river, in words."""
+    out = []
+    for r, m in zip(routes, made):
+        if r is None:
+            out.append({"ok": False, "title": "No river", "text": ["This line is in the sea or runs entirely along another drawn river, so there was nothing to make."]})
+            continue
+        q = m["q"]
+        n = int(float(f"{q:.2g}")) if q >= 10 else round(q, 1)
+        end = "joins another river you drew" if r["join"] >= 0 else "reaches the sea"
+        text = [f"Runs {m['km']:,} km and {end}. Carries roughly {n:,} m³ of water a second."]
+        if m["ice"] > .5:
+            text = [f"Its valley runs {m['km']:,} km and {end}, but it is too cold here for water to flow."]
+        elif m["dry"] > .2 and q > 50:
+            text.append(("Almost all" if m["dry"] > .9 else f"About {m['dry']:.0%}") + " of it crosses dry land, where it may often be dry.")
+        elif m["dry"] > .5 or q <= .2:
+            text.append("Too little rain falls around it to keep it full, so it would often be dry. More rain upstream would help: try a wetter climate or higher ground near its source.")
+        if r["cut"] > 150:
+            text.append(f"Cuts a valley up to {int(round(r['cut'], -1)):,} m deep through higher ground.")
+        if len(r["cells"]) > r["drawn"] + 2:
+            text.append("Your line stopped inland, so the river found its own way down from there.")
+        out.append({"ok": True, "title": "River", "text": text})
+    return out
+
+
+def read_colours(im, land):
+    """Climates from a picture in the exact colours of CLASSES, as saved by the page and perhaps edited since.
+
+    Returns one class per pixel (255 = not painted) and the share of the land whose colour was recognised."""
+    H, W = land.shape
+    rgb = np.asarray(im.convert("RGBA").resize((W, H), Image.Resampling.NEAREST)).astype(np.int16)
+    codes, flat = np.full(H * W, 255, np.uint8), rgb.reshape(-1, 4)
+    key = (flat[:, 0].astype(np.int64) << 24) | (flat[:, 1].astype(np.int64) << 16) | (flat[:, 2].astype(np.int64) << 8) | flat[:, 3]
+    seen, back = np.unique(key, return_inverse=True)
+    tones = np.stack([seen >> 24, seen >> 16 & 255, seen >> 8 & 255], 1)
+    blank = np.array([(214, 212, 202), (255, 255, 255), (0, 0, 0)])        # left open on purpose
+    table = np.concatenate([COLOURS.astype(int), blank])
+    pick, off = np.zeros(len(seen), int), np.zeros(len(seen), int)
+    for i in range(0, len(seen), 20000):
+        d = np.abs(tones[i:i + 20000, None] - table[None]).max(2)
+        pick[i:i + 20000], off[i:i + 20000] = d.argmin(1), d.min(1)
+    # -1: a colour that belongs to no climate, such as a softened border. It takes over what lies next to it.
+    val = np.where((seen & 255) < 128, 255, np.where(off > 8, -1, np.where(pick < len(CLASSES), pick, 255)))
+    k = np.where(land, val[back.ravel()].reshape(H, W), -1)
+    good = float((k[land] >= 0).mean())
+    for _ in range(12):
+        if not (k[land] < 0).any():
+            break
+        for dy, dx in NB8:
+            k = np.where(k < 0, shift(k, dy, dx, False, -1), k)
+    codes = np.where(land & (k >= 0), k, 255).astype(np.uint8)
+    return codes, good
+
+
+def waters(world, sim, elev, plains, routes=()):
     """Likely rivers, lakes and wetlands, ready for the page."""
     out = water_map(elev, world.land_hi, sim["P"].sum(0) * world.land, sim["T"].mean(0), world.dx, world.dy, world.wrap,
-                    lowlands(world) if plains else None)
+                    lowlands(world) if plains else None, routes=routes)
     k = out["kinds"]
     h, w = k.shape
     W, H = world.W, world.H
@@ -1400,7 +1463,7 @@ def waters(world, sim, elev, plains):
     land = max(int(world.land_hi.sum()), 1)
     names = [{"id": i, "name": n, "share": round(100 * float((big == i).sum()) / land, 1)} for i, n in KINDS.items() if (big == i).any()]
     return {"rivers": out["rivers"], "levels": [round(v, 3) for v in out["levels"]], "kinds": b64(big.astype(np.uint8).tobytes()),
-            "names": names}, {"rivers": out["rivers"], "levels": out["levels"], "map": big}
+            "names": names, "made": describe_rivers(routes, out["made"])}, {"rivers": out["rivers"], "levels": out["levels"], "map": big}
 
 
 def with_plains(world, raised):
@@ -1644,8 +1707,8 @@ def hold_down(world, e, zones, over=None):
     return e
 
 
-def draw_all(world, res, paint, zones=None, smooth=False, elev=None):
-    """Pictures for the climate-first mode."""
+def draw_all(world, res, paint, zones=None, smooth=False, elev=None, done=False):
+    """Pictures for the climate-first mode. done: elev already respects the marked areas."""
     k = natural_look(world, np.where(world.land, res["sim"]["K"], -1))
     st, fin = res["status"].ravel()[world.flat_hi], res["target"].ravel()[world.flat_hi]
     if smooth:       # painting taken over from a finished world: redraw its borders softly
@@ -1653,7 +1716,7 @@ def draw_all(world, res, paint, zones=None, smooth=False, elev=None):
     else:
         k = np.where((st == 1) & (paint < len(CLASSES)) & (paint == fin), paint.astype(int), k)
     over = res.get("over")
-    e = hold_down(world, heights(world, res["sim"]) if elev is None else elev, zones, over)
+    e = elev if done else hold_down(world, heights(world, res["sim"]) if elev is None else elev, zones, over)
     out = None if zones is None else (zones > 0) & ~over.ravel()[world.flat_hi]
     return draw_maps(world, res["sim"], k, e, keep_out=out), k
 
@@ -2877,6 +2940,32 @@ class App:
         z = unpack(q["zones"], *self.land.shape)
         return z if z.any() else None
 
+    @staticmethod
+    def read_courses(q):
+        """The rivers drawn on the page: lists of (x, y) map fractions from source to mouth."""
+        out = []
+        for c in (q.get("rivers") or [])[:80]:
+            pts = np.array(c, float).reshape(-1, 2)[:1000]
+            if not len(pts) or not np.isfinite(pts).all() or np.abs(pts).max() > 5:
+                raise ValueError("One of the drawn rivers could not be read. Remove it and draw it again.")
+            out.append([(float(x), float(np.clip(y, 0, .999999))) for x, y in pts])
+        return out
+
+    def biomes(self, q):
+        """Read a biome picture that this program saved, also after someone edited it in a paint program."""
+        self.need_map()
+        try:
+            im = Image.open(io.BytesIO(base64.b64decode(q["image"])))
+            im.load()
+        except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+            raise ValueError("That file is not a picture I can read. Use the PNG from Export → Biomes to edit.") from None
+        land = self.read_land(q)
+        paint, good = read_colours(im, land)
+        if good < .5 or not (paint < 255).any():
+            raise ValueError("I don't recognise the colours in this picture. Use a PNG from Export → Biomes to edit, and paint only with the colours in it or in the list of climates.")
+        H, W = land.shape
+        return {"paint": b64(paint.tobytes()), "stretched": bool(abs(im.width / im.height / (W / H) - 1) > .03), "good": round(good, 3)}
+
     def suggest(self, q):
         self.need_world()
         return self.recall(self.memo, ("suggest", json.dumps(q, sort_keys=True)), lambda: self._suggest(q), 8)
@@ -2947,7 +3036,11 @@ class App:
         sim, flat = n.simulate(high, ridge, cur), n.simulate()
         self.step = "Drawing the maps"
         W, H = n.W, n.H
-        elev = with_plains(n, r["elev"])
+        courses, ground, routes = self.read_courses(q), r["elev"], ()
+        if courses:
+            self.step = "Carving valleys for your rivers"
+            ground, routes = with_rivers(n, ground, False, courses, self.read_zones(q))
+        elev = ground if courses else with_plains(n, ground)
         k = natural_look(n, np.where(n.land, sim["K"], -1))
         imgs, h16, top = draw_maps(n, sim, k, elev, r["sea"])
         cells = (n.dx * n.dy)[:, None] * n.land
@@ -2958,12 +3051,12 @@ class App:
                  for i in np.argsort(-share) if share[i] > .001]
         kept = [i for i, f in enumerate(q["faults"][:200]) if f["type"] in ("converge", "diverge", "transform") and len(f["pts"]) > 1]
         self.step = "Following the water downhill"
-        water, flows = waters(n, sim, r["elev"], True)
+        water, flows = waters(n, sim, ground, not courses, routes)
         return {"water": water, "scene": self.remember(n, sim, elev, flows),
                 "land": b64(n.land_hi.astype(np.uint8).tobytes()), "images": dict(zip(imgs, POOL.map(png, imgs.values()))),
                 "height16": height_png(h16), "top": round(top), "grid": self.grid(sim), "final": b64(sim["K"].astype("<i2").tobytes()),
                 "classes": b64(np.where(n.land_hi, np.maximum(filled(n, np.where(n.land, sim["K"], -1)).ravel()[n.flat_hi], 0), 255).astype(np.uint8).tobytes()),
-                "terrain": self.pack_ground(r["elev"]),
+                "terrain": self.pack_ground(ground), "full": bool(courses),
                 "islands": label(terrain_new(r["new"]), n.wrap)[1], "world": world,
                 "report": [dict(self.describe_fault(faults[j], r["info"][j], n, sim, flat, elev), index=i) for j, i in enumerate(kept)]}
 
@@ -3142,17 +3235,25 @@ class App:
         self.step = "Drawing the maps"
         relief, sim, full = self.solver.relief, res["sim"], self.solver.full
         made = heights(w, sim, False) if relief is None else over_relief(w, relief, sim, *self.solver.painted[:2])
-        (imgs, h16, top), _ = draw_all(w, res, paint, self.solver.zones, bool(q.get("smooth")), made if full else with_plains(w, made))
-        self.step = "Following the water downhill"
-        made = hold_down(w, made, self.solver.zones, res["over"])
+        courses, routes, zones = self.read_courses(q), (), self.solver.zones
+        shape = made if full else with_plains(w, made)
+        made = hold_down(w, made, zones, res["over"])
         if full:
             made = np.where(w.land_hi, np.maximum(made, 5), 0)
-        water, flows = waters(w, sim, made, not full)
+        if courses:
+            self.step = "Carving valleys for your rivers"
+            made, routes = with_rivers(w, made, full, courses, zones, res["over"])
+            shape, full = made, True
+            self.step = "Drawing the maps"
+        (imgs, h16, top), _ = draw_all(w, res, paint, zones, bool(q.get("smooth")), shape, bool(courses))
+        self.step = "Following the water downhill"
+        water, flows = waters(w, sim, made, not full, routes)
         self.step = "Tracing the mountains as fault lines"
         shown = np.asarray(h16).astype(float) / 65535 * 9000
         return {"water": water, "scene": self.remember(w, sim, shown, flows), "faults": main_faults(faults_from_terrain(w, *one_body(w, sim["high"], sim["ridge"], self.solver.brushed)), w), "lowered": res["lowered"],
                 "currents": b64(np.round(sim["cur"] * 100).astype("<i2").tobytes()) if sim["cur"].any() else None,
-                "terrain": self.pack_ground(shown if full else np.where(made > 30, made, 0)),
+                "terrain": self.pack_ground(shown if full else np.where(made > 30, made, 0)), "full": full,
+                "classes": b64(np.where(w.land_hi, np.maximum(filled(w, np.where(w.land, res["final"], -1)).ravel()[w.flat_hi], 0), 255).astype(np.uint8).tobytes()),
                 "report": res["report"], "images": dict(zip(imgs, POOL.map(png, imgs.values()))), "height16": height_png(h16),
                 "top": round(top), "grid": self.grid(res["sim"]),
                 "final": b64(res["final"].astype("<i2").tobytes()), "status": b64(res["status"].tobytes())}
@@ -3235,14 +3336,18 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 <button id="open">Open map</button><button id="addH" disabled title="Start from the terrain in a black and white heightmap">Add heightmap</button><button id="earth">Sample Earth</button><button id="swap" disabled title="Use this if your land is black and your sea is white">Swap land/sea</button>
 <span class="gap"></span>
 <button id="saveP" disabled>Save project</button><button id="loadP">Load project</button>
-<select id="exp" disabled aria-label="Export"><option value="">Export…</option><option value="height">Heightmap, 16-bit (PNG)</option><option value="climate">Climate map (PNG)</option><option value="biomes">Biome map (PNG)</option><option value="sat">Satellite picture (PNG)</option><option value="terrain">Terrain map (PNG)</option><option value="water">River map (PNG)</option><option value="rain">Rain map (PNG)</option><option value="temp">Temperature map (PNG)</option><option value="report">Report (TXT)</option></select>
+<select id="exp" disabled aria-label="Export"><option value="">Export…</option><option value="height">Heightmap, 16-bit (PNG)</option><option value="climate">Climate map (PNG)</option><option value="biomes">Biome map (PNG)</option><option value="edit">Biomes to edit (PNG)</option><option value="sat">Satellite picture (PNG)</option><option value="terrain">Terrain map (PNG)</option><option value="water">River map (PNG)</option><option value="rain">Rain map (PNG)</option><option value="temp">Temperature map (PNG)</option><option value="report">Report (TXT)</option></select>
 <button id="solve" class="main" disabled>Build my world</button>
-<input type="file" id="fMap" accept="image/*" hidden><input type="file" id="fH" accept="image/*,.tif,.tiff" hidden><input type="file" id="fPro" accept=".json" hidden></header>
+<input type="file" id="fMap" accept="image/*" hidden><input type="file" id="fH" accept="image/*,.tif,.tiff" hidden><input type="file" id="fBio" accept="image/png,image/*" hidden><input type="file" id="fPro" accept=".json" hidden></header>
 <aside id="left"><div id="paintPane"><h2>If they disagree</h2>
 <div class="tools" role="group" aria-label="Priority"><button data-pri="climate">Climate first</button><button data-pri="elevation">Elevation first</button></div>
 <p class="mut" id="priT"></p>
 <h2>Climate brushes</h2>
 <div class="tools"><button data-tool="paint">Climate</button><button data-tool="unpaint">Erase climate</button></div>
+<div class="tools"><button id="bEdit" disabled title="Put the climates of the whole map on your painting, so that you can repaint parts of them">Edit current biomes</button></div>
+<div class="tools"><button id="bSave" disabled title="Save the biomes as a picture that you can edit and open again">Save biomes</button><button id="bLoad" disabled title="Open a saved biome picture on this map">Load biomes</button></div>
+<h2>Rivers</h2>
+<div class="tools"><button data-tool="river">Draw river</button><button data-tool="unriver">Erase river</button></div>
 <h2>Terrain brushes</h2>
 <div class="tgrid"><button data-tool="mount">Raise land</button><button data-tool="lower">Lower land</button>
 <button data-tool="unmount">Erase mountains</button><button data-tool="avoid"><i style="background:#e8b04a"></i>No mountains</button>
@@ -3255,7 +3360,9 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 <div class="tools"><button id="undo" disabled>Undo</button><button id="clear" disabled>Clear all</button></div>
 <p class="mut">Scroll to zoom. Right-drag, or hold Space and drag, to move around.</p>
 <label class="mut"><input type="checkbox" id="free"> Let me paint impossible places too (they will be refused when building)</label>
-<h2>Climates</h2><div id="list"></div></div>
+<h2>Paint with</h2><div class="tools" role="group" aria-label="Paint with"><button data-pal="c">Climates</button><button data-pal="b">Biomes</button></div>
+<p class="mut" id="palT" hidden>A biome covers several climates. At every spot the program paints the one that is easiest to get there.</p>
+<div id="list"></div><div id="blist" hidden></div></div>
 <div id="faultPane" hidden><h2>Fault lines</h2><p class="mut">The terrain follows these lines. Changing a line changes the heightmap.</p>
 <div class="tools"><button data-ft="edit" class="on2">Edit</button><button data-ft="draw">Draw new</button></div>
 <div id="drawPane" hidden><p class="mut">Which way do the plates move?</p><div class="kind" id="drawKind"></div>
@@ -3326,9 +3433,10 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 <h2>Result</h2><div id="report"><p class="mut">Paint some climates, then press “Build my world”.</p></div></aside>
 <script>
 const MONTHS=["January","February","March","April","May","June","July","August","September","October","November","December"];
-const C=/*CLASSES*/, B=/*BIOMES*/, $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+const C=/*CLASSES*/, B=/*BIOMES*/, BO=/*BIOMEOF*/, $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 let mode="paint",tect=null,faults=[],fUndo=[],fEdited=false,synced=false,fCur=null,fland=null,fSel=-1,pSel=-1,fTool="edit",drawKind="converge",draft=null,drag=null,seed=0,isEarth=false;
 let zone,priority="climate",stale=false,built=null,traceDue=false,handed=false,full=false,base=null,himp=null,wet=null,veil=null,wSel=-1;
+let rivers=[],rDraft=null,bsel=-1,bioOf=null,pal="c";
 let W=0,H=0,land,paint,mount,world=null,result=null,view="paint",tool="paint",sel=0,undo=[],scale=1,imgs={},mark=null,mouse=null,busy=0,dirty=false;
 const map=$("#map"),over=$("#over"),mc=map.getContext("2d");let oc=over.getContext("2d");
 const VIEWS=[["paint","My painting"],["natural","Natural climate"],["climate","Final climate"],["biomes","Biomes"],["sat","Satellite"],["terrain","Terrain"],["water","Rivers"],["rain","Rain"],["temp","Temperature"]];
@@ -3345,9 +3453,15 @@ async function work(text,fn){if(busy)return;busy=1;$("#busy").hidden=false;$("#b
 const G={A:"A: Tropical",B:"B: Dry",C:"C: Temperate",D:"D: Continental",E:"E: Polar"};let g="";
 C.forEach((c,i)=>{if(c.code[0]!==g){g=c.code[0];$("#list").insertAdjacentHTML("beforeend",`<div class="grp">${G[g]}</div>`)}
  const b=document.createElement("button");b.className="cls";b.title=c.name+": "+c.need;b.innerHTML=`<i style="background:rgb(${c.rgb})"></i><b>${c.code}</b><span>${c.name}</span>`;
- b.onclick=()=>{sel=i;setTool("paint");setView("paint")};$("#list").append(b)});
+ b.onclick=()=>{sel=i;bsel=-1;setTool("paint");setView("paint")};$("#list").append(b)});
+B.forEach(([n,c],i)=>{const b=document.createElement("button"),k=C.filter((_,j)=>BO[j]===i);b.className="cls";b.title=k.map(c=>c.code+" "+c.name).join(", ");b.innerHTML=`<i style="background:rgb(${c})"></i><span>${n}<br><small>${k.map(c=>c.code).join(", ")}</small></span>`;
+ b.onclick=()=>{bsel=i;bioPick();setTool("paint");setView("paint")};$("#blist").append(b)});
+// Every biome holds several climates. In each cell take the one that is there already, or else the easiest one.
+function bioPick(){bioOf=null;if(bsel<0||!world)return;const n=world.gw*world.gh,k=[...BO.keys()].filter(c=>BO[c]===bsel);bioOf=new Uint8Array(n);for(let i=0;i<n;i++)bioOf[i]=k.includes(world.g.k[i])?world.g.k[i]:k.reduce((a,c)=>world.tier[c*n+i]<world.tier[a*n+i]?c:a)}
+const pickAt=i=>bioOf?bioOf[cellOf[i]]:sel;
+$$("[data-pal]").forEach(b=>b.onclick=()=>{pal=b.dataset.pal;if(pal==="c")bsel=-1;else if(bsel<0)bsel=BO[sel];bioPick();setTool("paint");setView("paint")});
 VIEWS.forEach(([k,n])=>{const b=document.createElement("button");b.textContent=n;b.dataset.v=k;b.role="tab";b.onclick=()=>setView(k);$("#tabs").append(b)});
-const TIP={paint:"",unpaint:"Removes painted climates only.",mount:"Builds up natural ridges. Hold still or go over a spot again to make it higher, up to the peak height.",lower:"Wears land down, all the way to sea level if you keep going.",unmount:"Flattens the terrain. Climates and marked areas stay.",avoid:"Marks land where nothing may rise above about 1,000 m.",low:"Marks land that should stay below about 200 m.",unzone:"Removes “No mountains” and “Keep low” marks only.",erase:"Removes climates, mountains and marks."};
+const TIP={paint:"",river:"Drag a line from the source to the sea, or to another river. Or click one spot: the river finds its own way down from there. The valley is carved when you build.",unriver:"Removes the rivers you drew under the brush. Build again to fill their valleys back in.",unpaint:"Removes painted climates only.",mount:"Builds up natural ridges. Hold still or go over a spot again to make it higher, up to the peak height.",lower:"Wears land down, all the way to sea level if you keep going.",unmount:"Flattens the terrain. Climates and marked areas stay.",avoid:"Marks land where nothing may rise above about 1,000 m.",low:"Marks land that should stay below about 200 m.",unzone:"Removes “No mountains” and “Keep low” marks only.",erase:"Removes climates, mountains, marks and drawn rivers."};
 function setTool(t){tool=t;$$("[data-tool]").forEach(b=>b.classList.toggle("on2",b.dataset.tool===t));$("#hRow").hidden=t!=="mount";$("#sRow").hidden=t!=="mount"&&t!=="lower";$("#toolT").textContent=TIP[t];$("#toolT").hidden=!TIP[t];moveMode=null;
  refresh();if(t==="paint")fresh()}
 function setView(v){view=v;driftHide();refresh();if(v==="sat")loadSat();if(v==="natural")fresh()}
@@ -3368,7 +3482,7 @@ let cellOf=null;
 function tierAt(c,i){return world?world.tier[c*world.gw*world.gh+cellOf[i]]:1}
 function refresh(){
  const ready=!!W&&!!world;$("#start").hidden=!!W;$("#zoom").hidden=!W;
- $("#swap").disabled=!W;$("#addH").disabled=!world;$("#hPane").hidden=mode!=="paint"||!himp||(base||terrain()).mount!==himp.ref;$$("[data-move]").forEach(b=>{b.disabled=!ready;b.classList.toggle("on2",b.dataset.move===moveMode);b.setAttribute("aria-pressed",b.dataset.move===moveMode)});$("#sPane").hidden=view!=="sat"||!result;waterUI();$("#saveP").disabled=!W;$("#solve").disabled=!ready;$("#dRun").disabled=!ready;$("#exp").disabled=!ready;[...$("#exp").options].forEach(o=>o.disabled=!!o.value&&o.value!=="height"&&!result);$("#undo").disabled=!undo.length;$("#clear").disabled=!W;
+ $("#swap").disabled=!W;$("#addH").disabled=!world;$("#hPane").hidden=mode!=="paint"||!himp||(base||terrain()).mount!==himp.ref;$$("[data-move]").forEach(b=>{b.disabled=!ready;b.classList.toggle("on2",b.dataset.move===moveMode);b.setAttribute("aria-pressed",b.dataset.move===moveMode)});$("#sPane").hidden=view!=="sat"||!result;waterUI();$("#saveP").disabled=!W;$("#solve").disabled=!ready;$("#dRun").disabled=!ready;$("#exp").disabled=!ready;[...$("#exp").options].forEach(o=>o.disabled=!!o.value&&o.value!=="height"&&o.value!=="edit"&&!result);$("#undo").disabled=!undo.length;$("#clear").disabled=!W;
  $$("#tabs button").forEach(b=>{b.setAttribute("aria-selected",b.dataset.v===view);b.disabled=b.dataset.v==="paint"?!W:b.dataset.v==="natural"?!world:!result;
   if(b.dataset.v==="paint")b.textContent=mode==="fault"?"My faults":"My painting";if(b.dataset.v==="natural")b.textContent=mode==="fault"?"Without mountains":"Natural climate"});
  $$("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.mode===mode));$("#paintPane").hidden=mode!=="paint";$("#faultPane").hidden=mode!=="fault";
@@ -3376,7 +3490,10 @@ function refresh(){
  $$("[data-pri]").forEach(b=>{b.classList.toggle("on2",b.dataset.pri===priority);b.setAttribute("aria-pressed",b.dataset.pri===priority)});
  $("#priT").textContent=priority==="climate"?"Your climates win. The terrain changes to fit them: ground is raised, lowered or carved away where needed.":"Your terrain and marked areas win. The program may add mountains, but never lowers yours.";
  $$("[data-tool]").forEach(b=>b.classList.toggle("on2",b.dataset.tool===tool&&!moveMode));
- $$(".cls").forEach((b,i)=>{b.classList.toggle("on",i===sel&&tool==="paint"&&!moveMode);b.classList.toggle("no",ready&&world.never[i])});
+ $$("#list .cls").forEach((b,i)=>{b.classList.toggle("on",bsel<0&&i===sel&&tool==="paint"&&!moveMode);b.classList.toggle("no",ready&&world.never[i])});
+ $$("#blist .cls").forEach((b,i)=>{b.classList.toggle("on",i===bsel&&tool==="paint"&&!moveMode);b.classList.toggle("no",ready&&BO.every((v,c)=>v!==i||world.never[c]))});
+ $("#list").hidden=pal!=="c";$("#blist").hidden=$("#palT").hidden=pal!=="b";$$("[data-pal]").forEach(b=>{b.classList.toggle("on2",b.dataset.pal===pal);b.setAttribute("aria-pressed",b.dataset.pal===pal)});
+ for(const k of["bEdit","bSave","bLoad"])$("#"+k).disabled=!ready;
  $$("input[type=range]").forEach(r=>{const o=r.nextElementSibling;if(o)o.textContent=r.id==="warming"?(r.value>0?"+":"")+r.value+" °C":r.id==="tilt"?r.value+"°":r.id==="mh"?(+r.value).toLocaleString()+" m":r.id==="ms"?r.value+"%":r.id==="fSpeed"?r.value+" cm/yr":r.id==="hc"||r.id==="hh"?(+r.value).toLocaleString()+" m":r.id==="hw"?r.value+" km":r.id==="hTop"?(+r.value).toLocaleString()+" m":r.id==="wd"?r.value+" of 10":r.id==="sMon"?MONTHS[r.value]:r.id==="sIce"?(+r.value?Math.abs(r.value)+(r.value>0?"° more":"° less"):"Normal"):r.id==="dt"?(dBack&&+r.value?"-":"")+r.value+" Myr from now":r.value});
  draw()}
 let dpr=1,z=1,ox=0,oy=0,sw=1,sh=1;
@@ -3407,12 +3524,12 @@ function drawNow(){if(!W||map.width!==W)return;
   for(let i=0,p=0;i<W*H;i++,p+=4){let r=28,g=52,b=74;
    if(land[i]){let k=view==="natural"&&world?(pt?world.g:world.bare).k[cellOf[i]]:pt?paint[i]:255;
     if(k>=0&&k<C.length)[r,g,b]=C[k].rgb;else{r=214;g=212;b=202;
-     if(show){const t=tierAt(sel,i),x=i%W,y=i/W|0;if(t===2){r=122;g=122;b=124;if((x+y)%9<2){r=g=b=88}}else if(t===0){r=168;g=214;b=178}}}
+     if(show){const t=tierAt(pickAt(i),i),x=i%W,y=i/W|0;if(t===2){r=122;g=122;b=124;if((x+y)%9<2){r=g=b=88}}else if(t===0){r=168;g=214;b=178}}}
     if(zone[i]&&view==="paint"){const q=((i%W)+(i/W|0))%10<4,Z=zone[i]===1?[232,176,74]:[79,168,216],a=q?.85:pt?.3:.12;r=r*(1-a)+Z[0]*a;g=g*(1-a)+Z[1]*a;b=b*(1-a)+Z[2]*a}
     if(view==="paint"){const h=mount[i];if(h>40){const m=Math.min(.86,.12+h/4600),x=i%W,sl=Math.max(-52,Math.min(52,(2*h-el(x?i-1:ring?i+W-1:i)-el(i>=W?i-W:i))*lit));let R=112,G=88,Bl=68;if(h>3400){const w=Math.min(1,(h-3400)/2200);R+=(238-R)*w;G+=(238-G)*w;Bl+=(240-Bl)*w}r=r*(1-m)+R*m-sl;g=g*(1-m)+G*m-sl;b=b*(1-m)+Bl*m-sl}}}
    d[p]=r;d[p+1]=g;d[p+2]=b;d[p+3]=255}
   mc.putImageData(im,0,0);
-  if(show)legend([["rgb(168,214,178)",C[sel].code+" happens here naturally"],["rgb(214,212,202)","May be possible with mountains or high ground"],["rgb(100,100,102)","Impossible, painting is blocked"]])}
+  if(show)legend([["rgb(168,214,178)",(bsel<0?C[sel].code:B[bsel][0])+" happens here naturally"],["rgb(214,212,202)","May be possible with mountains or high ground"],["rgb(100,100,102)","Impossible, painting is blocked"]])}
  drawOver()}
 function legend(a){$("#key").innerHTML=a.map(([c,t])=>`<div><i style="background:${c}"></i>${t}</div>`).join("");$("#key").hidden=false}
 const wraps=()=>round()?[0,-W,W]:[0];
@@ -3426,12 +3543,25 @@ function drawMarks(vx,ve){
  if(result&&result.water&&(view==="water"||$("#wAll").checked&&imgs[view]&&view!=="sat"))drawRivers();
  if(mark)for(const o of wraps()){oc.strokeStyle="#fff";oc.lineWidth=5/scale;const c=()=>{oc.beginPath();oc.arc(mark[0]*W+o,mark[1]*H,20/scale,0,7);oc.stroke()};c();oc.strokeStyle="#111";oc.lineWidth=2/scale;c()}
  if(mv){drawMove();return}
+ if(view==="paint")drawCourses();
  if(mode==="fault"){if(view==="paint"||$("#fShow").checked)drawFaults();return}
- if(mouse&&view==="paint"&&!moveMode)for(const o of wraps()){oc.strokeStyle="#111";oc.lineWidth=2.5/scale;const r=+$("#size").value/scale;const c=()=>{oc.beginPath();oc.arc(mouse[0]+o,mouse[1],r,0,7);oc.stroke()};c();oc.strokeStyle="#fff";oc.lineWidth=1.2/scale;c()}}
+ if(mouse&&view==="paint"&&!moveMode&&tool!=="river")for(const o of wraps()){oc.strokeStyle="#111";oc.lineWidth=2.5/scale;const r=+$("#size").value/scale;const c=()=>{oc.beginPath();oc.arc(mouse[0]+o,mouse[1],r,0,7);oc.stroke()};c();oc.strokeStyle="#fff";oc.lineWidth=1.2/scale;c()}}
+// Rivers that someone drew: a line with an arrow at its mouth, or a ring where one should rise.
+function drawCourses(){const u=1/scale,all=rDraft?[...rivers,rDraft.map(q=>[q[0]/W,q[1]/H])]:rivers;oc.lineJoin=oc.lineCap="round";oc.setLineDash([]);
+ for(const o of wraps())for(const c of all){const P=c.map(q=>[q[0]*W+o,q[1]*H]),[x0,y0]=P[0];
+  for(const[w,col]of[[6,"#fff"],[3.2,"#1450a0"]]){oc.strokeStyle=oc.fillStyle=col;oc.lineWidth=w*u;oc.beginPath();oc.arc(x0,y0,(P.length>1?2.5:7)*u,0,7);oc.stroke();if(P.length<2)continue;
+   oc.beginPath();P.forEach(([x,y],i)=>i?oc.lineTo(x,y):oc.moveTo(x,y));const[x,y]=P.at(-1),b=[...P].reverse().find(q=>Math.hypot(q[0]-x,q[1]-y)>10*u)||P[0],a=Math.atan2(y-b[1],x-b[0]);
+   for(const s of[2.6,-2.6]){oc.moveTo(x,y);oc.lineTo(x+Math.cos(a+s)*11*u,y+Math.sin(a+s)*11*u)}oc.stroke()}}}
+function endRiver(){let c=rDraft;rDraft=null;const ring=round(),n=c.length,at=([x,y])=>{const X=Math.floor(ring?wx(x):x),Y=Math.floor(y);return X>=0&&X<W&&Y>=0&&Y<H&&land[Y*W+X]};
+ if(n>1&&Math.hypot(...[0,1].map(k=>Math.max(...c.map(q=>q[k]))-Math.min(...c.map(q=>q[k]))))<8/scale)c=[c[0]];
+ const back=t=>{undo.pop();refresh();say(t,5000)};if(!c.some(at))return back("Rivers need land. Click or draw on a continent or an island.");if(rivers.length>=80)return back("That is the most rivers one map can hold.");
+ if(c.length>800){const k=Math.ceil(c.length/800);c=c.filter((_,i)=>i%k===0||i===c.length-1)}
+ const u=undo.at(-1);mount=u.mount;zone=u.zone;paint=u.paint;const k=ring?Math.floor(c[0][0]/W):0;rivers=[...rivers,c.map(([x,y])=>[+(x/W-k).toFixed(5),+Math.max(0,Math.min(.99999,y/H)).toFixed(5)])];dirty=true;refresh();
+ if(rivers.length===1)say(`River noted. Press “${$("#solve").textContent}” and its valley is carved into the terrain.`,6000)}
 function pos(e){const r=over.getBoundingClientRect();return[(e.clientX-r.left-ox)/scale,(e.clientY-r.top-oy)/scale]}
 // The old arrays go on the undo pile and stay as they are. Work goes on with copies.
-function snap(){undo.push({paint,zone,...terrain(),faults:structuredClone(faults),fEdited,handed});paint=paint.slice();zone=zone.slice();mount=mount.slice();if(undo.length>20)undo.shift()}
-function unsnap(u){paint=u.paint;zone=u.zone;handed=u.handed;faults=u.faults;fEdited=u.fEdited;fSel=pSel=-1;putTerrain(u)}
+function snap(){undo.push({paint,zone,rivers,...terrain(),faults:structuredClone(faults),fEdited,handed});paint=paint.slice();zone=zone.slice();mount=mount.slice();if(undo.length>20)undo.shift()}
+function unsnap(u){paint=u.paint;zone=u.zone;rivers=u.rivers;handed=u.handed;faults=u.faults;fEdited=u.fEdited;fSel=pSel=-1;putTerrain(u)}
 let down=false,last=null,blocked=0,placed=0;
 // Brush strokes follow the grain of the land: a warped outline and ridges instead of a smooth dome.
 let grain=null;function makeGrain(){if(grain&&grain.w===W&&grain.h===H)return;const N=W*H,A=new Float32Array(N),B=new Float32Array(N),ridge=new Float32Array(N),keep=new Float32Array(N).fill(1);
@@ -3454,13 +3584,14 @@ function sculpt(x,y){const r=+$("#size").value/scale,flow=$("#ms").value/100*.32
 const sculpts=()=>tool==="mount"||tool==="lower";
 function dab(x,y){if(sculpts())return sculpt(x,y);const r=+$("#size").value/scale,r2=r*r,free=$("#free").checked;
  under(x,y,Math.min(r,W/2-1),(p,dx,dy)=>{if(dx*dx+dy*dy>r2)return;
-  if(tool==="erase"){paint[p]=255;mount[p]=0;zone[p]=0}else if(tool==="unpaint")paint[p]=255;else if(tool==="unmount")mount[p]=0;else if(tool==="unzone")zone[p]=0;
+  if(tool==="erase"){paint[p]=255;mount[p]=0;zone[p]=0}else if(tool==="unpaint")paint[p]=255;else if(tool==="unmount")mount[p]=0;else if(tool==="unzone")zone[p]=0;else if(tool==="unriver"){}
   else if(tool==="avoid"||tool==="low"){zone[p]=tool==="low"?2:1;mount[p]=Math.min(mount[p],tool==="low"?200:1000)}
-  else if(free||tierAt(sel,p)!==2){paint[p]=sel;placed++}else blocked++})}
+  else if(free||tierAt(pickAt(p),p)!==2){paint[p]=pickAt(p);placed++}else blocked++});
+ if(tool==="erase"||tool==="unriver"){const R=r+4/scale;rivers=rivers.filter(c=>!c.some((q,i)=>{const a=c[Math.max(0,i-1)],bx=(q[0]-a[0])*W,by=(q[1]-a[1])*H,l=bx*bx+by*by||1;return wraps().some(o=>{const dx=x-a[0]*W-o,dy=y-a[1]*H,t=Math.max(0,Math.min(1,(dx*bx+dy*by)/l));return Math.hypot(dx-bx*t,dy-by*t)<R})}))}}
 function stroke(a,b){const n=Math.max(1,Math.ceil(Math.hypot(b[0]-a[0],b[1]-a[1])/(+$("#size").value/scale/3)));for(let i=1;i<=n;i++)dab(a[0]+(b[0]-a[0])*i/n,a[1]+(b[1]-a[1])*i/n);dirty=true;draw()}
 const touch=new Map;let pan=null,pinch=null,space=false;
 function startPan(e,tap){over.setPointerCapture(e.pointerId);pan={x:e.clientX,y:e.clientY,ox,oy,tap,moved:false};over.style.cursor="grabbing"}
-function abandon(){if(down){down=false;const u=undo.pop();if(u)unsnap(u)}mv=null;if(drag){if(drag.t==="new"){draft.pts.pop();if(!draft.pts.length)draft=null}else if(drag.moved)faults=drag.before.faults;drag=null}pan=null;refresh()}
+function abandon(){rDraft=null;if(down){down=false;const u=undo.pop();if(u)unsnap(u)}mv=null;if(drag){if(drag.t==="new"){draft.pts.pop();if(!draft.pts.length)draft=null}else if(drag.moved)faults=drag.before.faults;drag=null}pan=null;refresh()}
 function endPan(){const p=pan;pan=null;over.style.cursor="";if(p&&!p.moved&&p.tap)say(p.tap,3000)}
 over.addEventListener("wheel",e=>{e.preventDefault();if(!W||busy)return;const r=over.getBoundingClientRect(),d=e.deltaY*(e.deltaMode===1?30:1);zoomTo(z*Math.exp(-Math.max(-120,Math.min(120,d))*(e.ctrlKey?.01:.002)),e.clientX-r.left,e.clientY-r.top);mouse=pos(e);drawOver()},{passive:false});
 over.oncontextmenu=e=>e.preventDefault();
@@ -3473,18 +3604,18 @@ over.onpointerdown=e=>{if(!world||busy)return;
  if(e.button===1||e.button===2||space){e.preventDefault();startPan(e);return}if(e.button)return;
  if(view!=="paint"){startPan(e,mode==="fault"?"Switch to “My faults” to edit the lines.":"Switch to “My painting” to change the map.");return}
  if(moveMode)return moveDown(e);
- if(mode==="fault")return fDown(e); over.setPointerCapture(e.pointerId);snap();if(sculpts()){makeGrain();cov=new Float32Array(W*H);crest=new Float32Array(W*H);}down=true;blocked=placed=0;last=pos(e);stroke(last,last);
+ if(mode==="fault")return fDown(e); over.setPointerCapture(e.pointerId);snap();if(sculpts()){makeGrain();cov=new Float32Array(W*H);crest=new Float32Array(W*H);}down=true;blocked=placed=0;last=pos(e);if(tool==="river"){rDraft=[last];drawOver();return}stroke(last,last);
  clearInterval(holdT);if(sculpts())holdT=setInterval(()=>{if(down)stroke(last,last);else clearInterval(holdT)},70)};
 over.onpointermove=e=>{if(touch.has(e.pointerId))touch.set(e.pointerId,[e.clientX,e.clientY]);
  if(pinch){if(touch.size>=2){const[a,b]=[...touch.values()],r=over.getBoundingClientRect(),x=(a[0]+b[0])/2,y=(a[1]+b[1])/2;ox+=x-pinch.x;oy+=y-pinch.y;pinch.x=x;pinch.y=y;zoomTo(pinch.z*Math.hypot(a[0]-b[0],a[1]-b[1])/pinch.d,x-r.left,y-r.top)}return}
  if(pan){const dx=e.clientX-pan.x,dy=e.clientY-pan.y;if(Math.hypot(dx,dy)>3)pan.moved=true;ox=pan.ox+dx;oy=pan.oy+dy;place();drawOver();return}
- mouse=pos(e);if(mv){moveDrag();return}if(mode==="fault"&&!moveMode){fMove(e);info();return}if(down){stroke(last,mouse);last=mouse}else drawOver();info()};
+ mouse=pos(e);if(mv){moveDrag();return}if(mode==="fault"&&!moveMode){fMove(e);info();return}if(down&&rDraft){if(Math.hypot(mouse[0]-rDraft.at(-1)[0],mouse[1]-rDraft.at(-1)[1])>4/scale)rDraft.push(mouse);drawOver()}else if(down){stroke(last,mouse);last=mouse}else drawOver();info()};
 over.onpointerleave=()=>{mouse=null;drawOver()};
 over.onpointercancel=e=>{touch.delete(e.pointerId);if(!touch.size)pinch=null;abandon()};
-over.onpointerup=async e=>{touch.delete(e.pointerId);if(pinch){if(!touch.size)pinch=null;return}if(pan){endPan();return}if(mv)return moveUp();if(mode==="fault")return fUp(e);if(!down)return;down=false;const p=pos(e);
+over.onpointerup=async e=>{touch.delete(e.pointerId);if(pinch){if(!touch.size)pinch=null;return}if(pan){endPan();return}if(mv)return moveUp();if(mode==="fault")return fUp(e);if(!down)return;down=false;const p=pos(e);if(rDraft)return endRiver();
  const u=undo.at(-1),differs=(a,b)=>a.some((v,i)=>v!==b[i]);
- if(tool!=="paint"&&tool!=="unpaint"&&u){if(differs(u.mount,mount))terrainChanged();else{mount=u.mount;if(differs(u.zone,zone)){stale=true;dirty=true;dropResult()}}}else if(u){mount=u.mount;zone=u.zone}
- else if(tool==="paint"&&blocked>placed){try{const q=await api("why",{x:wx(p[0])/W,y:p[1]/H,code:sel});if(q.why.length)say(C[sel].code+" cannot exist here. "+q.why[0],11000)}catch{}}
+ if(tool!=="paint"&&tool!=="unpaint"&&tool!=="unriver"&&u){if(differs(u.mount,mount))terrainChanged();else{mount=u.mount;if(differs(u.zone,zone)){stale=true;dirty=true;dropResult()}}}else if(u){mount=u.mount;zone=u.zone}
+ else if(tool==="paint"&&blocked>placed){try{const q=await api("why",{x:wx(p[0])/W,y:p[1]/H,code:pickAt(Math.max(0,Math.min(H-1,p[1]|0))*W+Math.max(0,Math.min(W-1,wx(p[0])|0)))});if(q.why.length)say((bsel<0?C[sel].code:B[bsel][0])+" cannot exist here. "+q.why[0],11000)}catch{}}
  refresh()};
 function info(){const el=$("#info");if(!mouse||!world){return}
  const x=Math.floor(wx(mouse[0])),y=Math.floor(mouse[1]);if(x<0||y<0||x>=W||y>=H)return;const la=world.lat[y],i=y*W+x,lt=Math.abs(la).toFixed(1)+"°"+(la>=0?"N":"S");
@@ -3497,15 +3628,15 @@ function info(){const el=$("#info");if(!mouse||!world){return}
  if(done)s+=waterAt(i,x,mouse[1]);
  if(mode==="fault"){}
  else if(paint[i]<C.length){s+=`<br>You painted <b>${C[paint[i]].code} ${C[paint[i]].name}</b>`;if(done)s+=result.status[c]===2?" · refused here":result.status[c]===1?" · accepted":""}
- else if(view==="paint"&&tool==="paint")s+=`<br>${C[sel].code} needs: ${C[sel].need}`;
+ else if(view==="paint"&&tool==="paint")s+=`<br>${C[pickAt(i)].code} needs: ${C[pickAt(i)].need}`;
  el.innerHTML=s}
 
 // loading
-function setMap(j){driftClear();clearTimeout(gT);gT=0;W=j.w;H=j.h;land=dec(j.land);paint=new Uint8Array(W*H).fill(255);mount=new Uint16Array(W*H);zone=new Uint8Array(W*H);stale=false;built=null;traceDue=false;handed=false;full=false;base=null;himp=null;fland=null;synced=false;fCur=null;moveMode=mv=null;wet=null;wSel=-1;undo=[];result=null;world=null;imgs={};mark=null;view="paint";tect=null;faults=[];fUndo=[];fEdited=false;fSel=-1;pSel=-1;draft=null;seed=0;isEarth=false;$("#info").textContent="";mouse=null;z=1;ox=NaN;emptyReport();layout()}
+function setMap(j){driftClear();clearTimeout(gT);gT=0;W=j.w;H=j.h;land=dec(j.land);paint=new Uint8Array(W*H).fill(255);mount=new Uint16Array(W*H);zone=new Uint8Array(W*H);stale=false;built=null;traceDue=false;handed=false;full=false;base=null;himp=null;fland=null;synced=false;fCur=null;moveMode=mv=null;wet=null;wSel=-1;rivers=[];rDraft=null;bioOf=null;undo=[];result=null;world=null;imgs={};mark=null;view="paint";tect=null;faults=[];fUndo=[];fEdited=false;fSel=-1;pSel=-1;draft=null;seed=0;isEarth=false;$("#info").textContent="";mouse=null;z=1;ox=NaN;emptyReport();layout()}
 const grid=g=>Object.fromEntries(Object.entries(g).map(([k,v])=>[k,dec16(v)]));
 async function newWorld(){const t=base||{land,mount,tect,full},q={land:enc(t.land),terrain:t.mount.some(v=>v)?enc16(t.mount):null,full:t.full,kept:t.tect?{high:t.tect.high,ridge:t.tect.ridge,m0:enc16(t.tect.m0)}:null,zones:zone.some(v=>v)?enc(zone):null,priority,wrap:$("#globe").checked};for(const k of["top","bottom","warming","tilt"]){if($("#"+k).value==="")throw Error("Fill in both latitudes.");q[k]=+$("#"+k).value}q.projection=$("#projection").value;
  const j=await api("world",q);driftClear();j.tier=dec(j.tier);j.g=grid(j.grid);j.bare=grid(j.bare);world=j;stale=false;cellOf=new Uint32Array(W*H);for(let i=0;i<W*H;i++)cellOf[i]=cell(i);
- const n=j.gw*j.gh;j.never=C.map((_,c)=>{for(let i=0;i<n;i++)if(j.tier[c*n+i]<2)return false;return true});
+ const n=j.gw*j.gh;bioPick();j.never=C.map((_,c)=>{for(let i=0;i<n;i++)if(j.tier[c*n+i]<2)return false;return true});
  if(!result&&!["paint","natural"].includes(view))view="paint";place();
  $("#scale").textContent=`This map is about ${j.km.toLocaleString()} km wide. South latitudes are negative.`;
  if(mode==="fault"&&!fEdited&&!hasTerrain())await loadSuggestion()}
@@ -3524,23 +3655,24 @@ $("#fMap").onchange=e=>{const f=e.target.files[0];e.target.value="";if(f&&sure()
 $("#earth").onclick=$("#earth2").onclick=()=>{if(sure())work("Loading",async()=>{setMap(await api("map",{sample:"earth"}));isEarth=true;dirty=false;preset("90,-90,equirectangular");await newWorld()})};
 $("#swap").onclick=()=>{if(sure())work("Swapping",async()=>{setMap(await api("map",{land:enc(land),w:W,h:H,invert:true}));dirty=false;await newWorld()})};
 $("#undo").onclick=async()=>{const u=undo.pop();if(!u)return;if(u.zone.some((v,i)=>v!==zone[i])){stale=true;dropResult()}unsnap(u);setView("paint");if(tool==="paint")await fresh()};
-$("#clear").onclick=async()=>{snap();paint.fill(255);handed=false;mount.fill(0);zone.fill(0);tect=null;full=false;terrainChanged();setView("paint");if(tool==="paint")await fresh()};
+$("#clear").onclick=async()=>{snap();rivers=[];paint.fill(255);handed=false;mount.fill(0);zone.fill(0);tect=null;full=false;terrainChanged();setView("paint");if(tool==="paint")await fresh()};
 addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key==="z"&&!busy&&!/number/.test(e.target.type)){e.preventDefault();$(mode==="fault"?"#fUndo":"#undo").click()}
  if(mode==="fault"&&!busy&&!/INPUT|SELECT|BUTTON/.test(e.target.tagName)||mode==="fault"&&draft&&!busy){if(e.key==="Enter"&&draft){e.preventDefault();finish()}else if(e.key==="Escape"){draft=null;pSel=fSel=-1;refresh()}else if(/Delete|Backspace/.test(e.key)&&!draft){e.preventDefault();removeSel()}}});
 
 // solving
-const BO=/*BIOMEOF*/,biomesIn=f=>new Set([...f].filter(k=>k>=0).map(k=>BO[k]));
+const biomesIn=f=>new Set([...f].filter(k=>k>=0).map(k=>BO[k]));
 const V={natural:"Natural",possible:"Possible",unusual:"Unusual",partly:"Partly possible",impossible:"Refused"};
 $("#solve").onclick=()=>mode==="fault"?raise():work("Planning",()=>build());
-async function build(show="climate"){if(stale)await newWorld();if(paint.some(v=>v<255)){snap();({mount,zone}=undo.at(-1))}const from=base||{land,mount,tect,full};
- const j=await api("solve",{paint:enc(paint),smooth:handed});j.g=grid(j.grid);j.final=dec16(j.final);j.status=dec(j.status);j.biomes=biomesIn(j.final);result=j;mark=null;
+async function build(show="climate"){if(stale)await newWorld();if(paint.some(v=>v<255)||rivers.length||base){snap();({mount,zone}=undo.at(-1))}const from=base||{land,mount,tect,full};
+ const j=await api("solve",{paint:enc(paint),smooth:handed,rivers});j.classes=dec(j.classes);j.g=grid(j.grid);j.final=dec16(j.final);j.status=dec(j.status);j.biomes=biomesIn(j.final);result=j;mark=null;
  for(const k in j.images){const i=new Image;i.src="data:image/png;base64,"+j.images[k];await i.decode();imgs[k]=i}
  setWater();view=show;driftHide();const n=j.report.length,no=j.report.filter(r=>r.verdict==="impossible").length,pa=j.report.filter(r=>r.verdict==="partly").length;
  const box=$("#report");box.innerHTML=`<p>${n-no-pa} of ${n} painted ${n===1?"region":"regions"} built in full${pa?`, ${pa} in part`:""}${no?`, ${no} refused`:""}.${no||pa?" Refused areas show the climate they would really have.":""}</p>`;
- if(!n)box.innerHTML=!from.mount.some(v=>v)?"<p>Nothing painted, so this is the world as it is: flat land with its natural climates.</p>":`<p>No climates painted. These are the climates your terrain causes. Highest point ${j.top.toLocaleString()} m.</p>`;
+ if(!n)box.innerHTML=rivers.length?`<p>No climates painted. Your rivers are carved into the terrain. Highest point ${j.top.toLocaleString()} m.</p>`:!from.mount.some(v=>v)?"<p>Nothing painted, so this is the world as it is: flat land with its natural climates.</p>":`<p>No climates painted. These are the climates your terrain causes. Highest point ${j.top.toLocaleString()} m.</p>`;
  j.lowered.forEach(t=>{const p=document.createElement("p");p.textContent=t.text;box.append(p)});
  // The finished ground becomes the terrain. Later builds still start from the ground before it, unless the terrain is edited in between.
- if(n){base=from;mount=decU16(j.terrain);tect={high:j.grid.high,ridge:j.grid.ridge,m0:mount}}
+ if(n||rivers.length){base=from;mount=decU16(j.terrain);full=j.full;tect={high:j.grid.high,ridge:j.grid.ridge,m0:mount}}
+ else if(base){({mount,tect,full}=from);base=null}          // nothing asked for any more: back to the ground before the last build
  built={faults:j.faults,currents:j.currents};if(n||!synced)traceDue=true;if(n){synced=false;fland=null}
  const many=n>20,calm=j.report.filter(r=>r.verdict==="natural").length;if(many&&calm)box.insertAdjacentHTML("beforeend",`<p>${calm} of them form without any changes and are not listed.</p>`);
  j.report.filter(r=>!many||r.verdict!=="natural").forEach(r=>{const b=document.createElement("button");b.className="res";
@@ -3548,9 +3680,28 @@ async function build(show="climate"){if(stale)await newWorld();if(paint.some(v=>
   (r.verdict==="natural"?"<p>This climate forms here without any changes.</p>":"")+r.built.map(t=>`<p>${t}</p>`).join("")+r.why.map(t=>`<p>${r.verdict==="partly"?"In the refused part: ":""}${t}</p>`).join("")+r.fix.map(t=>`<p>${t}</p>`).join("")+
   (r.instead&&r.share<85?`<p>Becomes ${r.instead} instead.</p>`:"")+`<p class="m">${r.verdict==="impossible"?"Now: ":""}${r.climate}</p>`;
   b.onclick=()=>{mark=r.at;centre(...r.at);$$(".res").forEach(x=>x.classList.toggle("on",x===b));drawOver()};box.append(b)});
- const p=document.createElement("p");p.className="mut";p.textContent=n?"Your terrain now includes these changes. Undo takes them back.":"";box.append(p);
+ riverCards(box,j.water.made);
+ const p=document.createElement("p");p.className="mut";p.textContent=n||rivers.length?"Your terrain now includes these changes. Undo takes them back.":"";box.append(p);
  if(j.faults.length){const b=document.createElement("button");b.textContent=synced?"Edit the faults":`Edit this terrain as faults (${j.faults.length})`;b.style.width="100%";b.onclick=()=>setMode("fault");box.append(b)}
 }
+
+// ---- rivers on request and biomes to edit ----
+function riverCards(box,made){if(!made||!made.length)return;const h=document.createElement("h2");h.textContent="Rivers you drew";box.append(h);made.forEach((r,i)=>{const b=document.createElement("button"),c=rivers[i];b.className="res";b.innerHTML=`<div class="t"><b>${r.title}${r.ok?" "+(i+1):""}</b><span class="v ${r.ok?"possible":"impossible"}">${r.ok?"Made":"Not made"}</span></div>`+r.text.map(t=>`<p>${t}</p>`).join("");
+ b.onclick=()=>{if(!c)return;const q=c[c.length>>1];mark=[((q[0]%1)+1)%1,q[1]];centre(...mark);$$(".res").forEach(x=>x.classList.toggle("on",x===b));if(result&&view!=="water")setView("water");drawOver()};box.append(b)})}
+// The climate of every land pixel as the map shows it now: the result or the natural climate, with the painting on top while you look at that.
+function allClimates(){const g=world.g.k,out=new Uint8Array(W*H).fill(255),use=result&&view!=="natural"&&result.classes,over=view==="paint"&&mode==="paint",miss=[];
+ for(let i=0;i<out.length;i++){if(!land[i])continue;const k=over&&paint[i]<C.length?paint[i]:use?use[i]:g[cellOf[i]];if(k>=0&&k<C.length)out[i]=k;else miss.push(i)}
+ // shoreline pixels borrow from the land beside them
+ let left=miss;for(let n=0;n<40&&left.length;n++){const next=[],got=[];for(const i of left){const x=i%W,j=[x?i-1:-1,x<W-1?i+1:-1,i-W,i+W].find(j=>j>=0&&j<out.length&&out[j]<255);if(j===undefined)next.push(i);else got.push([i,out[j]])}for(const[i,k]of got)out[i]=k;if(!got.length)break;left=next}
+ return out}
+$("#bEdit").onclick=()=>{if(!world)return;work("Copying the biomes to your painting",async()=>{if(stale&&!result)await newWorld();const p=allClimates();snap();paint=p;handed=true;dirty=true;
+ // What is on the map now is the new starting point: only what gets repainted should change the ground.
+ if(base){base=null;stale=true}view="paint";if(stale)await newWorld();setTool("paint");say("Every biome is now on your painting. Repaint what you want to change, then build: the terrain changes to fit.",8000)})};
+function saveBiomes(){work("Saving the biomes",async()=>{if(stale&&!result)await newWorld();const p=allClimates(),c=document.createElement("canvas");c.width=W;c.height=H;const x=c.getContext("2d"),im=x.createImageData(W,H),d=im.data;for(let i=0,q=0;i<p.length;i++,q+=4){const[r,g,b]=p[i]<C.length?C[p[i]].rgb:land[i]?[214,212,202]:[28,52,74];d[q]=r;d[q+1]=g;d[q+2]=b;d[q+3]=255}
+ x.putImageData(im,0,0);dl("biomes to edit.png",c.toDataURL("image/png"));say("Biomes saved. You can repaint the picture in any paint program with the same colours, then open it with “Load biomes”.",8000)})}
+$("#bSave").onclick=saveBiomes;$("#bLoad").onclick=()=>$("#fBio").click();
+$("#fBio").onchange=e=>{const f=e.target.files[0];e.target.value="";if(f&&world)work("Reading the biomes",async()=>{const j=await api("biomes",{image:await b64file(f),land:enc(land)});snap();paint=dec(j.paint);handed=true;dirty=true;view="paint";if(stale)await newWorld();
+ say((j.stretched?"The picture has a different shape from your map, so it was stretched to fit. ":"")+"These biomes are now your painting. Press “Build my world” and the terrain changes to fit them.",9000)})};
 
 // ---- continental drift ----
 let drifted={},dTimer=0,dBack=false,dAge=false;
@@ -3693,11 +3844,12 @@ function fMove(){if(!drag){if(view==="paint"){const h=fTool==="edit"&&hit(mouse)
 function fUp(){if(!drag)return;const d=drag;drag=null;if(d.moved){fUndo.push(d.before);const f=faults[fSel];if(f&&round()){const k=Math.floor(f.pts.reduce((a,q)=>a+q.x,0)/f.pts.length);if(k)for(const q of f.pts)q.x-=k}touched()}else refresh()}
 function finish(){if(draft){const p=draft.pts;while(p.length>1&&Math.hypot((p.at(-1).x-p.at(-2).x)*W,(p.at(-1).y-p.at(-2).y)*H)<4/scale)p.pop();if(p.length>1){fSnap();faults.push(draft);fSel=faults.length-1;pSel=-1;fTool="edit";draft=null;touched()}else{draft=null;say("A fault needs at least two points.",3500)}}refresh()}
 const raise=()=>{if(draft)finish();if(!faults.length){say("Draw at least one fault line first, or use a suggestion.");return}work("Raising mountains along the faults",async()=>{clearTimeout(gT);gT=0;if(gRun)await gRun;if(!synced)fSnap();fEdited=true;const from=fland||land;
- const j=await api("tectonics",{faults,islands:$("#isl").checked,zones:zonesNow(),currents:fCur,land:enc(from)});j.grid0=j.grid;j.g=grid(j.grid);j.final=dec16(j.final);j.land=dec(j.land);putGround(from,j.land,decU16(j.terrain),j.grid.high,j.grid.ridge);j.classes=dec(j.classes);j.status=new Uint8Array(j.final.length);j.biomes=biomesIn(j.final);result=j;const im={};
+ const j=await api("tectonics",{rivers,faults,islands:$("#isl").checked,zones:zonesNow(),currents:fCur,land:enc(from)});j.grid0=j.grid;j.g=grid(j.grid);j.final=dec16(j.final);j.land=dec(j.land);putGround(from,j.land,decU16(j.terrain),j.grid.high,j.grid.ridge);full=j.full;j.classes=dec(j.classes);j.status=new Uint8Array(j.final.length);j.biomes=biomesIn(j.final);result=j;const im={};
  for(const k in j.images){const i=new Image;i.src="data:image/png;base64,"+j.images[k];await i.decode();im[k]=i}imgs=im;setWater();view="biomes";driftHide();pSel=-1;
  const box=$("#report"),n=j.islands;box.innerHTML=`<p>Highest point ${j.top.toLocaleString()} m.${n?` The faults made ${n} new ${n===1?"island or stretch":"islands or stretches"} of coast.`:""}</p><h2>Climates and biomes</h2>`+j.world.map(c=>`<div class="bar"><i style="background:${c.colour}"></i><span><b>${c.code}</b> ${c.name}</span><em>${c.share<1?"&lt;1":Math.round(c.share)}%</em></div>`).join("")+"<h2>What each fault did</h2>";
  j.report.forEach(r=>{const b=document.createElement("button");b.className="res";b.innerHTML=`<div class="t"><b>${r.title}</b>${r.km?`<span class="v">${r.km.toLocaleString()} km</span>`:""}</div>`+r.text.map(t=>`<p>${t}</p>`).join("");
   b.onclick=async()=>{if(mode!=="fault")await setMode("fault");fSel=r.index;pSel=-1;fTool="edit";{const q=faults[r.index]?.pts;if(q)centre(...["x","y"].map(k=>q.reduce((a,p)=>a+p[k],0)/q.length))}$$(".res").forEach(x=>x.classList.toggle("on",x===b));view="paint";refresh()};box.append(b)});
+ riverCards(box,j.water.made);
  const add=(t,d,fn)=>{const b=document.createElement("button"),p=document.createElement("p");b.textContent=t;b.style.width="100%";b.onclick=fn;p.className="mut";p.textContent=d;p.style.margin="4px 0 10px";box.append(b,p)};
  box.insertAdjacentHTML("beforeend","<h2>Continue with climates</h2>");
  add("Paint these climates","Puts the climates of this result on your painting, so you can repaint parts of them.",()=>useClimates(j));
@@ -3751,6 +3903,7 @@ async function moveUp(){const v=mv;mv=null;over.style.cursor="";if(!v.at){refres
  const near=q=>{const x=Math.floor(q.x*W),y=Math.floor(q.y*H),r=Math.round(W/45);for(let j=-r;j<=r;j+=3)for(let i=-r;i<=r;i+=3){const X=X1(x+i),Y=y+j;if(X>=0&&Y>=0&&Y<H&&v.m[Y*W+X])return true}return false};
  const place1=(x,y)=>{const[lo,l]=go((x-.5)*sp,latOf(y),false);return[lo/sp+.5,rowOf(l)]};
  const inStep=!traceDue&&fEdited,F=!inStep?faults:faults.map(f=>{if(!v.all&&f.pts.filter(near).length*2<f.pts.length)return f;let last=null;return{...f,pts:f.pts.map((q,i)=>{const h=handle(f,i),[x0,y]=place1(q.x,q.y);let x=x0;if(last!=null&&ring)x-=Math.round(x-last);last=x;const e=.02,hx=h[0]/W,hy=h[1]/H,[a,b]=place1(q.x+hx*e,q.y+hy*e);let dx=a-x;if(ring)dx-=Math.round(dx);return{...q,x,y,hx:q.hx==null?null:dx/e,hy:q.hx==null?null:(b-y)/e}})}});
+ rivers=rivers.map(c=>{if(!v.all&&c.filter(q=>near({x:q[0],y:q[1]})).length*2<c.length)return c;let last=null;return c.map(q=>{let[x,y]=place1(...q);if(last!=null&&ring)x-=Math.round(x-last);last=x;return[x,Math.max(0,Math.min(.99999,y))]})});
  land=L;mount=M;paint=P;zone=Z;tect=null;isEarth=false;handed=false;terrainChanged();if(inStep){fUndo.push(f0);faults=F;traceDue=false;fland=land}else if(mode==="fault")traceDue=hasTerrain();
  if(!fEdited)faults=[];refresh();await makeWorld();if(mode==="fault")await retrace();if(got<had*.9)say("Part of the land moved off the map. Undo brings it back.",6000)}
 
@@ -3782,7 +3935,7 @@ function drawRivers(){const m=wMin(),u=1/scale,R=result.water.rivers;oc.lineJoin
 const flow=q=>q>=100?Math.round(q/(10**Math.floor(Math.log10(q)-1)))*10**Math.floor(Math.log10(q)-1):q>=10?Math.round(q):+q.toFixed(1);
 let wShown=null;function waterUI(){const w=result&&result.water;$("#wPane").hidden=!w;if(!w)return;const key=w;if(wShown===key)return;wShown=key;
  const top=w.rivers.map((r,i)=>[r,i]).sort((a,b)=>b[0].v.at(-1)-a[0].v.at(-1)).slice(0,6);$("#wT").textContent=top.length?"These form where the simulated rain would run downhill. Largest rivers:":"This land is too dry, too cold or too small for lasting rivers.";
- $("#wList").replaceChildren(...top.map(([r,i],n)=>{const b=document.createElement("button");b.className="res";b.innerHTML=`<div class="t"><b>River ${n+1}</b><span class="v">${r.km.toLocaleString()} km</span></div><div class="m">Roughly ${flow(Math.max(...r.q)).toLocaleString()} m³ of water a second, ends in ${r.end==="sea"?"the sea":r.end==="river"?"a larger river":"a closed basin"}</div>`;
+ $("#wList").replaceChildren(...top.map(([r,i],n)=>{const b=document.createElement("button");b.className="res";b.innerHTML=`<div class="t"><b>River ${n+1}${r.mine?", drawn by you":""}</b><span class="v">${r.km.toLocaleString()} km</span></div><div class="m">Roughly ${flow(Math.max(...r.q)).toLocaleString()} m³ of water a second, ends in ${r.end==="sea"?"the sea":r.end==="river"?"a larger river":"a closed basin"}</div>`;
   b.onclick=()=>{wSel=wSel===i?-1:i;$$("#wList .res").forEach(x=>x.classList.toggle("on",x===b&&wSel===i));const h=r.x.length>>1;centre(((r.x[h]%1)+1)%1,r.y[h]);if(view!=="water"&&!$("#wAll").checked)view="water";refresh()};return b}))}
 for(const id of["wd","wAll"])$("#"+id).oninput=refresh;
 function waterAt(i,x,y){const w=result&&result.water;if(!w)return"";const N={1:"swamp",2:"bog",3:"marsh or floodplain",4:"mangroves",5:"a lake",6:"a salt lake"},t=w.map[i];let s=t?` · likely ${N[t]}`:"",b=null,m=wMin();
@@ -3796,15 +3949,16 @@ function dl(name,href){const a=document.createElement("a");a.href=href;a.downloa
 const text=(n,t,k="text/plain")=>{const u=URL.createObjectURL(new Blob([t],{type:k}));dl(n,u);setTimeout(()=>URL.revokeObjectURL(u),2000)};
 $("#exp").onchange=e=>{const v=e.target.value;e.target.value="";if(!v||!world||busy)return;
  if(v==="height"){work("Drawing the heightmap",async()=>{await follow(true);const j=await api("export",{terrain:enc16(mount),land:enc(land),full});dl("heightmap.png","data:image/png;base64,"+j.image);say("Heightmap saved. Black is 0 m and white is 9,000 m.",5000)});return}
+ if(v==="edit"){saveBiomes();return}
  if(!result)return;
  if(v==="report")text("world report.txt","GEOMAKER REPORT\n\n"+(result.world?faultText():result.report.map(r=>`${r.code} ${r.name} (${r.where}): ${V[r.verdict]}, ${r.share}% of the painted area\n`+[...r.built,...r.why,...r.fix,r.climate].map(t=>"  - "+t).join("\n")).join("\n\n"))+waterText()+`\n\nHeightmap scale: black = 0 m (sea), white = 9,000 m. Highest point ${result.top.toLocaleString()} m.\n`);
  else if(v==="sat")work("Taking the satellite picture",async()=>dl("satellite picture.png",(await satPicture()).src));
  else if(v==="water")riverPicture().then(u=>dl("river map.png",u));
  else dl({climate:"climate map",biomes:"biome map",terrain:"terrain map",rain:"rain map",temp:"temperature map"}[v]+".png","data:image/png;base64,"+result.images[v])};
-$("#saveP").onclick=async()=>{await follow(true);const s={};for(const k of["top","bottom","projection","warming","tilt","preset"])s[k]=$("#"+k).value;s.globe=$("#globe").checked;text("koppen project.json",JSON.stringify({app:"koppen",w:W,h:H,land:enc(land),paint:enc(paint),terrain:enc16(mount),full,fland:fland?enc(fland):null,synced,traceDue,fEdited,zone:enc(zone),priority,handed,faults,tect:tect?{...tect,m0:enc16(tect.m0)}:null,isEarth,seed,mode,s}),"application/json");dirty=false};
+$("#saveP").onclick=async()=>{await follow(true);const s={};for(const k of["top","bottom","projection","warming","tilt","preset"])s[k]=$("#"+k).value;s.globe=$("#globe").checked;text("koppen project.json",JSON.stringify({app:"koppen",w:W,h:H,land:enc(land),paint:enc(paint),terrain:enc16(mount),full,fland:fland?enc(fland):null,synced,traceDue,fEdited,zone:enc(zone),rivers,priority,handed,faults,tect:tect?{...tect,m0:enc16(tect.m0)}:null,isEarth,seed,mode,s}),"application/json");dirty=false};
 $("#loadP").onclick=()=>$("#fPro").click();
 $("#fPro").onchange=e=>{const f=e.target.files[0];e.target.value="";if(f&&sure())work("Loading project",async()=>{let p;try{p=JSON.parse(await f.text())}catch{}if(p?.app!=="koppen")throw Error("That is not a GeoMaker project.");
- setMap(await api("map",{land:p.land,w:p.w,h:p.h}));paint=dec(p.paint);faults=p.faults||[];if(p.zone)zone=dec(p.zone);
+ setMap(await api("map",{land:p.land,w:p.w,h:p.h}));paint=dec(p.paint);faults=p.faults||[];if(p.zone)zone=dec(p.zone);if(Array.isArray(p.rivers))rivers=p.rivers;
  if(p.terrain){mount=decU16(p.terrain);full=!!p.full;tect=p.tect?{...p.tect,m0:decU16(p.tect.m0)}:null;fland=p.fland?dec(p.fland):null;synced=!!p.synced;traceDue=!!p.traceDue;fEdited=!!p.fEdited}
  else{mount=Uint16Array.from(dec(p.mount),v=>v*50);const k=(p.hTop||6000)/65535;if(p.hraw){new Uint16Array(dec(p.hraw).buffer).forEach((v,i)=>{if(land[i])mount[i]=Math.max(mount[i],Math.round(v*k))});full=true}else if(p.tect?.m0)tect={...p.tect,m0:Uint16Array.from(dec(p.tect.m0),v=>v*50)};fEdited=!!faults.length;traceDue=p.mode!=="fault"&&hasTerrain()}
  priority=p.priority||"climate";handed=!!p.handed;isEarth=!!p.isEarth;seed=p.seed||0;mode=p.mode||"paint";for(const k in p.s)if($("#"+k)&&k!=="globe")$("#"+k).value=p.s[k];$("#globe").checked=p.s.globe??(+p.s.top>=75&&+p.s.bottom<=-75);dirty=false;await newWorld()})};
@@ -3843,7 +3997,7 @@ class Handler(BaseHTTPRequestHandler):
         # The custom header keeps other web pages from talking to this program.
         if not self.local() or self.headers.get("X-Koppen") != "1":
             return self.reply(b"{}", code=403)
-        job = {"/api/map": APP.load, "/api/world": APP.make_world, "/api/why": APP.why, "/api/solve": APP.solve, "/api/height": APP.height, "/api/satellite": APP.satellite, "/api/trace": APP.trace, "/api/ground": APP.ground, "/api/export": APP.export,
+        job = {"/api/map": APP.load, "/api/world": APP.make_world, "/api/why": APP.why, "/api/solve": APP.solve, "/api/height": APP.height, "/api/satellite": APP.satellite, "/api/trace": APP.trace, "/api/ground": APP.ground, "/api/export": APP.export, "/api/biomes": APP.biomes,
                "/api/suggest": APP.suggest, "/api/tectonics": APP.tectonics, "/api/drift": APP.drift,
                "/api/drift/climate": APP.drift_climate}.get(self.path)
         if job is None:

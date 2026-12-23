@@ -34,6 +34,7 @@ GeoMaker keeps one terrain, and everything works on it:
 - A **heightmap** you import fills it in. After that it is ordinary terrain, and the picture you imported is no longer used.
 - The **brushes** raise and lower it.
 - The **climates** you paint reshape it when you build: ground is raised, lowered or carved away where a climate needs it.
+- **Rivers** you draw carve valleys into it when you build.
 - **Faults** are a simplified version of it. When you change a fault, the terrain changes with it. When you change the terrain, the faults are traced again.
 - **Export → Heightmap** saves it at any time.
 
@@ -88,6 +89,19 @@ Every result has a **Rivers** view with likely rivers, lakes, swamps, bogs, mars
 - Click a river in the list to highlight it, or point at the map to read what is there.
 - Dashed rivers are often dry.
 
+### Draw your own rivers
+
+1. In **Climates → mountains**, click **Draw river**.
+2. Drag a line from the source to the sea, or to another river. Or click a single spot: the river finds its own way down from there.
+3. Click **Build my world** (or **Raise mountains** in fault mode). A valley is carved into the terrain along your line, and the water follows it.
+
+- The result tells you how long each river is, how much water it carries, how deep it had to cut, and whether it would often be dry. The program does not invent water: a river through a desert stays dashed unless rain falls somewhere along it.
+- Two rivers that meet become one. The later one ends where it reaches the earlier one.
+- A line that starts at the sea and ends inland is turned round.
+- Drawn rivers always cut their valley, also with **Elevation first**.
+- **Erase river** removes them, and the next build fills their valleys back in. If you change the terrain with a brush, a fault or **Edit current biomes** after a build, the valleys up to then become ordinary terrain and stay.
+- With drawn rivers, the exported heightmap includes the same lowlands that the river model uses, so the valleys in it lead to the sea.
+
 Rivers follow the terrain downhill, fed by the simulated rain minus evaporation. Hollows fill up until they spill over. In dry places they may never spill, which leaves a salt lake. Wetlands appear on flat, wet ground close to the level of a river.
 
 If you didn't import a heightmap, the program invents gentle lowland relief to guide the rivers between the mountains.
@@ -124,6 +138,14 @@ Each painted region gets one of these results:
 
 **Let me paint impossible places too** turns off the block. Those places are still checked when you build.
 
+### Edit the biomes of a finished world
+
+- **Edit current biomes** copies the climates of the whole map onto your painting. Repaint the parts you want to change and build again: the terrain changes to fit, and stays as it was where nothing needs to change.
+- **Save biomes** (also **Export → Biomes to edit**) saves them as a PNG in flat colours. **Load biomes** opens it again, on this map or another version of it. You can edit the picture in a paint program first: use the same colours, and grey (214, 212, 202) or white for land that the program may decide.
+- Under **Paint with**, choose **Biomes** to paint whole biomes such as desert or taiga instead of single climates. At every spot the program paints the climate of that biome that is easiest to get there.
+
+A saved biome picture holds only the biomes. To keep the terrain and rivers too, use **Save project**.
+
 ### Terrain brushes
 
 | Brush | What it does |
@@ -135,7 +157,7 @@ Each painted region gets one of these results:
 | Keep low | Marks land that should stay below about 200 m |
 | Erase areas | Removes the "No mountains" and "Keep low" marks only |
 | Erase climate | Removes painted climates only |
-| Erase all | Removes everything under the brush |
+| Erase all | Removes everything under the brush, drawn rivers included |
 
 **Strength** sets how fast Raise land and Lower land work. Lowering land doesn't turn it into sea.
 
@@ -213,7 +235,7 @@ Changing any planet or map setting clears the last result, but keeps your painti
 
 ## Saving
 
-- **Save project** stores the map, painting, faults and settings in one file. **Load project** opens it again.
+- **Save project** stores the map, painting, faults, drawn rivers and settings in one file. **Load project** opens it again.
 - **Export** saves the climate, biome, satellite, terrain, river, rain and temperature maps and a 16-bit heightmap as PNG images, plus a text report.
 
 `Ctrl+Z` (`Cmd+Z` on a Mac) undoes the last change.
@@ -290,7 +312,8 @@ This is a fast, worldbuilding-grade model rather than a research geodynamics sim
 - **Filling hollows** uses the priority-flood method (Barnes, Lehman and Mulla, 2014, *Computers & Geosciences*, 62, 117-127).
 - **Flow** goes from each cell to its steepest lower neighbour. Rivers lose some water while crossing dry land.
 - **Wetlands** are scored from slope, height above the nearest river, and rain compared with evaporation. The wettest few percent of land are shown.
-- **Not included:** groundwater, glaciers, dams, and rivers carving their own valleys.
+- **Drawn rivers** are carved with a bed that never rises on its way down. Where a line stops inland, the rest is the shortest way to water that climbs as little as possible. Valleys are about as wide as a cell of the river grid (420 across), and are too narrow to change the simulated climate.
+- **Not included:** groundwater, glaciers, dams, and natural rivers carving their own valleys.
 
 ## Running tests
 
