@@ -11,7 +11,7 @@ Climates use the 30 classes of the [Köppen climate classification](https://en.w
 
 ## Install and run
 
-You need Python 3.8 or newer. Download the whole project: the program needs `drift.py`, `rivers.py` and the `data` folder next to it.
+You need Python 3.8 or newer. Download the whole project: the program needs `drift.py`, `rivers.py`, `routes.py` and the `data` folder next to it.
 
 ```
 python -m pip install pillow numpy
@@ -100,6 +100,37 @@ Every result has a **Rivers** view with likely rivers, lakes, swamps, bogs, mars
 Rivers follow the terrain downhill, fed by the simulated rain minus evaporation. Hollows fill up until they spill over. In dry places they may never spill, which leaves a salt lake. Wetlands appear on flat, wet ground close to the level of a river.
 
 If you didn't import a heightmap, the program invents gentle lowland relief to guide the rivers between the mountains.
+
+## Travel routes
+
+Click **Travel routes** at the top to see where people would likely travel in your world on foot, by river boat and by sailing ship. If you have not built the world yet, it is built first. You can also open the **Travel** view of any result.
+
+- **White dots** are places where people would likely gather: mild climates, fresh water, river mouths and harbours. 1 is the largest.
+- **Brown** is over land, **blue** is by river boat and **yellow** is by ship. The thicker the line, the busier the route. Arrows on a sea route mean that nearly everyone sails it that way.
+- **Ocean currents** are the small arrows. Red ones carry warm water away from the equator, blue ones bring cold water back. Point at the sea to read the speed.
+- **Ships** can cross the oceans, stay near coasts, or not exist yet.
+- **Route detail** shows only the main routes or all of them.
+- Click a journey in the list to see the way out (white) and the way back (green, dashed). With the wind and current behind you, one is often much quicker than the other, or goes another way entirely.
+
+### Your own places
+
+- Click **Add places**, then click on land for each city, settlement or other destination. Give it a name and a size, and press **Done adding**. The routes are worked out again with your places in them.
+- Drag a place to move it, or click it to rename it, resize it or delete it. Then press **Update routes**. Larger places attract more traffic. A new name needs no update.
+- Untick **Also show likely places** to join only your own.
+- **Plan a journey:** pick any two places to see the way there and back, how long it takes, and how much of it is by ship, by river and over land.
+- You can add up to 40 places. They are saved with your project, stay when you rebuild the world, and move with the land under **Move land**.
+
+### What makes a route easy or hard
+
+
+| | Effect |
+|---|---|
+| Trade winds and currents beside the equator | Carry ships west. Ships going east do better at higher latitudes, in the westerlies |
+| Calms at the equator | Slow ships down |
+| Mountains | Slow walkers down, so roads look for passes and gaps |
+| Rainforest, desert, tundra, ice and swamps | Slow walkers down. Deserts get worse the further you are from their edge or from a river |
+| Rivers | Carry boats, about 2.5 times faster downstream than upstream. Rapids, small rivers and rivers that dry up do not |
+| Sea ice and open ocean | Ice blocks or slows ships. Coasts are a little safer than the open sea |
 
 ## Satellite view
 
@@ -237,7 +268,7 @@ Changing any planet or map setting clears the last result, but keeps your painti
 ## Saving
 
 - **Save project** stores the map, painting, faults and settings in one file. **Load project** opens it again.
-- **Export** saves the climate, biome, satellite, terrain, river, rain and temperature maps and a 16-bit heightmap as PNG images, plus a text report.
+- **Export** saves the climate, biome, satellite, terrain, river, travel, rain and temperature maps and a 16-bit heightmap as PNG images, plus a text report.
 
 `Ctrl+Z` (`Cmd+Z` on a Mac) undoes the last change.
 
@@ -318,6 +349,13 @@ This is a fast, worldbuilding-grade model rather than a research geodynamics sim
 - **Flow** goes from each cell to its steepest lower neighbour. Rivers lose some water while crossing dry land. The grid is up to 840 cells wide. Which rivers are shown depends mostly on the area they drain, and less on their flow, so that dry regions get rivers too.
 - **Wetlands** are scored from slope, height above the nearest river, and rain compared with evaporation. The wettest few percent of land are shown.
 - **Not included:** groundwater, glaciers, dams, and rivers carving their own valleys.
+
+### Travel routes and ocean currents (`routes.py`)
+
+- **Currents** come from Stommel's (1948) model of a wind-driven ocean, solved for the coastlines of your map: the yearly mean wind pushes the water, and friction and the planet's rotation shape it into gyres with strong currents along western shores. A small drift straight downwind is added. The strength is set so that the sample Earth gets realistic speeds. **Axial tilt** changes the winds and so the currents.
+- **Not included:** density-driven (deep) currents, tides, storms, and monsoon winds that turn round with the seasons. These currents steer ships only. The climate uses its own, simpler pattern of warm and cold coasts.
+- **Routes** are the quickest ways between the places (Dijkstra's algorithm) on a grid of up to 300 by 150 cells. A walker covers 30 km a day on easy ground, a river boat 90 km downstream or 35 km upstream, and a ship up to about 150 km plus or minus the current. Places trade more the larger and nearer they are, and ways that are already in use attract more traffic.
+- Straits, passes and land bridges narrower than a grid cell (about 130 km on a whole planet) can be missed. Travel times are rough: use them to compare routes.
 
 ## Running tests
 

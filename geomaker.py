@@ -13,7 +13,7 @@ shows which climates and biomes follow.
 Install:  python -m pip install pillow numpy
 Run:      python geomaker.py
 It opens in your web browser but runs only on your own computer.
-Keep drift.py, rivers.py and the data folder next to this file.
+Keep drift.py, rivers.py, routes.py and the data folder next to this file.
 
 This is a simplified climate model for worldbuilding, not a scientific one.
 """
@@ -25,6 +25,7 @@ from PIL import Image, ImageDraw, ImageFilter
 from PIL.PngImagePlugin import PngInfo
 from drift import POOL
 from rivers import KINDS, water_map
+from routes import travel_map
 
 # ===========================================================================
 # 1. KÖPPEN CLASSES
@@ -3038,6 +3039,40 @@ class App:
         return self.recall(self.memo, ("satellite", q["scene"], when, clouds, ice),
                            lambda: {"image": png(satellite(*scene, when, clouds, ice, parts))}, 30)
 
+    def routes(self, q):
+        """Likely travel routes and ocean currents of a finished world, worked out when someone asks.
+
+        `stops` are the user's own places as {"x", "y", "size"}; with `auto` false only those are joined."""
+        return self.travel(q)[0]
+
+    def journey(self, q):
+        """The way there and back between two of the places that `routes` gave for the same question."""
+        out, trip = self.travel(q)
+        a, b = int(q["from"]), int(q["to"])
+        if not (0 <= a < len(out["places"]) and 0 <= b < len(out["places"])) or a == b:
+            raise ValueError("Pick two different places.")
+        return {"trip": trip(a, b)}
+
+    def travel(self, q):
+        scene, ships, auto = self.scenes.get(q.get("scene")), q.get("ships", "ocean"), q.get("auto") is not False
+        if scene is None:
+            raise ValueError("This result is no longer in memory. Build the world again, then open the travel routes.")
+        own = [{k: float(p[k]) for k in ("x", "y", "size")} for p in q.get("stops") or []]
+        if len(own) > 40:
+            raise ValueError("You can add up to 40 places of your own.")
+        if not all(math.isfinite(v) for p in own for v in p.values()):
+            raise ValueError("One of your places has no proper position. Remove it and add it again.")
+        for p in own:
+            p["size"] = min(max(p["size"], .05), 1.)
+        def run():
+            def say(s):
+                self.step = s
+            out = travel_map(*scene, ships=ships, say=say, own=own, auto=auto)
+            for k in "uv":
+                out[k] = b64(np.round(out[k] * 100).astype("<i2").tobytes())
+            return out, out.pop("trip")
+        return self.recall(self.memo, ("routes", q["scene"], str(ships), auto, json.dumps(own)), run, 30)
+
     def export(self, q):
         """The terrain on the painting as a 16-bit heightmap."""
         self.need_world()
@@ -3252,14 +3287,33 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 @media(max-width:1000px){body{grid-template-columns:200px 1fr 280px}}
 </style></head><body>
 <header><b>GeoMaker</b>
-<div class="seg" role="group" aria-label="Mode"><button data-mode="paint" aria-pressed="true">Climates → mountains</button><button data-mode="fault" aria-pressed="false">Faults → climates</button></div>
+<div class="seg" role="group" aria-label="Mode"><button data-mode="paint" aria-pressed="true">Climates → mountains</button><button data-mode="fault" aria-pressed="false">Faults → climates</button><button id="goTravel" aria-pressed="false" title="Plot where people would likely travel in this world">Travel routes</button></div>
 <button id="open">Open map</button><button id="addH" disabled title="Start from the terrain in a black and white heightmap">Add heightmap</button><button id="earth">Sample Earth</button><button id="swap" disabled title="Use this if your land is black and your sea is white">Swap land/sea</button>
 <span class="gap"></span>
 <button id="saveP" disabled>Save project</button><button id="loadP">Load project</button>
-<select id="exp" disabled aria-label="Export"><option value="">Export…</option><option value="height">Heightmap, 16-bit (PNG)</option><option value="climate">Climate map (PNG)</option><option value="biomes">Biome map (PNG)</option><option value="sat">Satellite picture (PNG)</option><option value="terrain">Terrain map (PNG)</option><option value="water">River map (PNG)</option><option value="rain">Rain map (PNG)</option><option value="temp">Temperature map (PNG)</option><option value="report">Report (TXT)</option></select>
+<select id="exp" disabled aria-label="Export"><option value="">Export…</option><option value="height">Heightmap, 16-bit (PNG)</option><option value="climate">Climate map (PNG)</option><option value="biomes">Biome map (PNG)</option><option value="sat">Satellite picture (PNG)</option><option value="terrain">Terrain map (PNG)</option><option value="water">River map (PNG)</option><option value="travel">Travel map (PNG)</option><option value="rain">Rain map (PNG)</option><option value="temp">Temperature map (PNG)</option><option value="report">Report (TXT)</option></select>
 <button id="solve" class="main" disabled>Build my world</button>
 <input type="file" id="fMap" accept="image/*" hidden><input type="file" id="fH" accept="image/*,.tif,.tiff" hidden><input type="file" id="fPro" accept=".json" hidden></header>
-<aside id="left"><div id="paintPane"><h2>If they disagree</h2>
+<aside id="left"><div id="tPane" hidden><h2>Travel routes</h2>
+<label class="r"><span style="width:86px">Ships</span><select id="tShips"><option value="ocean">Cross the oceans</option><option value="coast">Stay near coasts</option><option value="none">No ships</option></select></label>
+<label class="r"><span style="width:86px">Route detail</span><input type="range" id="td" min="1" max="10" value="4"><output></output></label>
+<label class="mut"><input type="checkbox" id="tCur" checked> Show ocean currents</label>
+<h2>Your places</h2>
+<div class="tools"><button id="tAdd" aria-pressed="false">Add places</button><button id="tUndo" disabled>Undo</button></div>
+<p class="mut" id="tHelp"></p>
+<div id="tProp" hidden style="border:1px solid var(--line);border-radius:7px;padding:8px 10px;margin:8px 0">
+<label class="r"><span style="width:44px">Name</span><input id="tName" maxlength="60" style="flex:1;min-width:0;padding:4px 6px;border:1px solid var(--line);border-radius:5px"></label>
+<label class="r"><span style="width:44px">Size</span><select id="tSize"><option value="1">Great city or capital</option><option value="0.6">City</option><option value="0.35">Town</option><option value="0.15">Village or outpost</option></select></label>
+<div class="tools" style="margin:0"><button id="tDel">Delete place</button></div></div>
+<div id="tMine"></div>
+<label class="mut"><input type="checkbox" id="tAuto" checked> Also show likely places</label>
+<div class="tools" style="margin-top:8px"><button id="tGo" class="main" hidden>Update routes</button></div>
+<h2>Plan a journey</h2>
+<label class="r"><span style="width:44px">From</span><select id="tFrom"></select></label>
+<label class="r"><span style="width:44px">To</span><select id="tTo"></select></label>
+<div id="tPlan"></div>
+<h2>Main journeys</h2><p class="mut" id="tT"></p><div id="tList"></div></div>
+<div id="paintPane"><h2>If they disagree</h2>
 <div class="tools" role="group" aria-label="Priority"><button data-pri="climate">Climate first</button><button data-pri="elevation">Elevation first</button></div>
 <p class="mut" id="priT"></p>
 <h2>Climate brushes</h2>
@@ -3355,7 +3409,7 @@ let mode="paint",tect=null,faults=[],fUndo=[],fEdited=false,synced=false,fCur=nu
 let zone,priority="climate",stale=false,built=null,traceDue=false,handed=false,full=false,base=null,himp=null,wet=null,veil=null,wSel=-1;
 let W=0,H=0,land,paint,mount,world=null,result=null,view="paint",tool="paint",sel=0,undo=[],scale=1,imgs={},mark=null,mouse=null,busy=0,dirty=false;
 const map=$("#map"),over=$("#over"),mc=map.getContext("2d");let oc=over.getContext("2d");
-const VIEWS=[["paint","My painting"],["natural","Natural climate"],["climate","Final climate"],["biomes","Biomes"],["sat","Satellite"],["terrain","Terrain"],["water","Rivers"],["rain","Rain"],["temp","Temperature"]];
+const VIEWS=[["paint","My painting"],["natural","Natural climate"],["climate","Final climate"],["biomes","Biomes"],["sat","Satellite"],["terrain","Terrain"],["water","Rivers"],["travel","Travel"],["rain","Rain"],["temp","Temperature"]];
 const enc=u=>{let s="";for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode.apply(null,u.subarray(i,i+32768));return btoa(s)};
 const enc16=a=>enc(new Uint8Array(a.buffer,a.byteOffset,a.byteLength)),decU16=s=>new Uint16Array(dec(s).buffer);
 const dec=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0)), dec16=s=>new Int16Array(dec(s).buffer);
@@ -3374,7 +3428,7 @@ VIEWS.forEach(([k,n])=>{const b=document.createElement("button");b.textContent=n
 const TIP={paint:"",sea:"Turns land into water. Any size works: a lake, an inland sea or a new coast. Large water makes the land around it milder and wetter.",dry:"Turns water into flat land.",unpaint:"Removes painted climates only.",mount:"Builds up natural ridges. Hold still or go over a spot again to make it higher, up to the peak height.",lower:"Wears land down, all the way to sea level if you keep going.",unmount:"Flattens the terrain. Climates and marked areas stay.",avoid:"Marks land where nothing may rise above about 1,000 m.",low:"Marks land that should stay below about 200 m.",unzone:"Removes “No mountains” and “Keep low” marks only.",erase:"Removes climates, mountains and marks."};
 function setTool(t){tool=t;$$("[data-tool]").forEach(b=>b.classList.toggle("on2",b.dataset.tool===t));$("#hRow").hidden=t!=="mount";$("#sRow").hidden=t!=="mount"&&t!=="lower";$("#toolT").textContent=TIP[t];$("#toolT").hidden=!TIP[t];moveMode=null;
  refresh();if(t==="paint")fresh()}
-function setView(v){view=v;driftHide();refresh();if(v==="sat")loadSat();if(v==="natural")fresh()}
+function setView(v){view=v;tAdding=false;driftHide();refresh();if(v==="sat")loadSat();if(v==="travel")loadTravel();if(v==="natural")fresh()}
 // Terrain strokes only mark the climate as out of date. It is worked out again when it is needed.
 async function fresh(){if(stale&&W&&!busy)await makeWorld()}
 function setPriority(p){if(busy)return;priority=p;if(W&&(zone.some(v=>v)||hasTerrain())){stale=true;dirty=true;dropResult()}refresh();if(tool==="paint"&&mode==="paint")fresh()}
@@ -3392,16 +3446,16 @@ let cellOf=null;
 function tierAt(c,i){return world?world.tier[c*world.gw*world.gh+cellOf[i]]:1}
 function refresh(){
  const ready=!!W&&!!world;$("#start").hidden=!!W;$("#zoom").hidden=!W;
- $("#swap").disabled=!W;$("#addH").disabled=!world;$("#hPane").hidden=mode!=="paint"||!himp||(base||terrain()).mount!==himp.ref;$$("[data-move]").forEach(b=>{b.disabled=!ready;b.classList.toggle("on2",b.dataset.move===moveMode);b.setAttribute("aria-pressed",b.dataset.move===moveMode)});$("#sPane").hidden=view!=="sat"||!result;waterUI();$("#saveP").disabled=!W;$("#solve").disabled=!ready;$("#dRun").disabled=!ready;$("#exp").disabled=!ready;[...$("#exp").options].forEach(o=>o.disabled=!!o.value&&o.value!=="height"&&!result);$("#undo").disabled=!undo.length;$("#clear").disabled=!W;
+ $("#swap").disabled=!W;$("#addH").disabled=!world;$("#hPane").hidden=mode!=="paint"||!himp||(base||terrain()).mount!==himp.ref;$$("[data-move]").forEach(b=>{b.disabled=!ready;b.classList.toggle("on2",b.dataset.move===moveMode);b.setAttribute("aria-pressed",b.dataset.move===moveMode)});$("#sPane").hidden=view!=="sat"||!result;waterUI();travelUI();$("#saveP").disabled=!W;$("#solve").disabled=!ready;$("#dRun").disabled=!ready;$("#exp").disabled=!ready;[...$("#exp").options].forEach(o=>o.disabled=!!o.value&&o.value!=="height"&&!result);$("#undo").disabled=!undo.length;$("#clear").disabled=!W;
  $$("#tabs button").forEach(b=>{b.setAttribute("aria-selected",b.dataset.v===view);b.disabled=b.dataset.v==="paint"?!W:b.dataset.v==="natural"?!world:!result;
   if(b.dataset.v==="paint")b.textContent=mode==="fault"?"My faults":"My painting";if(b.dataset.v==="natural")b.textContent=mode==="fault"?"Without mountains":"Natural climate"});
- $$("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.mode===mode));$("#paintPane").hidden=mode!=="paint";$("#faultPane").hidden=mode!=="fault";
+ $$("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.mode===mode&&view!=="travel"));$("#goTravel").setAttribute("aria-pressed",view==="travel");$("#goTravel").disabled=!ready;const trek=view==="travel"&&!!result;$("#paintPane").hidden=mode!=="paint"||trek;$("#faultPane").hidden=mode!=="fault"||trek;
  $("#solve").textContent=mode==="fault"?"Raise mountains":"Build my world";faultUI();
  $$("[data-pri]").forEach(b=>{b.classList.toggle("on2",b.dataset.pri===priority);b.setAttribute("aria-pressed",b.dataset.pri===priority)});
  $("#priT").textContent=priority==="climate"?"Your climates win. The terrain changes to fit them: ground is raised, lowered or carved away where needed.":"Your terrain and marked areas win. The program may add mountains, but never lowers yours.";
  $$("[data-tool]").forEach(b=>b.classList.toggle("on2",b.dataset.tool===tool&&!moveMode));
- $$(".cls").forEach((b,i)=>{b.classList.toggle("on",i===sel&&tool==="paint"&&!moveMode);b.classList.toggle("no",ready&&world.never[i])});
- $$("input[type=range]").forEach(r=>{const o=r.nextElementSibling;if(o)o.textContent=r.id==="warming"?(r.value>0?"+":"")+r.value+" °C":r.id==="tilt"?r.value+"°":r.id==="mh"?(+r.value).toLocaleString()+" m":r.id==="ms"?r.value+"%":r.id==="fSpeed"?r.value+" cm/yr":r.id==="hc"||r.id==="hh"?(+r.value).toLocaleString()+" m":r.id==="hw"?r.value+" km":r.id==="hTop"?(+r.value).toLocaleString()+" m":r.id==="wd"?r.value+" of 10":r.id==="sMon"?MONTHS[r.value]:r.id==="sIce"?(+r.value?Math.abs(r.value)+(r.value>0?"° more":"° less"):"Normal"):r.id==="dt"?(dBack&&+r.value?"-":"")+r.value+" Myr from now":r.value});
+ $$("#list .cls").forEach((b,i)=>{b.classList.toggle("on",i===sel&&tool==="paint"&&!moveMode);b.classList.toggle("no",ready&&world.never[i])});
+ $$("input[type=range]").forEach(r=>{const o=r.nextElementSibling;if(o)o.textContent=r.id==="warming"?(r.value>0?"+":"")+r.value+" °C":r.id==="tilt"?r.value+"°":r.id==="mh"?(+r.value).toLocaleString()+" m":r.id==="ms"?r.value+"%":r.id==="fSpeed"?r.value+" cm/yr":r.id==="hc"||r.id==="hh"?(+r.value).toLocaleString()+" m":r.id==="hw"?r.value+" km":r.id==="hTop"?(+r.value).toLocaleString()+" m":r.id==="wd"||r.id==="td"?r.value+" of 10":r.id==="sMon"?MONTHS[r.value]:r.id==="sIce"?(+r.value?Math.abs(r.value)+(r.value>0?"° more":"° less"):"Normal"):r.id==="dt"?(dBack&&+r.value?"-":"")+r.value+" Myr from now":r.value});
  draw()}
 let dpr=1,z=1,ox=0,oy=0,sw=1,sh=1;
 const round=()=>!!world&&world.lonspan>340,wx=x=>round()?((x%W)+W)%W:x;
@@ -3419,10 +3473,12 @@ let raf=0;function draw(){if(!raf)raf=requestAnimationFrame(()=>{raf=0;drawNow()
 function drawNow(){if(!W||map.width!==W)return;
  const key=$("#key");key.hidden=true;if(!$("#driftImg").hidden)return;
  if(view==="sat"&&!imgs.sat){drawOver();return}
- if(imgs[view]||view==="water"&&imgs.terrain){mc.drawImage(imgs[view]||imgs.terrain,0,0);
-  if(view==="water"&&veil)mc.drawImage(veil,0,0);
+ const pic=imgs[view]||(view==="water"?imgs.terrain:view==="travel"?imgs.biomes:null);
+ if(pic){mc.drawImage(pic,0,0);
+  if((view==="water"||view==="travel")&&veil)mc.drawImage(veil,0,0);
   if(wet&&(view==="water"||$("#wAll").checked&&view!=="sat"))mc.drawImage(wet,0,0);
   if(view==="water")legend([["#1450a0","River"],["repeating-linear-gradient(90deg,#1450a0 0 4px,#fff 4px 7px)","Often dry"],...result.water.names.map(n=>[`rgb(${WC[n.id]})`,`${n.name}, ${n.share<.1?"under 0.1":n.share}% of land`])]);
+  if(view==="travel"&&tLast())legend([[TC.land,"On foot, with pack animals or carts"],[TC.river,"By river boat"],...($("#tShips").value==="none"?[]:[[TC.sea,"By ship (arrows: mostly one way)"]]),...($("#tCur").checked?[[SC[1],"Current carrying warm water away from the equator"],[SC[-1],"Current carrying cold water towards it"],[SC[0],"Current along the equator or the latitude"]]:[])]);
   if(view==="terrain")legend([["rgb(112,150,98)","Lowland"],["rgb(186,146,98)","2,000 m"],["rgb(150,138,134)","4,000 m"],["#fff","Above 5,500 m"]]);
   if(view==="biomes")legend(B.filter((b,i)=>result.biomes.has(i)).map(([n,c])=>[`rgb(${c})`,n]));
   if(view==="rain")legend([["rgb(226,214,160)","250 mm a year"],["rgb(170,208,158)","500 mm"],["rgb(92,178,168)","1,000 mm"],["rgb(40,116,168)","2,000 mm"]]);
@@ -3447,7 +3503,8 @@ function drawOver(){const vw=Math.min(sw,W*scale),x0=round()?(sw-vw)/2:Math.max(
 function drawMarks(vx,ve){
  if(world&&view!=="sat"){oc.font=`${11/scale}px system-ui`;oc.lineWidth=1/scale;
   for(const l of[0,30,-30,60,-60]){const L=world.lat;if(l>L[0]||l<L[H-1])continue;let y=L.findIndex(v=>v<=l);oc.strokeStyle=l?"#ffffff55":"#ffffffaa";oc.beginPath();oc.moveTo(vx,y);oc.lineTo(ve,y);oc.stroke();oc.fillStyle="#fffc";oc.fillText(l?Math.abs(l)+"°"+(l>0?"N":"S"):"Equator",vx+4/scale,y-3/scale)}}
- if(result&&result.water&&(view==="water"||$("#wAll").checked&&imgs[view]&&view!=="sat"))drawRivers();
+ if(result&&result.water&&(view==="water"||$("#wAll").checked&&(imgs[view]||view==="travel")&&view!=="sat"))drawRivers();
+ if(view==="travel")drawTravel();
  if(mark)for(const o of wraps()){oc.strokeStyle="#fff";oc.lineWidth=5/scale;const c=()=>{oc.beginPath();oc.arc(mark[0]*W+o,mark[1]*H,20/scale,0,7);oc.stroke()};c();oc.strokeStyle="#111";oc.lineWidth=2/scale;c()}
  if(mv){drawMove();return}
  if(mode==="fault"){if(view==="paint"||$("#fShow").checked)drawFaults();return}
@@ -3455,7 +3512,7 @@ function drawMarks(vx,ve){
 function pos(e){const r=over.getBoundingClientRect();return[(e.clientX-r.left-ox)/scale,(e.clientY-r.top-oy)/scale]}
 // The old arrays go on the undo pile and stay as they are. Work goes on with copies.
 function snap(){undo.push({paint,zone,...terrain(),faults:structuredClone(faults),fEdited,handed});paint=paint.slice();zone=zone.slice();mount=mount.slice();if(undo.length>20)undo.shift()}
-function unsnap(u){paint=u.paint;zone=u.zone;handed=u.handed;faults=u.faults;fEdited=u.fEdited;fSel=pSel=-1;putTerrain(u)}
+function unsnap(u){if(u.stops)stops=u.stops;paint=u.paint;zone=u.zone;handed=u.handed;faults=u.faults;fEdited=u.fEdited;fSel=pSel=-1;putTerrain(u)}
 let down=false,last=null,blocked=0,placed=0;
 // Brush strokes follow the grain of the land: a warped outline and ridges instead of a smooth dome.
 let grain=null;function makeGrain(){if(grain&&grain.w===W&&grain.h===H)return;const N=W*H,A=new Float32Array(N),B=new Float32Array(N),ridge=new Float32Array(N),keep=new Float32Array(N).fill(1);
@@ -3487,8 +3544,8 @@ function dab(x,y){if(sculpts())return sculpt(x,y);if(shores())return shore(x,y);
 function stroke(a,b){const n=Math.max(1,Math.ceil(Math.hypot(b[0]-a[0],b[1]-a[1])/(+$("#size").value/scale/3)));for(let i=1;i<=n;i++)dab(a[0]+(b[0]-a[0])*i/n,a[1]+(b[1]-a[1])*i/n);dirty=true;draw()}
 const touch=new Map;let pan=null,pinch=null,space=false;
 function startPan(e,tap){over.setPointerCapture(e.pointerId);pan={x:e.clientX,y:e.clientY,ox,oy,tap,moved:false};over.style.cursor="grabbing"}
-function abandon(){if(down){down=false;const u=undo.pop();if(u)unsnap(u)}mv=null;if(drag){if(drag.t==="new"){draft.pts.pop();if(!draft.pts.length)draft=null}else if(drag.moved)faults=drag.before.faults;drag=null}pan=null;refresh()}
-function endPan(){const p=pan;pan=null;over.style.cursor="";if(p&&!p.moved&&p.tap)say(p.tap,3000)}
+function abandon(){if(down){down=false;const u=undo.pop();if(u)unsnap(u)}mv=null;if(tDrag){stops=tDrag.before;tDrag=null}if(drag){if(drag.t==="new"){draft.pts.pop();if(!draft.pts.length)draft=null}else if(drag.moved)faults=drag.before.faults;drag=null}pan=null;refresh()}
+function endPan(){const p=pan;pan=null;over.style.cursor="";if(p&&!p.moved&&p.at)return addStop(p.at);if(p&&!p.moved&&p.tap)say(p.tap,3000)}
 over.addEventListener("wheel",e=>{e.preventDefault();if(!W||busy)return;const r=over.getBoundingClientRect(),d=e.deltaY*(e.deltaMode===1?30:1);zoomTo(z*Math.exp(-Math.max(-120,Math.min(120,d))*(e.ctrlKey?.01:.002)),e.clientX-r.left,e.clientY-r.top);mouse=pos(e);drawOver()},{passive:false});
 over.oncontextmenu=e=>e.preventDefault();
 $("#zIn").onclick=()=>zoomTo(z*1.5);$("#zOut").onclick=()=>zoomTo(z/1.5);$("#zFit").onclick=()=>fitView();function fitView(){ox=NaN;z=1;scale=fit();place();drawOver()}
@@ -3498,6 +3555,7 @@ addEventListener("keyup",e=>{if(e.key===" "){space=false;if(!pan)over.style.curs
 over.onpointerdown=e=>{if(!world||busy)return;
  if(e.pointerType==="touch"){touch.set(e.pointerId,[e.clientX,e.clientY]);if(touch.size===2){abandon();const[a,b]=[...touch.values()];pinch={d:Math.hypot(a[0]-b[0],a[1]-b[1])||1,z,x:(a[0]+b[0])/2,y:(a[1]+b[1])/2};return}if(touch.size>2)return}
  if(e.button===1||e.button===2||space){e.preventDefault();startPan(e);return}if(e.button)return;
+ if(view==="travel"&&result){tDown(e);return}
  if(view!=="paint"){startPan(e,mode==="fault"?"Switch to “My faults” to edit the lines.":"Switch to “My painting” to change the map.");return}
  if(moveMode)return moveDown(e);
  if(mode==="fault")return fDown(e); over.setPointerCapture(e.pointerId);snap();if(shores()){makeGrain();land=land.slice();if(fland)fland=fland.slice()}if(sculpts()){makeGrain();cov=new Float32Array(W*H);crest=new Float32Array(W*H);}down=true;blocked=placed=0;last=pos(e);stroke(last,last);
@@ -3505,10 +3563,10 @@ over.onpointerdown=e=>{if(!world||busy)return;
 over.onpointermove=e=>{if(touch.has(e.pointerId))touch.set(e.pointerId,[e.clientX,e.clientY]);
  if(pinch){if(touch.size>=2){const[a,b]=[...touch.values()],r=over.getBoundingClientRect(),x=(a[0]+b[0])/2,y=(a[1]+b[1])/2;ox+=x-pinch.x;oy+=y-pinch.y;pinch.x=x;pinch.y=y;zoomTo(pinch.z*Math.hypot(a[0]-b[0],a[1]-b[1])/pinch.d,x-r.left,y-r.top)}return}
  if(pan){const dx=e.clientX-pan.x,dy=e.clientY-pan.y;if(Math.hypot(dx,dy)>3)pan.moved=true;ox=pan.ox+dx;oy=pan.oy+dy;place();drawOver();return}
- mouse=pos(e);if(mv){moveDrag();return}if(mode==="fault"&&!moveMode){fMove(e);info();return}if(down){stroke(last,mouse);last=mouse}else drawOver();info()};
+ mouse=pos(e);if(mv){moveDrag();return}if(tDrag){tMove();return}if(view==="travel")over.style.cursor=!tAdding&&stopAt(mouse)>=0?"grab":"";if(mode==="fault"&&!moveMode){fMove(e);info();return}if(down){stroke(last,mouse);last=mouse}else drawOver();info()};
 over.onpointerleave=()=>{mouse=null;drawOver()};
 over.onpointercancel=e=>{touch.delete(e.pointerId);if(!touch.size)pinch=null;abandon()};
-over.onpointerup=async e=>{touch.delete(e.pointerId);if(pinch){if(!touch.size)pinch=null;return}if(pan){endPan();return}if(mv)return moveUp();if(mode==="fault")return fUp(e);if(!down)return;down=false;const p=pos(e);
+over.onpointerup=async e=>{touch.delete(e.pointerId);if(pinch){if(!touch.size)pinch=null;return}if(pan){endPan();return}if(mv)return moveUp();if(tDrag)return tUp();if(mode==="fault")return fUp(e);if(!down)return;down=false;const p=pos(e);
  const u=undo.at(-1),differs=(a,b)=>a.some((v,i)=>v!==b[i]);
  if(shores()&&u){if(!differs(u.land,land)){undo.pop();unsnap(u)}else if(!land.some(v=>v)||land.every(v=>v)){undo.pop();unsnap(u);say("The map needs both land and sea.",4000)}else{terrainChanged();if(result===null)drawNow()}}
  else if(tool!=="paint"&&tool!=="unpaint"&&u){if(differs(u.mount,mount))terrainChanged();else{mount=u.mount;if(differs(u.zone,zone)){stale=true;dirty=true;dropResult()}}}else if(u){mount=u.mount;zone=u.zone}
@@ -3516,20 +3574,20 @@ over.onpointerup=async e=>{touch.delete(e.pointerId);if(pinch){if(!touch.size)pi
  refresh()};
 function info(){const el=$("#info");if(!mouse||!world){return}
  const x=Math.floor(wx(mouse[0])),y=Math.floor(mouse[1]);if(x<0||y<0||x>=W||y>=H)return;const la=world.lat[y],i=y*W+x,lt=Math.abs(la).toFixed(1)+"°"+(la>=0?"N":"S");
- const done=result&&["climate","biomes","sat","terrain","water","rain","temp"].includes(view);
- if(!(done&&result.land||land)[i]){el.innerHTML=lt+", sea";return}
+ const done=result&&["climate","biomes","sat","terrain","water","travel","rain","temp"].includes(view);
+ if(!(done&&result.land||land)[i]){el.innerHTML=lt+", sea"+(done?currentAt(i):"")+(view==="travel"?travelAt(x,mouse[1]):"");return}
  const g=done?result.g:mode==="fault"?world.bare:world.g,c=cellOf[i];let k=done?result.final[c]:g.k[c];if(k<0){el.innerHTML=lt+", coast";return}
  let s=`${lt} · ${done?"Final":mode==="fault"?"Without mountains the":"Natural"} climate${!done&&mode==="fault"?" is":""} <b>${C[k].code} ${C[k].name}</b> · coldest month ${g.tmin[c]} °C, hottest ${g.tmax[c]} °C · ${g.rain[c].toLocaleString()} mm of rain a year`;
  const h=g.high[c]+g.ridge[c];if(done&&h>150)s+=` · ground ${g.high[c].toLocaleString()} m`+(g.ridge[c]>150?`, crests ${h.toLocaleString()} m`:"");else if(!done&&mount[i]>40)s+=` · ${mount[i].toLocaleString()} m high`;
  if(zone[i]&&!done)s+=zone[i]===1?" · marked: no mountains":" · marked: keep low";
- if(done)s+=waterAt(i,x,mouse[1]);
+ if(done)s+=waterAt(i,x,mouse[1]);if(view==="travel")s+=travelAt(x,mouse[1]);
  if(mode==="fault"){}
  else if(paint[i]<C.length){s+=`<br>You painted <b>${C[paint[i]].code} ${C[paint[i]].name}</b>`;if(done)s+=result.status[c]===2?" · refused here":result.status[c]===1?" · accepted":""}
  else if(view==="paint"&&tool==="paint")s+=`<br>${C[sel].code} needs: ${C[sel].need}`;
  el.innerHTML=s}
 
 // loading
-function setMap(j){driftClear();clearTimeout(gT);gT=0;W=j.w;H=j.h;land=dec(j.land);paint=new Uint8Array(W*H).fill(255);mount=new Uint16Array(W*H);zone=new Uint8Array(W*H);stale=false;built=null;traceDue=false;handed=false;full=false;base=null;himp=null;fland=fs=null;synced=false;fCur=null;moveMode=mv=null;wet=null;wSel=-1;undo=[];result=null;world=null;imgs={};mark=null;view="paint";tect=null;faults=[];fUndo=[];fEdited=false;fSel=-1;pSel=-1;draft=null;seed=0;isEarth=false;$("#info").textContent="";mouse=null;z=1;ox=NaN;emptyReport();layout()}
+function setMap(j){driftClear();stops=[];tUndo=[];tOn=-1;tAdding=false;$("#tAuto").checked=true;clearTimeout(gT);gT=0;W=j.w;H=j.h;land=dec(j.land);paint=new Uint8Array(W*H).fill(255);mount=new Uint16Array(W*H);zone=new Uint8Array(W*H);stale=false;built=null;traceDue=false;handed=false;full=false;base=null;himp=null;fland=fs=null;synced=false;fCur=null;moveMode=mv=null;wet=null;wSel=-1;undo=[];result=null;world=null;imgs={};mark=null;view="paint";tect=null;faults=[];fUndo=[];fEdited=false;fSel=-1;pSel=-1;draft=null;seed=0;isEarth=false;$("#info").textContent="";mouse=null;z=1;ox=NaN;emptyReport();layout()}
 const grid=g=>Object.fromEntries(Object.entries(g).map(([k,v])=>[k,dec16(v)]));
 const keptCells=t=>t?{high:t.high,ridge:t.ridge,m0:enc16(t.m0)}:null;
 async function newWorld(){const t=base||{land,mount,tect,full},q={land:enc(t.land),terrain:t.mount.some(v=>v)?enc16(t.mount):null,full:t.full,kept:keptCells(t.tect),zones:zone.some(v=>v)?enc(zone):null,priority,wrap:$("#globe").checked};for(const k of["top","bottom","warming","tilt"]){if($("#"+k).value==="")throw Error("Fill in both latitudes.");q[k]=+$("#"+k).value}q.projection=$("#projection").value;
@@ -3554,7 +3612,8 @@ $("#earth").onclick=$("#earth2").onclick=()=>{if(sure())work("Loading",async()=>
 $("#swap").onclick=()=>{if(sure())work("Swapping",async()=>{setMap(await api("map",{land:enc(land),w:W,h:H,invert:true}));dirty=false;await newWorld()})};
 $("#undo").onclick=async()=>{const u=undo.pop();if(!u)return;if(u.zone.some((v,i)=>v!==zone[i])){stale=true;dropResult()}unsnap(u);setView("paint");if(tool==="paint")await fresh()};
 $("#clear").onclick=async()=>{snap();paint.fill(255);handed=false;mount.fill(0);zone.fill(0);tect=null;full=false;faults=[];fEdited=false;fSel=pSel=-1;fs=fland=null;terrainChanged();traceDue=false;setView("paint");if(tool==="paint")await fresh()};
-addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key==="z"&&!busy&&!/number/.test(e.target.type)){e.preventDefault();$(mode==="fault"?"#fUndo":"#undo").click()}
+addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key==="z"&&!busy&&!/number/.test(e.target.type)){e.preventDefault();$(view==="travel"?"#tUndo":mode==="fault"?"#fUndo":"#undo").click();return}
+ if(view==="travel"){if(busy||/INPUT|SELECT|BUTTON/.test(e.target.tagName))return;if(e.key==="Escape"){if(tAdding)tDone();else{tOn=-1;refresh()}}else if(/Delete|Backspace/.test(e.key)&&stops[tOn]){e.preventDefault();$("#tDel").click()}return}
  if(mode==="fault"&&!busy&&!/INPUT|SELECT|BUTTON/.test(e.target.tagName)||mode==="fault"&&draft&&!busy){if(e.key==="Enter"&&draft){e.preventDefault();finish()}else if(e.key==="Escape"){draft=null;pSel=fSel=-1;refresh()}else if(/Delete|Backspace/.test(e.key)&&!draft){e.preventDefault();removeSel()}}});
 
 // solving
@@ -3643,7 +3702,7 @@ async function retrace(){if(!traceDue)return;fUndo=[];if(fEdited&&faults.length)
 const traceAll=()=>work("Turning your terrain into fault lines",async()=>{let f=traceDue&&built;if(!f){if(stale)await newWorld();f=await api("trace",{})}takeFaults(f.faults);fCur=f.currents||null;traceDue=false;fland=land;fs=inStep(faults);view="paint";
    if(faults.length)say(`${faults.length} fault ${faults.length===1?"line":"lines"} traced from your terrain. Change a line and the terrain changes with it.`,8000);else say("This terrain is too flat to need any faults.",5000)});
 $("#fTrace").onclick=()=>{if(world&&hasTerrain()&&!busy&&(!fEdited||!faults.length||confirm("This replaces all your fault lines with new ones traced from the terrain. Undo brings them back. Continue?")))follow(true).then(traceAll)};
-$$("[data-mode]").forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
+$$("[data-mode]").forEach(b=>b.onclick=()=>{if(busy)return;if(view==="travel")setView("paint");setMode(b.dataset.mode)});
 async function loadSuggestion(){const j=await api("suggest",{seed,earth:isEarth});faults=j.faults;fSel=pSel=-1;draft=null;fEdited=false;synced=false;fCur=null;$("#sugT").textContent=`${j.title}: ${faults.length} fault ${faults.length===1?"line":"lines"}.`;view="paint"}
 const sug=d=>{if(!world)return;work("Reading the coastlines for likely faults",async()=>{fSnap();seed=Math.max(0,seed+d);const had=hasTerrain();await loadSuggestion();fEdited=fTouched=true;if(had)await raiseGround()})};
 $("#sNext").onclick=()=>sug(1);$("#sPrev").onclick=()=>sug(-1);
@@ -3670,7 +3729,7 @@ function putGround(from,s,j,done){const l=land.slice(),m=mount.slice(),sync=s.sy
 const zonesNow=()=>priority==="elevation"&&zone.some(v=>v)?enc(zone):null;
 async function follow(now){if(gRun)await gRun;if(!gT&&now)return;if(busy&&!now||drag){if(gT){clearTimeout(gT);gT=setTimeout(()=>follow(),300)}return}
  clearTimeout(gT);gT=0;gRun=raiseGround().catch(e=>{say(e.message==="Failed to fetch"?"The program is not running any more. Start it again from your terminal.":e.message);return true});const ok=await gRun;gRun=null;if(!ok&&now)await follow(true)}
-$("#fUndo").onclick=()=>{const u=fUndo.pop();if(!u)return;clearTimeout(gT);gT=0;faults=u.faults;seed=u.seed;fEdited=u.fEdited;$("#sugT").textContent=u.sug;putTerrain(u.t);fSel=pSel=-1;draft=null;view="paint";refresh()};
+$("#fUndo").onclick=()=>{const u=fUndo.pop();if(!u)return;clearTimeout(gT);gT=0;faults=u.faults;seed=u.seed;fEdited=u.fEdited;$("#sugT").textContent=u.sug;if(u.stops)stops=u.stops;putTerrain(u.t);fSel=pSel=-1;draft=null;view="paint";refresh()};
 $("#isl").onchange=()=>{if(fEdited){fSnap();touched()}};
 $("#fClear").onclick=()=>{if(!faults.length)return;fSnap();faults=[];fSel=pSel=-1;touched()};
 $$("[data-ft]").forEach(b=>b.onclick=()=>{fTool=b.dataset.ft;draft=null;view="paint";refresh()});
@@ -3747,7 +3806,7 @@ function fMove(){if(!drag){if(view==="paint"){const h=fTool==="edit"&&hit(mouse)
  drawOver()}
 function fUp(){if(!drag)return;const d=drag;drag=null;if(d.moved){fUndo.push(d.before);const f=faults[fSel];if(f&&round()){const k=Math.floor(f.pts.reduce((a,q)=>a+q.x,0)/f.pts.length);if(k)for(const q of f.pts)q.x-=k}touched()}else refresh()}
 function finish(){if(draft){const p=draft.pts;while(p.length>1&&Math.hypot((p.at(-1).x-p.at(-2).x)*W,(p.at(-1).y-p.at(-2).y)*H)<4/scale)p.pop();if(p.length>1){fSnap();faults.push(draft);fSel=faults.length-1;pSel=-1;fTool="edit";draft=null;touched()}else{draft=null;say("A fault needs at least two points.",3500)}}refresh()}
-const raise=()=>{if(draft)finish();if(!faults.length){say("Draw at least one fault line first, or use a suggestion.");return}work("Raising mountains along the faults",async()=>{clearTimeout(gT);gT=0;if(gRun)await gRun;if(!synced)fSnap();fEdited=true;while(!await raiseGround());
+const raise=()=>{if(draft)finish();if(!faults.length){say("Draw at least one fault line first, or use a suggestion.");return}return work("Raising mountains along the faults",async()=>{clearTimeout(gT);gT=0;if(gRun)await gRun;if(!synced)fSnap();fEdited=true;while(!await raiseGround());
  const j=await api("tectonics",{faults,islands:$("#isl").checked,zones:zonesNow(),currents:fCur,land:enc(fland),ground:{land:enc(land),terrain:enc16(mount),full,kept:keptCells(tect)}});j.g=grid(j.grid);j.final=dec16(j.final);j.land=land;j.classes=dec(j.classes);j.status=new Uint8Array(j.final.length);j.biomes=biomesIn(j.final);result=j;const im={};
  for(const k in j.images){const i=new Image;i.src="data:image/png;base64,"+j.images[k];await i.decode();im[k]=i}imgs=im;setWater();view="biomes";driftHide();pSel=-1;
  const box=$("#report"),n=j.islands;box.innerHTML=`<p>Highest point ${j.top.toLocaleString()} m.${n?` The faults made ${n} new ${n===1?"island or stretch":"islands or stretches"} of coast.`:""}</p><h2>Climates and biomes</h2>`+j.world.map(c=>`<div class="bar"><i style="background:${c.colour}"></i><span><b>${c.code}</b> ${c.name}</span><em>${c.share<1?"&lt;1":Math.round(c.share)}%</em></div>`).join("")+"<h2>What each fault did</h2>";
@@ -3806,6 +3865,7 @@ async function moveUp(){const v=mv;mv=null;over.style.cursor="";if(!v.at){refres
  const near=q=>{const x=Math.floor(q.x*W),y=Math.floor(q.y*H),r=Math.round(W/45);for(let j=-r;j<=r;j+=3)for(let i=-r;i<=r;i+=3){const X=X1(x+i),Y=y+j;if(X>=0&&Y>=0&&Y<H&&v.m[Y*W+X])return true}return false};
  const place1=(x,y)=>{const[lo,l]=go((x-.5)*sp,latOf(y),false);return[lo/sp+.5,rowOf(l)]};
  const own=fEdited&&faults.length>0,was=traceDue,F=!own?faults:faults.map(f=>{if(!v.all&&f.pts.filter(near).length*2<f.pts.length)return f;let last=null;return{...f,pts:f.pts.map((q,i)=>{const h=handle(f,i),[x0,y]=place1(q.x,q.y);let x=x0;if(last!=null&&ring)x-=Math.round(x-last);last=x;const e=.02,hx=h[0]/W,hy=h[1]/H,[a,b]=place1(q.x+hx*e,q.y+hy*e);let dx=a-x;if(ring)dx-=Math.round(dx);return{...q,x,y,hx:q.hx==null?null:dx/e,hy:q.hx==null?null:(b-y)/e}})}});
+ if(stops.length){undo.at(-1).stops=f0.stops=stops;tUndo=[];stops=stops.map(q=>{const i=Math.min(H-1,Math.floor(q.y*H))*W+Math.min(W-1,Math.floor(q.x*W));if(!v.all&&!v.m[i])return q;const[x,y]=place1(q.x,q.y);return{...q,x:ring?((x%1)+1)%1:x,y}}).filter(q=>q.x>=0&&q.x<1&&q.y>=0&&q.y<1);tOn=-1}
  land=L;mount=M;paint=P;zone=Z;tect=null;isEarth=false;handed=false;terrainChanged();fland=null;if(own){fUndo.push(f0);faults=F;fs=fs&&inStep(F);fland=land;traceDue=was}else if(mode==="fault")traceDue=hasTerrain();
  if(!own){faults=[];fs=null}refresh();await makeWorld();if(mode==="fault")await retrace();if(got<had*.9)say("Part of the land moved off the map. Undo brings it back.",6000)}
 
@@ -3848,20 +3908,89 @@ function waterAt(i,x,y){const w=result&&result.water;if(!w)return"";const N={1:"
 function waterText(){const w=result.water;if(!w)return"";return"\n\nRivers and wetlands:\n"+w.names.map(n=>`  - ${n.name}: ${n.share}% of land`).join("\n")+"\n"+[...w.rivers].sort((a,b)=>b.v.at(-1)-a.v.at(-1)).slice(0,20).map((r,i)=>`  - River ${i+1}: ${r.km} km, roughly ${flow(Math.max(...r.q))} m3/s, ends in ${ENDS[r.end]}`).join("\n")}
 async function riverPicture(){const c=document.createElement("canvas");c.width=W;c.height=H;const x=c.getContext("2d"),keep=[oc,scale];x.drawImage(imgs.terrain,0,0);if(veil)x.drawImage(veil,0,0);if(wet)x.drawImage(wet,0,0);oc=x;scale=.75;wSel=-1;drawRivers();[oc,scale]=keep;return c.toDataURL("image/png")}
 
+// ---- travel routes ----
+const TC={land:"#8c2a14",river:"#1450a0",sea:"#ffd24a"},SC={1:"#ff9a86",0:"#a9bccb","-1":"#7fc4ff"};let tSel=-1,tShown=null;
+// The user's own places. Changing them does not touch the climate, only the routes, which are worked out again on request.
+let stops=[],tUndo=[],tOn=-1,tAdding=false,tDrag=null,tPlan=null;
+const esc=t=>String(t).replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
+const tQuery=()=>({scene:result.scene,ships:$("#tShips").value,auto:$("#tAuto").checked,stops:stops.map(({x,y,size})=>({x,y,size}))}),tKey=()=>JSON.stringify(tQuery());
+// The routes for the places as they are now, or nothing if they still have to be worked out. Until then the last ones stay on the map, faded.
+const travel=()=>result?.travel?.[tKey()],tLast=()=>travel()||result?.lastTravel;
+async function getTravel(){const r=result,q=tQuery(),k=JSON.stringify(q);r.travel=r.travel||{};if(!r.travel[k]){const j=await api("routes",q);j.u=dec16(j.u);j.v=dec16(j.v);j.k=k;r.travel[k]=j}return r.lastTravel=r.travel[k]}
+async function loadTravel(){if(!result||busy)return;if(travel()){result.lastTravel=travel();refresh();return}await work("Finding the easiest ways between the places",getTravel)}
+$("#goTravel").onclick=async()=>{if(busy||!world)return;if(!result)await(mode==="fault"?raise():work("Planning",()=>build()));if(result)setView("travel")};
+$("#tShips").onchange=$("#tAuto").onchange=()=>{tSel=-1;dirty=true;refresh();loadTravel()};for(const id of["td","tCur"])$("#"+id).oninput=refresh;
+const own=i=>i!=null&&stops[i],place2=(t,i)=>{const p=t.places[i];return own(p.own)?stops[p.own].name:p.own!=null?"Deleted place":`${p.kind} ${p.n}`},place3=(t,i)=>esc(place2(t,i)),WAYS={sea:"by ship",river:"by river",land:"over land"};
+function tSnap(){tUndo.push(stops);if(tUndo.length>40)tUndo.shift();stops=stops.map(q=>({...q}));dirty=true}
+const solid=(x,y)=>x>=0&&y>=0&&x<W&&y<H&&!!(result.land||land)[Math.floor(y)*W+Math.floor(x)];
+function stopAt(m){let b=-1,d=12/scale;stops.forEach((q,i)=>{for(const o of wraps()){const e=Math.hypot(q.x*W+o-m[0],q.y*H-m[1]);if(e<d){d=e;b=i}}});return b}
+function addStop(m){const x=wx(m[0]),y=m[1];if(!solid(x,y)){say("Places must stand on land.",3000);return}if(stops.length>=40){say("You can add up to 40 places.",3000);return}
+ tSnap();let n=1;while(stops.some(q=>q.name==="Place "+n))n++;stops.push({x:x/W,y:y/H,size:.6,name:"Place "+n});tOn=stops.length-1;refresh()}
+function tDown(e){const m=pos(e),i=tAdding?-1:stopAt(m);if(i<0){startPan(e);if(tAdding)pan.at=m;return}over.setPointerCapture(e.pointerId);tOn=i;tDrag={before:stops,from:m,o:Math.round((m[0]-stops[i].x*W)/W)*W};over.style.cursor="grabbing";refresh()}
+function tMove(){if(!tDrag.moved){if(Math.hypot(mouse[0]-tDrag.from[0],mouse[1]-tDrag.from[1])*scale<4)return;tDrag.moved=true;stops=stops.map(q=>({...q}))}const q=stops[tOn];q.x=(mouse[0]-tDrag.o)/W;q.y=mouse[1]/H;drawOver()}
+function tUp(){const d=tDrag;tDrag=null;over.style.cursor="";if(d.moved){const q=stops[tOn],x=wx(q.x*W);if(!solid(x,q.y*H)){stops=d.before;say("Places must stand on land.",3000)}else{q.x=x/W;tUndo.push(d.before);dirty=true}}refresh()}
+function tDone(){tAdding=false;refresh();if(!travel())loadTravel()}
+$("#tAdd").onclick=()=>{if(busy)return;if(tAdding)tDone();else{tAdding=true;tOn=-1;refresh()}};
+$("#tGo").onclick=()=>{tAdding=false;refresh();loadTravel()};
+$("#tUndo").onclick=()=>{if(!tUndo.length)return;stops=tUndo.pop();tOn=-1;refresh()};
+$("#tDel").onclick=()=>{if(!stops[tOn])return;tSnap();stops.splice(tOn,1);tOn=-1;refresh()};
+$("#tName").onfocus=()=>{tName0=stops};let tName0=null;
+$("#tName").oninput=e=>{if(!stops[tOn])return;if(stops===tName0)tSnap();stops[tOn].name=e.target.value;tMineUI();drawOver()};
+$("#tName").onchange=()=>{if(stops[tOn]&&!stops[tOn].name.trim())stops[tOn].name="Unnamed place";tShown=null;tName0=stops;refresh()};
+$("#tName").onkeydown=e=>{if(e.key==="Enter")e.target.blur()};
+$("#tSize").onchange=e=>{if(!stops[tOn])return;tSnap();stops[tOn].size=+e.target.value;refresh()};
+function tMineUI(){const t=travel();$("#tMine").replaceChildren(...stops.map((q,i)=>{const b=document.createElement("button"),cut=t&&t.places.some(p=>p.own===i&&p.cut),lost=t&&!t.places.some(p=>p.own===i);b.className="cls"+(i===tOn?" on":"");b.innerHTML=`<i style="background:#e8409a;border-radius:50%"></i><span style="color:var(--ink)">${esc(q.name)}${lost?" (now in the sea)":cut?" (no way there)":""}</span>`;
+  b.onclick=()=>{tOn=tOn===i?-1:i;if(tOn===i)centre(q.x,q.y);refresh()};return b}))}
+function tStopsUI(){const q=stops[tOn];$("#tAdd").textContent=tAdding?"Done adding":"Add places";$("#tAdd").classList.toggle("on2",tAdding);$("#tAdd").setAttribute("aria-pressed",tAdding);$("#tUndo").disabled=!tUndo.length;$("#tGo").hidden=!!travel()||tAdding;
+ $("#tHelp").textContent=tAdding?"Click on land to put a place there, and give it a name below. Press “Done adding” to work out the routes.":stops.length?"Drag a place to move it. Click it to rename it, change its size or delete it.":"Add your own cities, settlements or other destinations. Routes will lead to them.";
+ $("#tProp").hidden=!q;if(q){if(document.activeElement!==$("#tName"))$("#tName").value=q.name;const o=[...$("#tSize").options].sort((a,b)=>Math.abs(a.value-q.size)-Math.abs(b.value-q.size))[0];$("#tSize").value=o.value}tMineUI()}
+async function planTrip(){const t=travel(),a=$("#tFrom").value,b=$("#tTo").value;tPlan=null;tSel=-1;$$("#tList .res").forEach(x=>x.classList.remove("on"));$("#tPlan").innerHTML="";if(!t||a===""||b===""){drawOver();return}if(a===b){$("#tPlan").innerHTML='<p class="mut">Pick two different places.</p>';drawOver();return}
+ try{const j=await api("journey",{...JSON.parse(t.k),from:+a,to:+b});if(travel()!==t||$("#tFrom").value!==a||$("#tTo").value!==b)return;tPlan=j.trip;
+  if(tPlan){$("#tPlan").innerHTML=`<div class="res on" style="cursor:default">${tripCard(t,tPlan)}</div>`;const X=tPlan.out.x;centre(((X[X.length>>1]%1)+1)%1,tPlan.out.y[X.length>>1])}else $("#tPlan").innerHTML='<p class="mut">There is no way between these two places'+($("#tShips").value==="ocean"?".":" with these ships.")+"</p>"}catch(e){say(e.message)}drawOver()}
+$("#tFrom").onchange=$("#tTo").onchange=planTrip;
+const legs=o=>["sea","river","land"].filter(k=>o.km[k]>0).map(k=>`${o.km[k].toLocaleString()} km ${WAYS[k]}`).join(", ")||"next door",days=d=>d<10?+d.toFixed(1):Math.round(d);
+const tripCard=(t,p)=>{const n=tripNote(p);return`<div class="t"><b>${place3(t,p.from)} → ${place3(t,p.to)}</b></div><div class="m">Out: about ${days(p.out.days)} days, ${legs(p.out)}</div><div class="m">Back: about ${days(p.back.days)} days, ${legs(p.back)}</div>${n?`<p>${n}</p>`:""}`};
+function tripNote(t){const a=t.out,b=t.back,sea=(a.km.sea||0)+(b.km.sea||0),all=[a,b].reduce((s,o)=>s+Object.values(o.km).reduce((x,y)=>x+y,0),0);if(sea<.5*all||Math.max(a.days,b.days)<1.25*Math.min(a.days,b.days))return"";return`Winds and currents favour the way ${a.days<b.days?"out":"back"}.`}
+function travelUI(){$("#tPane").hidden=view!=="travel"||!result;if(!result)return;tStopsUI();const t=travel();if(tShown===t&&t)return;if(!t&&tShown===0)return;tShown=t||0;tSel=-1;tPlan=null;$("#tPlan").innerHTML="";
+ $("#tT").textContent=!t?"Your places have changed. Update the routes to see the journeys.":t.places.length<2?"There are too few places to join. Add more, or show the likely ones too.":!t.routes.length?"No way was found between these places.":"White dots are likely places, pink ones are yours. The thicker a line, the busier the route.";
+ for(const id of["tFrom","tTo"]){const e=$("#"+id),opt=(i,n)=>{const o=document.createElement("option");o.value=i;o.textContent=n;return o},all=(t?t.places:[]).map((p,i)=>[p,i]),mine=all.filter(([p])=>p.own!=null).sort((a,b)=>a[0].own-b[0].own),rest=all.filter(([p])=>p.own==null).sort((a,b)=>a[0].n-b[0].n);e.replaceChildren(opt("","Pick a place"),...[...mine,...rest].map(([,i])=>opt(i,place2(t,i))));e.disabled=!t}
+ $("#tList").replaceChildren(...(t?t.trips:[]).map((p,i)=>{const b=document.createElement("button");b.className="res";b.innerHTML=tripCard(t,p);
+  b.onclick=()=>{tPlan=null;$("#tPlan").innerHTML="";$("#tFrom").value=$("#tTo").value="";tSel=tSel===i?-1:i;$$("#tList .res").forEach(x=>x.classList.toggle("on",x===b&&tSel===i));const X=p.out.x,h=X.length>>1;if(tSel===i)centre(((X[h]%1)+1)%1,p.out.y[h]);drawOver()};return b}))}
+function drawTravel(){const t=tLast();if(!t)return;const now=t===travel(),u=1/scale,lv=+$("#td").value,near=Math.min(1.7,.8+.2*z),path=r=>{oc.beginPath();r.x.forEach((x,i)=>i?oc.lineTo(x*W,r.y[i]*H):oc.moveTo(x*W,r.y[i]*H))};oc.lineJoin=oc.lineCap="round";
+ const head=(x,y,dx,dy,s)=>{oc.beginPath();oc.moveTo(x+dx*s,y+dy*s);oc.lineTo(x-dx*s*.7-dy*s*.75,y-dy*s*.7+dx*s*.75);oc.lineTo(x-dx*s*.7+dy*s*.75,y-dy*s*.7-dx*s*.75);oc.closePath();oc.fill()};
+ // A line can start at one edge of a globe and carry on past the other, so it is drawn once more on each side.
+ for(const o of round()?[0,-W,W]:[0]){oc.save();oc.translate(o,0);
+  if($("#tCur").checked){oc.globalAlpha=.75;for(const s of t.streams){oc.strokeStyle=oc.fillStyle=SC[s.t];oc.lineWidth=(.7+1.3*Math.min(1,s.s))*u;path(s);oc.stroke();const n=s.x.length-1,dx=(s.x[n]-s.x[n-1])*W,dy=(s.y[n]-s.y[n-1])*H,l=Math.hypot(dx,dy)||1;head(s.x[n]*W,s.y[n]*H,dx/l,dy/l,(2.2+1.6*Math.min(1,s.s))*u)}oc.globalAlpha=1}
+  const trip=now&&(tPlan||t.trips[tSel]);if(trip||!now)oc.globalAlpha=.35;
+  for(let k=t.routes.length-1;k>=0;k--){const r=t.routes[k];if(r.lv>lv)continue;const w=(1+3*Math.pow(r.v,.45))*near;path(r);if(r.way!=="sea"){oc.lineWidth=(w+1.6)*u;oc.strokeStyle="#fffc";oc.stroke()}oc.lineWidth=w*u;oc.strokeStyle=TC[r.way];oc.stroke();
+   if(r.one){oc.fillStyle=TC.sea;every(r.x.map((x,i)=>[x*W,r.y[i]*H]),110*u,(x,y,dx,dy)=>head(x,y,dx*r.one,dy*r.one,(3.5+w)*u))}}
+  oc.globalAlpha=1;
+  if(trip)for(const[p,c,dash]of[[trip.back,"#7dffc0",[7*u,6*u]],[trip.out,"#ffffff",[]]]){oc.setLineDash([]);path(p);oc.lineWidth=6.5*u;oc.strokeStyle="#0b1a26";oc.stroke();oc.setLineDash(dash);oc.lineWidth=3.2*u;oc.strokeStyle=oc.fillStyle=c;oc.stroke();oc.setLineDash([]);every(p.x.map((x,i)=>[x*W,p.y[i]*H]),90*u,(x,y,dx,dy)=>head(x,y,dx,dy,7*u))}
+  oc.font=`600 ${11*u}px system-ui`;const tag=(p,n,c,ring)=>{const R=(3+3.5*p.size)*u;dot(p.x*W,p.y*H,R+(ring?2.5*u:0),c,ring?"#ffe680":"#0b1a26");oc.lineWidth=3*u;oc.strokeStyle="#fffd";oc.strokeText(n,p.x*W+R+4*u,p.y*H+4*u);oc.fillStyle="#111";oc.fillText(n,p.x*W+R+4*u,p.y*H+4*u)};
+  if($("#tAuto").checked)t.places.forEach(p=>{if(p.own==null)tag(p,p.n,"#fff")});stops.forEach((q,i)=>tag(q,q.name,"#e8409a",i===tOn));oc.restore()}}
+const COMP=["east","north-east","north","north-west","west","south-west","south","south-east"];
+function currentAt(i){const t=tLast();if(!t)return"";const c=cellOf[i],a=t.u[c]/100,b=t.v[c]/100,s=Math.hypot(a,b);if(s<.05)return" · hardly any current";return` · current of ${s.toFixed(1)} m/s towards the ${COMP[(Math.round(Math.atan2(b,a)/Math.PI*4)+8)%8]}`}
+function travelAt(x,y){const t=travel();if(!t)return"";const gap=(a,b)=>Math.hypot((((a-x/W)%1+1.5)%1-.5)*W,b*H-y),i=t.places.findIndex(p=>gap(p.x,p.y)<9/scale+1);if(i>=0)return` · <b>${place3(t,i)}</b>`+(t.places[i].own!=null?`, ${t.places[i].kind.toLowerCase()}`:"");
+ const r=t.routes.find(r=>r.lv<=+$("#td").value&&r.x.some((a,k)=>gap(a,r.y[k])<7/scale+2));return r?` · travel route ${WAYS[r.way]}`:""}
+function travelText(){const t=travel();if(!t||!t.trips.length)return"";return"\n\nTravel routes (ships: "+$("#tShips").selectedOptions[0].text.toLowerCase()+"):\n"+t.trips.map(p=>`  - ${place2(t,p.from)} to ${place2(t,p.to)}: about ${days(p.out.days)} days out (${legs(p.out)}), ${days(p.back.days)} days back (${legs(p.back)}). ${tripNote(p)}`.trimEnd()).join("\n")}
+function travelPicture(){const c=document.createElement("canvas");c.width=W;c.height=H;const x=c.getContext("2d"),keep=[oc,scale,z,tSel,tPlan,tOn];x.drawImage(imgs.biomes,0,0);if(veil)x.drawImage(veil,0,0);oc=x;scale=.9;z=1;tSel=tOn=-1;tPlan=null;drawTravel();[oc,scale,z,tSel,tPlan,tOn]=keep;return c.toDataURL("image/png")}
+
 // saving
 function dl(name,href){const a=document.createElement("a");a.href=href;a.download=name;a.click()}
 const text=(n,t,k="text/plain")=>{const u=URL.createObjectURL(new Blob([t],{type:k}));dl(n,u);setTimeout(()=>URL.revokeObjectURL(u),2000)};
 $("#exp").onchange=e=>{const v=e.target.value;e.target.value="";if(!v||!world||busy)return;
  if(v==="height"){work("Drawing the heightmap",async()=>{await follow(true);const j=await api("export",{terrain:enc16(mount),land:enc(land),full});dl("heightmap.png","data:image/png;base64,"+j.image);say("Heightmap saved. Black is 0 m and white is 9,000 m.",5000)});return}
  if(!result)return;
- if(v==="report")text("world report.txt","GEOMAKER REPORT\n\n"+(result.world?faultText():result.report.map(r=>`${r.code} ${r.name} (${r.where}): ${V[r.verdict]}, ${r.share}% of the painted area\n`+[...r.built,...r.why,...r.fix,r.climate].map(t=>"  - "+t).join("\n")).join("\n\n"))+waterText()+`\n\nHeightmap scale: black = 0 m (sea), white = 9,000 m. Highest point ${result.top.toLocaleString()} m.\n`);
+ if(v==="report")text("world report.txt","GEOMAKER REPORT\n\n"+(result.world?faultText():result.report.map(r=>`${r.code} ${r.name} (${r.where}): ${V[r.verdict]}, ${r.share}% of the painted area\n`+[...r.built,...r.why,...r.fix,r.climate].map(t=>"  - "+t).join("\n")).join("\n\n"))+waterText()+travelText()+`\n\nHeightmap scale: black = 0 m (sea), white = 9,000 m. Highest point ${result.top.toLocaleString()} m.\n`);
  else if(v==="sat")work("Taking the satellite picture",async()=>dl("satellite picture.png",(await satPicture()).src));
+ else if(v==="travel")work("Finding the easiest ways between the places",async()=>{await getTravel();dl("travel map.png",travelPicture())});
  else if(v==="water")riverPicture().then(u=>dl("river map.png",u));
  else dl({climate:"climate map",biomes:"biome map",terrain:"terrain map",rain:"rain map",temp:"temperature map"}[v]+".png","data:image/png;base64,"+result.images[v])};
-$("#saveP").onclick=async()=>{await follow(true);const s={};for(const k of["top","bottom","projection","warming","tilt","preset"])s[k]=$("#"+k).value;s.globe=$("#globe").checked;text("geomaker project.json",JSON.stringify({app:"koppen",w:W,h:H,land:enc(land),paint:enc(paint),terrain:enc16(mount),full,fland:fland?enc(fland):null,fs:fs?{done:fs.done,sync:enc16(fs.sync)}:null,synced,traceDue,fEdited,zone:enc(zone),priority,handed,faults,tect:tect?{...tect,m0:enc16(tect.m0)}:null,isEarth,seed,mode,s}),"application/json");dirty=false};
+$("#saveP").onclick=async()=>{await follow(true);const s={};for(const k of["top","bottom","projection","warming","tilt","preset"])s[k]=$("#"+k).value;s.globe=$("#globe").checked;text("geomaker project.json",JSON.stringify({app:"koppen",w:W,h:H,land:enc(land),paint:enc(paint),terrain:enc16(mount),full,fland:fland?enc(fland):null,fs:fs?{done:fs.done,sync:enc16(fs.sync)}:null,synced,traceDue,fEdited,zone:enc(zone),priority,handed,faults,stops,likely:$("#tAuto").checked,tect:tect?{...tect,m0:enc16(tect.m0)}:null,isEarth,seed,mode,s}),"application/json");dirty=false};
 $("#loadP").onclick=()=>$("#fPro").click();
 $("#fPro").onchange=e=>{const f=e.target.files[0];e.target.value="";if(f&&sure())work("Loading project",async()=>{let p;try{p=JSON.parse(await f.text())}catch{}if(p?.app!=="koppen")throw Error("That is not a GeoMaker project.");
  setMap(await api("map",{land:p.land,w:p.w,h:p.h}));paint=dec(p.paint);faults=p.faults||[];if(p.zone)zone=dec(p.zone);
+ stops=(Array.isArray(p.stops)?p.stops:[]).filter(q=>q&&isFinite(q.x)&&isFinite(q.y)).slice(0,40).map(q=>({x:+q.x,y:+q.y,size:+q.size||.6,name:String(q.name||"").slice(0,60)}));$("#tAuto").checked=p.likely!==false;
  if(p.terrain){mount=decU16(p.terrain);full=!!p.full;tect=p.tect?{...p.tect,m0:decU16(p.tect.m0)}:null;fland=p.fland?dec(p.fland):null;synced=!!p.synced;traceDue=!!p.traceDue;fEdited=!!p.fEdited;
   if(p.fs)fs={...inStep([]),done:p.fs.done,sync:decU16(p.fs.sync)};else if(!("fs"in p)&&fEdited&&faults.length)fs=inStep(faults)}
  else{mount=Uint16Array.from(dec(p.mount),v=>v*50);const k=(p.hTop||6000)/65535;if(p.hraw){new Uint16Array(dec(p.hraw).buffer).forEach((v,i)=>{if(land[i])mount[i]=Math.max(mount[i],Math.round(v*k))});full=true}else if(p.tect?.m0)tect={...p.tect,m0:Uint16Array.from(dec(p.tect.m0),v=>v*50)};fEdited=!!faults.length;traceDue=p.mode!=="fault"&&hasTerrain()}
@@ -3901,7 +4030,7 @@ class Handler(BaseHTTPRequestHandler):
         # The custom header keeps other web pages from talking to this program.
         if not self.local() or self.headers.get("X-Koppen") != "1":
             return self.reply(b"{}", code=403)
-        job = {"/api/map": APP.load, "/api/world": APP.make_world, "/api/why": APP.why, "/api/solve": APP.solve, "/api/height": APP.height, "/api/satellite": APP.satellite, "/api/trace": APP.trace, "/api/ground": APP.ground, "/api/export": APP.export,
+        job = {"/api/map": APP.load, "/api/world": APP.make_world, "/api/why": APP.why, "/api/solve": APP.solve, "/api/height": APP.height, "/api/satellite": APP.satellite, "/api/routes": APP.routes, "/api/journey": APP.journey, "/api/trace": APP.trace, "/api/ground": APP.ground, "/api/export": APP.export,
                "/api/suggest": APP.suggest, "/api/tectonics": APP.tectonics, "/api/drift": APP.drift,
                "/api/drift/climate": APP.drift_climate}.get(self.path)
         if job is None:
