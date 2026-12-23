@@ -22,6 +22,7 @@ import numpy as np
 from PIL import Image
 
 KINDS = {1: "Swamp", 2: "Bog", 3: "Marsh or floodplain", 4: "Mangrove coast", 5: "Lake", 6: "Salt lake"}
+SHARES = (.5, .9, 1.4, 2.2, 3.3, 4.8, 7, 10, 14, 19)     # % of land cells with a river, for each level of detail
 YEAR = 31557600.0          # seconds
 STEPS = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
 
@@ -130,7 +131,7 @@ def hollows(level, e, land, near):
     return out
 
 
-def water_map(elev, land, P, T, dx, dy, wrap=False, plain=None, seed=4, size=420,
+def water_map(elev, land, P, T, dx, dy, wrap=False, plain=None, seed=4, size=840,
               lake_depth=30.):
     """elev (m) and land at any size; P (mm a year) and T (°C, yearly mean) on the climate grid.
     dx, dy: km per cell of the climate grid for each of its rows.
@@ -202,15 +203,19 @@ def water_map(elev, land, P, T, dx, dy, wrap=False, plain=None, seed=4, size=420
     kinds = np.zeros(h * w, np.uint8)
 
     # -- rivers ---------------------------------------------------------------
-    # A river's rank mixes its flow with the land it drains, so that long desert rivers count too.
-    # 0.01 m3/s per km2 is roughly the average for all land on Earth.
-    rank = np.sqrt(q * basin * .01) * (q > .2)
-    flow = rank[on & ~ice.ravel()]
+    # A river's rank mixes its flow with the land it drains, so that rivers in dry country count too and the
+    # wet tropics do not use up all the room. 0.01 m3/s per km2 is roughly the average for all land on Earth.
+    volume = np.sqrt(q * basin * .01) * (q > .2)         # flow counts more: for floodplains and dry beds
+    rank = np.maximum(q, 0) ** .3 * (basin * .01) ** .7 * (q > .2)
+    cold = ice.ravel()
+    flow, thick = rank[on & ~cold], volume[on & ~cold]
     if not len(flow):
-        flow = np.zeros(1)
-    levels = [max(.2, float(np.percentile(flow, p))) for p in (99.4, 99, 98.5, 97.9, 97, 96, 94.8, 93.4, 92, 90)]
-    low, main = levels[-1], levels[4]
-    is_river = on & (rank >= low) & ~ice.ravel()
+        flow = thick = np.zeros(1)
+    # Rivers are lines, so on a finer grid the same rivers cover a smaller share of the cells.
+    fine = min(840 / w, 1.5)
+    levels = [max(.2, float(np.percentile(flow, 100 - p * fine))) for p in SHARES]
+    low, main = levels[-1], max(.2, float(np.percentile(thick, 100 - 1.5 * 840 / max(w, 420))))
+    is_river = on & (rank >= low) & ~cold
     donor = np.full(h * w, -1)                           # the largest river flowing into each cell
     up = order[is_river[order]]
     up = up[np.argsort(rank[up], kind="stable")]
@@ -227,7 +232,7 @@ def water_map(elev, land, P, T, dx, dy, wrap=False, plain=None, seed=4, size=420
         nx = sx + (off(sx[a] - sx) + off(sx[b] - sx)) * .27
         ny = sy + (sy[a] - sy + sy[b] - sy) * .27
         sx, sy = np.where(both, nx, sx), np.where(both, ny, sy)
-    dry = (rain < .45 * limit).ravel() & (q < .4 * rank)
+    dry = (rain < .45 * limit).ravel() & (q < .4 * volume)
     ocean = open_water(ground, wrap)
     rivers = []
     for s in up[::-1].tolist():                          # from each mouth or junction, largest first
@@ -273,7 +278,7 @@ def water_map(elev, land, P, T, dx, dy, wrap=False, plain=None, seed=4, size=420
                            "q": [round(v, 2) for v in Q], "dry": [int(v) for v in D], "v": [round(v, 2) for v in V], "km": round(km), "end": end})
 
     # -- wetlands ---------------------------------------------------------------
-    river = on & (rank >= main)
+    river = on & (volume >= main)
     base = np.zeros(h * w)
     ref, down, lv, rv = base.tolist(), to.tolist(), level.tolist(), river.tolist()
     for i in order[::-1].tolist():                       # from the coast upwards
@@ -285,11 +290,10 @@ def water_map(elev, land, P, T, dx, dy, wrap=False, plain=None, seed=4, size=420
     calm = np.exp(-(steep / (.35 + 1.6 / max(cell, 1))) ** 2)
     low_ = np.exp(-above / (12 + .5 * min(cell, 60)))
     moist = np.clip((rain / limit).ravel() - .4, 0, .9)
-    big = np.clip(np.log10(np.maximum(rank, 1e-3) / main), 0, 1)
+    big = np.clip(np.log10(np.maximum(volume, 1e-3) / main), 0, 1)
     wide = big.copy()
-    for k in range(8):                                   # large rivers also flood the land beside them
-        j = near[:, k]
-        wide = np.maximum(wide, .75 * np.append(big, 0)[j])
+    for _ in range(max(1, round(w / 420))):              # large rivers also flood the land beside them
+        wide = np.maximum(wide, np.maximum(.75 * np.append(big, 0)[near].max(1), np.append(wide, 0)[near].max(1) * (_ > 0)))
     score = calm * low_ * np.minimum(1.25, moist + .55 * wide)
     score[~on | ice.ravel()] = 0
     # Judge cold and warm lands separately: cold bogs would otherwise crowd out every warm swamp.

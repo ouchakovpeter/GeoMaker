@@ -3826,9 +3826,10 @@ function setWater(){wSel=-1;wet=null;if(!result.water)return;const k=dec(result.
  // a pale veil over the land makes the water stand out
  veil=document.createElement("canvas");veil.width=W;veil.height=H;const v=veil.getContext("2d"),vm=v.createImageData(W,H),L=result.land||land;for(let i=0,p=0;i<L.length;i++,p+=4)if(L[i]){vm.data[p]=244;vm.data[p+1]=242;vm.data[p+2]=234;vm.data[p+3]=140}v.putImageData(vm,0,0)}
 const wMin=()=>result.water.levels[+$("#wd").value-1];
-function drawRivers(){const m=wMin(),u=1/scale,R=result.water.rivers;oc.lineJoin=oc.lineCap="round";
+// The width shows the size of a river, whatever the level of detail. Zooming in makes all of them bolder.
+function drawRivers(){const m=wMin(),u=1/scale,R=result.water.rivers,top=result.water.levels[0],near=Math.min(1.7,.8+.2*z);oc.lineJoin=oc.lineCap="round";
  for(const o of wraps()){oc.save();oc.translate(o,0);for(let k=R.length-1;k>=0;k--){const r=R[k],n=r.x.length;if(r.v[n-1]<m)continue;let i=1;while(i<n&&r.v[i]<m)i++;
-  for(;i<n;){const w=Math.min(6,1.1+1.5*Math.log10(Math.max(1,r.v[i]/m*1.6))),dry=r.dry[i];let e=i;while(e+1<n&&r.dry[e+1]===dry&&e-i<5)e++;
+  for(;i<n;){const w=Math.max(.55,Math.min(4.5,2+1.5*Math.log10(r.v[i]/top)))*near,dry=r.dry[i];let e=i;while(e+1<n&&r.dry[e+1]===dry&&e-i<5)e++;
    oc.beginPath();oc.moveTo(r.x[i-1]*W,r.y[i-1]*H);for(let q=i;q<=e;q++)oc.lineTo(r.x[q]*W,r.y[q]*H);oc.setLineDash(dry?[5*u,5*u]:[]);
    if(k===wSel){oc.lineWidth=(w+5)*u;oc.strokeStyle="#ffe680";oc.stroke()}oc.lineWidth=w*u;oc.strokeStyle="#1450a0";oc.stroke();i=e+1}}oc.restore()}
  oc.setLineDash([])}

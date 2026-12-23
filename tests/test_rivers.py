@@ -98,3 +98,14 @@ def test_land_without_any_coast_still_works():
     land = np.ones((H, W), bool)
     out = run(bowl(), land, wrap=True)
     assert out["kinds"].shape == (H, W)
+
+
+def test_a_continent_on_a_planet_map_has_many_rivers_also_where_it_is_drier():
+    import geomaker as gm
+    land = gm.rough_earth(1400)
+    w = gm.World(land, 90, -90, wrap=True)
+    out = gm.waters(w, w.simulate(), np.zeros(land.shape), True)[0]
+    shown = [r for r in out["rivers"] if r["v"][-1] >= out["levels"][5]]           # the normal level of detail
+    inside = lambda lon0, lon1, lat0, lat1: sum(lon0 < r["x"][-1] % 1 * 360 - 180 < lon1 and lat0 < 90 - r["y"][-1] * 180 < lat1 for r in shown)
+    assert inside(-170, -50, 15, 75) >= 45 and inside(-90, -30, -56, 14) >= 45      # the Americas
+    assert inside(112, 155, -40, -10) >= 6                                          # Australia

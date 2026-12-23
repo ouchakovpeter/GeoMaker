@@ -92,7 +92,7 @@ Land moves as it would on a globe, so it looks wider near the poles and narrower
 
 Every result has a **Rivers** view with likely rivers, lakes, swamps, bogs, marshes and mangrove coasts.
 
-- **River detail** shows only the largest rivers or many small ones.
+- **River detail** shows only the largest rivers or thousands of small ones. The thicker the line, the larger the river. Zoom in to see the small ones better.
 - **Show rivers on every result map** adds them to the other views.
 - Click a river in the list to highlight it, or point at the map to read what is there.
 - Dashed rivers are often dry.
@@ -315,7 +315,7 @@ This is a fast, worldbuilding-grade model rather than a research geodynamics sim
 
 - **Runoff** is yearly rain minus evaporation from Turc's (1954) formula, which needs only rain and mean temperature.
 - **Filling hollows** uses the priority-flood method (Barnes, Lehman and Mulla, 2014, *Computers & Geosciences*, 62, 117-127).
-- **Flow** goes from each cell to its steepest lower neighbour. Rivers lose some water while crossing dry land.
+- **Flow** goes from each cell to its steepest lower neighbour. Rivers lose some water while crossing dry land. The grid is up to 840 cells wide. Which rivers are shown depends mostly on the area they drain, and less on their flow, so that dry regions get rivers too.
 - **Wetlands** are scored from slope, height above the nearest river, and rain compared with evaporation. The wettest few percent of land are shown.
 - **Not included:** groundwater, glaciers, dams, and rivers carving their own valleys.
 
