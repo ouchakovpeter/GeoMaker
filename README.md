@@ -11,7 +11,7 @@ Climates use the 30 classes of the [Köppen climate classification](https://en.w
 
 ## Install and run
 
-You need Python 3.8 or newer. Download the whole project: the program needs `drift.py`, `rivers.py`, `routes.py` and the `data` folder next to it.
+You need Python 3.8 or newer. Download the whole project: the program needs `drift.py`, `rivers.py`, `routes.py`, `minerals.py` and the `data` folder next to it.
 
 ```
 python -m pip install pillow numpy
@@ -131,6 +131,38 @@ Click **Travel routes** at the top to see where people would likely travel in yo
 | Rainforest, desert, tundra, ice and swamps | Slow walkers down. Deserts get worse the further you are from their edge or from a river |
 | Rivers | Carry boats, about 2.5 times faster downstream than upstream. Rapids, small rivers and rivers that dry up do not |
 | Sea ice and open ocean | Ice blocks or slows ships. Coasts are a little safer than the open sea |
+
+## Material distribution
+
+Click **Material distribution** at the top to see where metals, stone and salt would be found: copper, tin, gold, silver, lead and zinc, iron, arsenic, antimony, lapis lazuli, turquoise, obsidian, flint and salt. If you have not built the world yet, it is built first.
+
+Each material has three layers. Each one is a part of the one before:
+
+| Layer | What it shows |
+|---|---|
+| Formation potential | How well the rocks and faults suit the material |
+| Deposit probability | The chance that an area about 100 km across holds a deposit worth working |
+| Accessibility | The chance that people with simple tools could also find it, get there and dig it out |
+
+- **Letters** on the map are single deposits. Faded ones are out of reach for simple tools. Click one in the list to find it on the map.
+- **All together** shows every material at once, and **Rock types** shows the rock at the surface.
+- Point at the map to read the rock, the three values and how the material formed there.
+- **Show travel routes and places** puts your travel map on top, to see who lives near what.
+
+**Your faults decide most of it**, together with their age:
+
+| Where | What forms |
+|---|---|
+| Sea floor sinks under land | Copper and arsenic under the volcanoes, silver and some tin behind them |
+| Continents collide | Tin in granite, gold and antimony in veins, lead at the foot of the mountains, lapis lazuli where there was limestone |
+| Land splits apart | Obsidian, salt, copper and lead in the sunken basin |
+| Volcanic islands | Obsidian, copper, gold |
+| Far from faults | Iron and gold in old bare crust, flint and salt where old seas covered it |
+
+- **Age matters.** Active and recent faults have obsidian and hot-spring silver. Those wear away on old faults, while the deep granite with its tin comes to the surface.
+- **Rivers** wash gold and tin down from the hills. **Climate** adds salt on dry coasts and salt lakes, bog iron in wetlands, iron in tropical soil, and turquoise where copper rock is dry.
+- If you have no faults, the ones that fit your terrain or coastline are used.
+- **Next history** makes up a different past for the old crust, which your faults say nothing about.
 
 ## Satellite view
 
@@ -268,7 +300,7 @@ Changing any planet or map setting clears the last result, but keeps your painti
 ## Saving
 
 - **Save project** stores the map, painting, faults and settings in one file. **Load project** opens it again.
-- **Export** saves the climate, biome, satellite, terrain, river, travel, rain and temperature maps and a 16-bit heightmap as PNG images, plus a text report.
+- **Export** saves the climate, biome, satellite, terrain, river, travel, material, rain and temperature maps and a 16-bit heightmap as PNG images, plus a text report.
 
 `Ctrl+Z` (`Cmd+Z` on a Mac) undoes the last change.
 
@@ -356,6 +388,14 @@ This is a fast, worldbuilding-grade model rather than a research geodynamics sim
 - **Not included:** density-driven (deep) currents, tides, storms, and monsoon winds that turn round with the seasons. These currents steer ships only. The climate uses its own, simpler pattern of warm and cold coasts.
 - **Routes** are the quickest ways between the places (Dijkstra's algorithm) on a grid of up to 300 by 150 cells. A walker covers 30 km a day on easy ground, a river boat 90 km downstream or 35 km upstream, and a ship up to about 150 km plus or minus the current. Places trade more the larger and nearer they are, and ways that are already in use attract more traffic.
 - Straits, passes and land bridges narrower than a grid cell (about 130 km on a whole planet) can be missed. Travel times are rough: use them to compare routes.
+
+### Material distribution (`minerals.py`)
+
+- Every fault gives distances and sides, and from those come belts such as "volcanic range above a sinking plate" or "granite behind a collision". Their positions and widths are typical values for Earth, and each material combines the belts where it is known to form.
+- **Old crust** away from faults (shields, former seas, salt basins) cannot be known from your map. It is random but repeatable, and set by **Next history**. The exact spots of all deposits are random too.
+- **Accessibility** combines how bare the rock is, ice, forest, slope, how far people live from it, and how hard the material is to work by hand. Hammers and fire are assumed, not deep mines or pumps. Iron needs hotter furnaces than bronze does, which is not counted.
+- How common each material is was set by judgement, not measured, so compare places and materials rather than trusting the exact percentages. On the sample Earth the Andes, the East African rift and the Pacific islands come out well. Places whose geology is older than the 22 simplified faults, such as Cornwall's tin, do not.
+- **Not included:** the past positions of plates. The drift simulation does not change the materials.
 
 ## Running tests
 
