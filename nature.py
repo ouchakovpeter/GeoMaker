@@ -1,7 +1,8 @@
 """What the land and the sea offer on a finished world: forests and the trees in them, fertile soil, grass, water, crops.
 
 Everything follows from the simulated months of temperature and rain, corrected for the height of the ground, and from
-the rivers, lakes and wetlands. The faults matter as well, because young volcanoes leave rich soil.
+the rivers, lakes and wetlands. The faults matter as well, because young volcanoes leave rich soil. Fossil fuels come from
+the planet's past instead, see fossils.py.
 
 * Trees need a warmest month of about 10 °C and enough rain for the heat (rain against evaporation, after Turc).
 * Soil is best where grassland built it up (moderate rain), on river mud and on volcanic ash. Heavy tropical rain leaches it.
@@ -21,11 +22,12 @@ import math
 import numpy as np
 from PIL import Image
 
+from fossils import FROM, FUELS, fossil_fuels
 from minerals import bell, either, ramp, settings
 from rivers import evaporation_limit, resize, runoff
 from routes import CODES, LIVE, STEPS, Ground, spread
 
-GROUPS = ["Land and water", "Trees", "Crops"]
+GROUPS = ["Land and water", "Trees", "Crops", "Fossil fuels"]
 #    key, name, sign, colour, group, what to know about it
 RESOURCES = [
     ("forest", "Forest", "Fo", "#2e7d32", 0, "Tree cover of any kind: timber, fuel, charcoal and game."),
@@ -67,8 +69,10 @@ def between(v, a, b, c, d):
     return np.clip(np.minimum((v - a) / (b - a), (d - v) / (d - c)), 0, 1)
 
 
-def resource_map(world, sim, elev, flows, tectonics, faults, size=400, say=lambda s: None):
+def resource_map(world, sim, elev, flows, tectonics, faults, size=400, say=lambda s: None, past=None, seed=0):
     """All resources, in the same form as `minerals.material_map` gives the materials.
+
+    past: the result of `fossils.past_climates`. With it, the fossil fuels are included. seed: the history, as for the materials.
 
     rock       number in COVER for every cell
     materials  one per row of RESOURCES: "layers" (supply, reach), "deposits" (the best places) and "share" (% of land, or of sea)"""
@@ -106,7 +110,7 @@ def resource_map(world, sim, elev, flows, tectonics, faults, size=400, say=lambd
     river = np.clip(np.maximum(big, 2.2 * near(big, 90)), 0, 1)
     lines = tectonics.settings(faults)
     env = settings(lines, (tectonics.gh, tectonics.gw), tectonics.px_km * world.W / tectonics.gw, ARC_OFFSET)
-    env = {k: np.clip(resize(env[k], h, w, Image.Resampling.BILINEAR), 0, 1) for k in ("fresh_arc", "fresh_isles", "fresh_inner", "fresh_rift")}
+    env = {k: np.clip(resize(a, h, w, Image.Resampling.BILINEAR), 0, 1) for k, a in env.items()}
     ash = np.clip(1.6 * near(either(env["fresh_arc"], env["fresh_isles"], .5 * env["fresh_inner"], .7 * env["fresh_rift"]), 130), 0, 1)
 
     # -- land and water
@@ -167,7 +171,12 @@ def resource_map(world, sim, elev, flows, tectonics, faults, size=400, say=lambd
         "maize": ramp(months(16), 2.6, 4.2) * drink(420, 650, 1600, 2800, .7) * ramp(growing, 2, 4) * (1 - .4 * ramp(rain, 1800, 3000)) * ground,
         "vines": between(cold, -5, 1, 11, 15) * ramp(hot, 17, 20.5) * drink(280, 420, 850, 1300, .4) * (.35 + .65 * dry_summer) * np.exp(-g.rough / 600) * (1 - swamp),
     }
-    found = dict(forest=trees, farmland=farmland, irrigable=irrigable, pasture=pasture, water=water, peat=peat, fish=fish, **kinds_of, **crops)
+    fuels = {}
+    if past:
+        say("Burying old swamps and seas")
+        fuels = fossil_fuels(g, world, env, past, seed)
+    found = {k: f["amount"] for k, f in fuels.items()}
+    found.update(forest=trees, farmland=farmland, irrigable=irrigable, pasture=pasture, water=water, peat=peat, fish=fish, **kinds_of, **crops)
 
     # -- where people could use it
     say("Judging what people could reach")
@@ -187,10 +196,10 @@ def resource_map(world, sim, elev, flows, tectonics, faults, size=400, say=lambd
                 a, on = np.where(~on & m, n, a), on | m
         return a
     out, gap = [], .5 * math.sqrt(float((area * land).sum()) / 12)
-    for key, name, sign, colour, group, use in RESOURCES:
-        where = sea | (land & (fresh + big > .3)) if key == "fish" else land
-        amount = np.clip(np.nan_to_num(found[key]), 0, 1) * (1 if key == "fish" else land)
-        usable = amount * np.clip(reach, 0, 1)
+    for key, name, sign, colour, group, use in RESOURCES + (FUELS if past else []):
+        fuel, wide = fuels.get(key), key in ("fish", "oil", "gas", "shale")          # wide: found under or in the sea as well
+        amount = np.clip(np.nan_to_num(found[key]), 0, 1) * (1 if wide else land)
+        usable = amount * np.clip(reach, 0, 1) * (fuel["ease"] if fuel else 1)
         # The best places: good ground that has more of the same around it, kept apart from each other.
         score, spots = (amount * (.5 + .5 * np.clip(reach, 0, 1)) * np.clip(near(amount, 200), 0, 1) * (area > .2 * area.max())).ravel(), []
         for c in np.argsort(-score, kind="stable")[:20000].tolist():
@@ -204,10 +213,13 @@ def resource_map(world, sim, elev, flows, tectonics, faults, size=400, say=lambd
                   "reach": round(float(usable[j, i] / max(amount[j, i], 1e-9)), 3), "lat": round(float(g.lat[j]), 1)} for j, i in spots]
         whole = sea if key == "fish" and sea.any() else land
         layers = [amount, usable]
-        if key != "fish":
+        if not wide:
             layers = [pad(a, land) for a in layers]
-        out.append({"key": key, "name": name, "sign": sign, "colour": colour, "use": use, "group": group, "sea": key == "fish", "ways": [""],
-                    "layers": layers, "deposits": spots, "share": round(100 * float((area * whole * (amount > .5)).sum() / (area * whole).sum()), 1)})
+        out.append({"key": key, "name": name, "sign": sign, "colour": colour, "use": use, "group": group, "sea": wide, "of": "sea" if key == "fish" else "land", "ways": [""],
+                    "layers": layers, "deposits": spots, "share": round(100 * float((area * whole * (amount > (.35 if fuel else .5))).sum() / (area * whole).sum()), 1)})
+        if fuel:           # the story of its main layer: age in steps of a million years, latitude then, climate then (0: none)
+            out[-1]["past"] = [np.round(fuel["age"]), np.round(fuel["lat"]) + 90, fuel["k"] + 1]
+            out[-1]["origin"] = FROM[key]
 
     # -- one kind of cover for every place
     best = np.stack([kinds_of[k] * f for k, f in (("tropical", 1), ("broadleaf", 1), ("conifer", 1), ("dryleaf", 1), ("acacia", .62), ("bamboo", .82), ("mangrove", 2.5))])

@@ -22,8 +22,8 @@ Where the plates come from:
   (data/earth_plates.json), held constant. Other worlds get generated plates moving at 1-10 cm/yr.
 Continental collisions slow down all plates but the measured ones.
 
-Each frame has t (Myr), elevation (m), plate_id, seafloor_age (Myr, NaN on land) and
-speed_cm_yr ({plate id: mean speed of that plate}).
+Each frame has t (Myr), elevation (m), plate_id, seafloor_age (Myr, NaN on land),
+speed_cm_yr ({plate id: mean speed of that plate}) and angle ({plate id: degrees turned since t = 0}).
 
 Grids are [row, column]: row 0 is the north edge, column 0 is longitude -180.
 
@@ -694,7 +694,8 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
         list(POOL.map(keep, range(n)))
         frames.append({"t": k * step, "elevation": e.reshape(H, W), "plate_id": ids[top].reshape(H, W),
                        "seafloor_age": np.where(e > 0, np.nan, a).astype(np.float32).reshape(H, W),
-                       "speed_cm_yr": {int(ids[i]): float(cm_yr[i] * drag[i]) for i in range(n)}})
+                       "speed_cm_yr": {int(ids[i]): float(cm_yr[i] * drag[i]) for i in range(n)},
+                       "angle": {int(ids[i]): float(angle[i]) for i in range(n)}})
     return frames
 
 

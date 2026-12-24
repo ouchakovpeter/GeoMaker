@@ -9,16 +9,8 @@ The faults say what the plates did, and that decides which rocks and hot fluids 
 The age of a fault counts. Young volcanoes still have their obsidian and hot-spring silver; it takes long erosion to lay
 bare the granites and deep gold veins. Rivers then wash gold and tin downstream, and climate adds salt, bog iron, rust and bauxite.
 
-Oil and gas are left out: they depend on source rock, seals and burial depth, which the map says nothing about. Gallium
-and germanium are left out as well, because nobody mines them: they are by-products of bauxite, zinc and coal.
-
-Three layers follow for each material, each a part of the one before:
-    potential   how well the geology suits it (0 to 1)
-    chance      chance that an area about 100 km across holds a deposit worth working
-    access      chance that people with simple tools could also find it, reach it and dig it out
-
-What the crust was like before the faults is unknown, so the pattern of old crust is made up from `seed`, and so are the
-exact spots of the deposits. This is a worldbuilding-grade model, not a prospecting tool.
+Oil and gas are in fossils.py, because they follow from the planet's past. Gallium and germanium are left out, because
+nobody mines them: they are by-products of bauxite, zinc and coal.
 """
 import math
 
@@ -167,14 +159,25 @@ def washed(source, g, flows, reach=350.):
     return np.clip(out, 0, 1) * g.land
 
 
-def material_map(world, sim, elev, flows, tectonics, faults, seed=0, size=400, say=lambda s: None):
+def old_crust(world, h, w, stirred, seed=0):
+    """The made-up crust far from the faults: a noise maker, and how likely each place is old shield, old sea bed and dried-up sea."""
+    from geomaker import noise
+    wide = max(world.lon_span * 111.2, 100)
+    field = lambda km, n, octaves=3: noise(h, w, float(np.clip(wide / km, 2.5, w / 3)), 9000 + 97 * int(seed) + n, octaves)
+    even = lambda a: np.argsort(np.argsort(a, axis=None), kind="stable").reshape(a.shape) / a.size     # 0 to 1, evenly spread
+    old, seaway, saltsea = even(field(3200, 1)), even(field(2300, 2)), even(field(1500, 3))
+    return field, old, seaway, saltsea, (1 - stirred) * ramp(old, .52, .68)
+
+
+def material_map(world, sim, elev, flows, tectonics, faults, seed=0, size=400, say=lambda s: None, past=None):
     """All layers for all materials, ready for the page.
 
     w, h       size of the grids
     rock       number in ROCKS for every cell
     materials  one per row of MATERIALS: "layers" (potential, chance, access: grids from 0 to 1), "from" (number of the
-               main way of forming in "ways"), "ways", "deposits" (largest first) and "share" (% of land that suits it well)"""
-    from geomaker import ARC_OFFSET, noise
+               main way of forming in "ways"), "ways",
+               past: the result of `fossils.past_climates`. With it, coal lies where the simulated past put it, "deposits" (largest first) and "share" (% of land that suits it well)"""
+    from geomaker import ARC_OFFSET
     say("Working out the rocks along the faults")
     g = Ground(world, sim, elev, flows, size)
     h, w, land = g.h, g.w, g.land
@@ -183,17 +186,13 @@ def material_map(world, sim, elev, flows, tectonics, faults, seed=0, size=400, s
     env = settings(lines, shape, tectonics.px_km * world.W / shape[1], ARC_OFFSET)
     env = {k: np.clip(resize(v, h, w, Image.Resampling.BILINEAR), 0, 1) for k, v in env.items()}
     E = lambda k: env[k]
-    wide = max(world.lon_span * 111.2, 100)
-    field = lambda km, n, octaves=3: noise(h, w, float(np.clip(wide / km, 2.5, w / 3)), 9000 + 97 * int(seed) + n, octaves)
-    even = lambda a: np.argsort(np.argsort(a, axis=None), kind="stable").reshape(a.shape) / a.size     # 0 to 1, evenly spread
+    field, old, seaway, saltsea, shield = old_crust(world, h, w, E("stirred"), seed)
 
     # -- old crust, away from the faults
     climate = lambda names: np.isin(g.k, [CODES.index(c) for c in names.split()]) & land
     lat = np.abs(g.lat)[:, None]
     quiet = 1 - E("stirred")
     low = ramp(-g.e, -1500, -500)
-    old, seaway, saltsea = even(field(3200, 1)), even(field(2300, 2)), even(field(1500, 3))
-    shield = quiet * ramp(old, .52, .68)
     cover = np.clip(1 - shield, 0, 1) * (.35 + .65 * quiet)
     lime = either(cover * ramp(seaway, .42, .62) * (.4 + .6 * low) * ramp(-lat, -72, -50), .55 * E("foreland") * ramp(seaway, .25, .5))
     chalk = lime * low * ramp(field(700, 4), .4, .55)
@@ -280,6 +279,11 @@ def material_map(world, sim, elev, flows, tectonics, faults, seed=0, size=400, s
         "borates": [(.95, "brine", saltlake * fiery), (.6, "ashbeds", ramp(arid, .2, .6) * either(E("fresh_inner"), E("fresh_rift"), .5 * E("fresh_arc")))],
     })
 
+    if past:
+        from fossils import fossil_fuels
+        coal = fossil_fuels(g, world, env, past, seed)["coal"]["amount"]
+        recipes["coal"] = [(1., "swamp", coal * (E("foreland") < .35)), (1., "swampfront", coal * (E("foreland") >= .35))]
+
     # -- how easily people come across it, get there and dig
     say("Judging what people could reach")
     relief = ramp(g.rough + g.e / 12, 20, 300)
@@ -304,6 +308,8 @@ def material_map(world, sim, elev, flows, tectonics, faults, seed=0, size=400, s
     out = []
     for n, (key, name, sign, colour, most, ease, use) in enumerate(MATERIALS):
         ways = recipes[key]
+        if n > 12:                     # each of the later materials rolls its own dice, so that a change to one leaves the others alone
+            rng = np.random.default_rng([500 + int(seed), n])
         parts = np.stack([k * np.clip(a, 0, 1) for k, _, a in ways]) * land
         potential = either(*parts)
         main = parts.argmax(0)

@@ -16,7 +16,7 @@ moves and adds land and raises mountains until as many of them as possible exist
 Install:  python -m pip install pillow numpy
 Run:      python geomaker.py
 It opens in your web browser but runs only on your own computer.
-Keep drift.py, rivers.py, routes.py, minerals.py, nature.py and the data folder next to this file.
+Keep drift.py, rivers.py, routes.py, minerals.py, nature.py, fossils.py and the data folder next to this file.
 
 This is a simplified climate model for worldbuilding, not a scientific one.
 """
@@ -30,6 +30,7 @@ from drift import POOL
 from rivers import KINDS, water_map
 from routes import travel_map
 from minerals import ROCKS, material_map
+from fossils import past_climates
 from nature import COVER, resource_map
 
 # ===========================================================================
@@ -3630,10 +3631,23 @@ class App:
             raise ValueError("The history must be a whole number from 0 to 9999.")
         faults = self.told_faults(q)
         def run():
-            out = material_map(*scene, Tectonics(scene[0]), faults, seed, say=self.tell)
+            out = material_map(*scene, Tectonics(scene[0]), faults, seed, say=self.tell, past=self.past(q, scene))
             return self.pack_layers(out, ROCKS, 1e-6)
         key = hashlib.sha1(json.dumps(faults, sort_keys=True).encode()).hexdigest()
-        return self.recall(self.memo, ("materials", q["scene"], seed, key), run, 30)
+        return self.recall(self.memo, ("materials", q["scene"], seed, key, self.past_key(q)), run, 30)
+
+    @staticmethod
+    def past_key(q):
+        return hashlib.sha1(json.dumps(q.get("past"), sort_keys=True).encode()).hexdigest() if q.get("past") else None
+
+    def past(self, q, scene):
+        """The climates of the last 200 million years, with the plates run backwards as in the drift panel. None if not asked for."""
+        if not q.get("past"):
+            return None
+        moved = self.drift_run({"faults": q["past"].get("faults") or None, "terrain": q["past"].get("terrain"), "back": True})
+        if "past" not in moved:
+            moved["past"] = past_climates(moved["frames"], moved["plates"], scene[0].warming, scene[0].tilt, self.tell)
+        return moved["past"]
 
     def tell(self, s):
         self.step = s
@@ -3650,18 +3664,22 @@ class App:
             m["layers"] = [pack(np.round(a / max(t, 1e-9) * 255)) for a, t in zip(m["layers"], m["top"])]
             if "from" in m:
                 m["from"] = pack(m["from"])
+            if "past" in m:
+                m["past"] = [pack(a) for a in m["past"]]
         out["rock"], out["rocks"] = pack(out["rock"]), kinds
         return out
 
     def nature(self, q):
-        """Forests, soil, water and crops of a finished world. The faults only matter for volcanic soil."""
-        scene = self.scenes.get(q.get("scene"))
+        """Forests, soil, water, crops and fossil fuels of a finished world."""
+        scene, seed = self.scenes.get(q.get("scene")), q.get("seed", 0)
+        if not isinstance(seed, int) or not 0 <= seed <= 9999:
+            raise ValueError("The history must be a whole number from 0 to 9999.")
         if scene is None:
             raise ValueError("This result is no longer in memory. Build the world again, then open the natural resources.")
         faults = self.told_faults(q)
         key = hashlib.sha1(json.dumps(faults, sort_keys=True).encode()).hexdigest()
-        return self.recall(self.memo, ("nature", q["scene"], key),
-                           lambda: self.pack_layers(resource_map(*scene, Tectonics(scene[0]), faults, say=self.tell), COVER, .6), 30)
+        return self.recall(self.memo, ("nature", q["scene"], seed, key, self.past_key(q)),
+                           lambda: self.pack_layers(resource_map(*scene, Tectonics(scene[0]), faults, say=self.tell, past=self.past(q, scene), seed=seed), COVER, .6), 30)
 
     @staticmethod
     def told_faults(q):
@@ -3737,7 +3755,7 @@ class App:
                 plates = [replace(p, speed=-p.speed) for p in plates]
             frames = simulate(start, plates, myr=200, step=5)
             self.step = "Drawing the steps"
-            return {"frames": frames, "climate": {}, "out": {
+            return {"frames": frames, "plates": plates, "climate": {}, "out": {
                 "step": 5, "measured": plates[0].measured, "faults": told,
                 "images": list(POOL.map(lambda f: png(frame_to_image(f, scale=2)), frames)),
                 "ages": list(POOL.map(lambda f: png(age_image(f, back)), frames)),
@@ -3903,7 +3921,7 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 <label class="mut"><input type="checkbox" id="mDep" checked> <span id="mDepT"></span></label><br>
 <label class="mut"><input type="checkbox" id="mTrav"> Show travel routes and places</label>
 <div id="mText"></div>
-<div id="mPast"><h2>Before your faults</h2><p class="mut">Nobody knows what the old crust was like, so the program makes it up. This changes everything that forms far from faults, such as iron, coal, flint and salt, and the exact spots of all deposits.</p>
+<div id="mPast"><h2>Before your faults</h2><p class="mut" id="mPastT"></p>
 <div class="tools"><button id="mPrev">Previous</button><button id="mNext">Next history</button></div></div></div>
 <div id="tPane" hidden><h2>Travel routes</h2>
 <label class="r"><span style="width:86px">Ships</span><select id="tShips"><option value="ocean">Cross the oceans</option><option value="coast">Stay near coasts</option><option value="none">No ships</option></select></label>
@@ -4705,13 +4723,15 @@ function travelPicture(){const c=document.createElement("canvas");c.width=W;c.he
 let mSeed=0,mSpot=null,mShown="",mDrawn=null;const picking=()=>view==="mat"||view==="nat",extra=()=>view==="travel"||picking();
 // Materials and natural resources share one panel. on: what is ticked, lay: the layer, kinds: rock types or plant cover instead, mix: how several are shown (null: decide by their number).
 const picks={mat:{on:new Set(["copper"]),lay:1,kinds:false,mix:null},nat:{on:new Set(["forest"]),lay:0,kinds:false,mix:null}},pk=()=>picks[view];
-const KIND={mat:{title:"Material distribution",pick:"Materials",kinds:"Rock types",dep:"Show single deposits",file:"material map",busy:"Working out the rocks along the faults",kindsT:"The rock at the surface. It decides which materials can form.",none:"No material is well placed here",
+const KIND={mat:{title:"Material distribution",pick:"Materials",kinds:"Rock types",dep:"Show single deposits",file:"material map",busy:"Looking into the past of the plates and their rocks",kindsT:"The rock at the surface. It decides which materials can form.",none:"No material is well placed here",
   lays:[["Formation potential","How well the rocks and faults suit a material. High does not mean that there is much of it."],["Deposit probability","The chance that an area about 100 km across holds a deposit worth working."],["Accessibility","The chance that people with simple tools could also find it, get there and dig it out. Ice, buried ground, steep or empty country lower it."]]},
- nat:{title:"Natural resources",pick:"Resources",kinds:"Plant cover",dep:"Mark the best places",file:"resource map",busy:"Working out soil, water and forests",kindsT:"What would grow here if nobody had cleared it.",none:"Little of use grows here",
-  lays:[["Natural supply","How much there is, or how well a crop would grow. Crops are shown wherever they could grow, even if nobody ever planted them there."],["Within reach","The same, but lower where few people could live or where getting there is hard."]]}};
-const data=(v=view)=>v==="nat"?result?.nature:result?.mats?.[mSeed],picked=()=>(data()?.materials||[]).filter(m=>pk().on.has(m.key));
+ nat:{title:"Natural resources",pick:"Resources",kinds:"Plant cover",dep:"Mark the best places",file:"resource map",busy:"Working out soil, water, forests and the past",kindsT:"What would grow here if nobody had cleared it.",none:"Little of use grows here",
+  lays:[["Natural supply","How much there is, or how well a crop would grow. Crops are shown wherever they could grow, even if nobody ever planted them there. Fossil fuels come from the simulated past of your plates."],["Within reach","The same, but lower where few people could live, where getting there is hard, or where a fuel lies deep underground."]]}};
+const data=(v=view)=>(v==="nat"?result?.nats:result?.mats)?.[mSeed],picked=()=>(data()?.materials||[]).filter(m=>pk().on.has(m.key));
 async function matFaults(){if(fEdited&&!faults.length)return[];return await driftFaults()||(await api("suggest",{seed:0,earth:true})).faults}
-async function getPick(){const r=result,n=mSeed,nat=view==="nat";r.mats=r.mats||{};if(nat?r.nature:r.mats[n])return;r.matF=r.matF||await matFaults();const j=await api(nat?"nature":"materials",{scene:r.scene,seed:n,faults:r.matF});j.rock=dec(j.rock);for(const m of j.materials){m.layers=m.layers.map(dec);if(m.from)m.from=dec(m.from)}if(nat)r.nature=j;else r.mats[n]=j}
+async function getPick(){const r=result,n=mSeed,nat=view==="nat",keep=nat?r.nats=r.nats||{}:r.mats=r.mats||{};if(keep[n])return;if(stale)await newWorld();r.matF=r.matF||await matFaults();
+ // The same question as the drift panel asks, so that both share one simulation of the past. No faults at all: the program makes up plates.
+ r.past=r.past||{faults:await driftFaults().catch(()=>[]),terrain:hasTerrain()?enc16(mount):null};const j=await api(nat?"nature":"materials",{scene:r.scene,seed:n,faults:r.matF,past:r.past});j.rock=dec(j.rock);for(const m of j.materials){m.layers=m.layers.map(dec);if(m.from)m.from=dec(m.from);if(m.past)m.past=m.past.map(dec)}keep[n]=j}
 async function loadPick(){if(!result||busy)return;const trav=$("#mTrav").checked&&!travel();if(data()&&!trav){refresh();return}await work(KIND[view].busy,async()=>{await getPick();if(trav)await getTravel()})}
 for(const[id,v]of[["goMat","mat"],["goNat","nat"]])$("#"+id).onclick=async()=>{if(busy||!world)return;if(!result)await(mode==="fault"?raise():work("Planning",()=>build()));if(result){mSpot=null;setView(v)}};
 const pickChange=f=>{f(pk());mSpot=null;if(!mouse)$("#info").textContent="";refresh()};
@@ -4725,7 +4745,7 @@ const lastLay=()=>pk().lay===KIND[view].lays.length-1,spotsOf=m=>m.deposits.filt
 // Above seven colours the map gets hard to read, so then it starts with where most of them meet.
 const summed=()=>(pk().mix||(picked().length>7?"sum":"own"))==="sum";
 function pickUI(){$("#mPane").hidden=!picking()||!result;if(!picking()||!result)return;const j=data(),K=KIND[view],p=pk();
- $("#mTitle").textContent=K.title;$("#mPickT").textContent=K.pick;$("#mKinds").textContent=K.kinds;$("#mDepT").textContent=K.dep;$("#mPast").hidden=view==="nat";
+ $("#mTitle").textContent=K.title;$("#mPickT").textContent=K.pick;$("#mKinds").textContent=K.kinds;$("#mDepT").textContent=K.dep;$("#mPastT").textContent=view==="mat"?"Nobody knows what the old crust was like, so the program makes it up. This changes everything that forms far from faults, such as iron, coal, flint and salt, and the exact spots of all deposits.":"The plates and their climates are simulated for the last 200 million years. Which parts of the old crust lay low and were flooded is made up. Another history changes the fossil fuels, and nothing else here.";
  $("#mLay").replaceChildren(...K.lays.map(([n],i)=>{const b=document.createElement("button"),on=p.lay===i;b.textContent=n;b.classList.toggle("on2",on);b.setAttribute("aria-pressed",on);b.disabled=p.kinds;b.onclick=()=>pickChange(q=>q.lay=i);return b}));
  $("#mLayT").textContent=p.kinds?K.kindsT:K.lays[p.lay][1];$("#mPrev").disabled=!mSeed;$("#mDep").disabled=p.kinds;$("#mKinds").classList.toggle("on2",p.kinds);$("#mKinds").setAttribute("aria-pressed",p.kinds);
  $("#mMix").hidden=p.kinds||picked().length<2;$$("[data-mix]").forEach(b=>{const on=(b.dataset.mix==="sum")===summed();b.classList.toggle("on2",on);b.setAttribute("aria-pressed",on)});
@@ -4742,8 +4762,12 @@ function pickUI(){$("#mPane").hidden=!picking()||!result;if(!picking()||!result)
    :"<h2>How much suits it well</h2>"+list.map(q=>`<div class="bar" style="grid-template-columns:16px 1fr auto"><i style="background:${q.colour}"></i><span>${q.name}</span><em>${shareWord(q)}</em></div>`).join("");return}
  const m=list[0],n=new Map;m.deposits.forEach(d=>n.set(d.way,(n.get(d.way)||0)+1));const ways=[...n].sort((a,b)=>b[1]-a[1]),L=spotsOf(m),mat=view==="mat";
  box.innerHTML=`<h2>${m.name}</h2><p class="mut">${m.use}</p><p class="mut">${mat?(m.share<.1?"Hardly any":m.share+"% of the")+" land suits it well.":"Plenty of it: "+shareWord(m)+"."}${mat&&ways.length?" Here it comes mostly from "+ways.slice(0,2).map(([w])=>m.ways[w]).join(", and from ")+".":""}</p><h2>${mat?lastLay()?"Best deposits people could use":"Most promising deposits":"Best places"}</h2>`+(L.length?"":`<p class="mut">${m.deposits.length?mat?"There are deposits, but none that people with simple tools could use.":"There are good places, but none that people could easily use.":!mat?"Your world has no good place for this.":m.share>0?"The ground would suit it in places, but no deposit formed. Another history may have one.":"Your world has no good ground for this. It would have to come from elsewhere."}</p>`);
- [...L].sort((a,b)=>lastLay()?b.size*b.reach-a.size*a.reach:0).slice(0,8).forEach(d=>{const b=document.createElement("button");b.className="res";b.innerHTML=`<div class="t"><b>${sizeWord(d.size)} ${mat?"deposit":"place"}</b><span class="v">${lat2(d)}</span></div><div class="m">${mat?`From ${m.ways[d.way]}, ${reachWord(d.reach)}`:`${pct(d.size)} supply, ${reachWord(d.reach)}`}</div>`;b.onclick=()=>{mSpot=mSpot===d?null:d;$$("#mText .res").forEach(x=>x.classList.toggle("on",x===b&&mSpot===d));if(mSpot===d)centre(d.x,d.y);drawOver()};box.append(b)})}
-const shareWord=m=>(m.share<.1?"hardly any":m.share+"%")+" of the "+(m.sea?"sea":"land");
+ [...L].sort((a,b)=>lastLay()?b.size*b.reach-a.size*a.reach:0).slice(0,8).forEach(d=>{const b=document.createElement("button");b.className="res";b.innerHTML=`<div class="t"><b>${sizeWord(d.size)} ${mat?"deposit":"place"}</b><span class="v">${lat2(d)}</span></div><div class="m">${mat?`From ${m.ways[d.way]}, ${reachWord(d.reach)}`:m.past?`From ${storyOf(m,cellAt(j,d.x,d.y))}. ${reachWord(d.reach)[0].toUpperCase()+reachWord(d.reach).slice(1)}`:`${pct(d.size)} supply, ${reachWord(d.reach)}`}</div>`;b.onclick=()=>{mSpot=mSpot===d?null:d;$$("#mText .res").forEach(x=>x.classList.toggle("on",x===b&&mSpot===d));if(mSpot===d)centre(d.x,d.y);drawOver()};box.append(b)});
+ if(m.past){const b=document.createElement("button");b.textContent="Watch the plates of that time";b.onclick=()=>{if(!busy)driftTo(true)};box.append(b)}}
+// Where the main layer of a fossil fuel comes from: how old it is, and where it lay then.
+function storyOf(m,i){if(!m.past)return"";const[a,l,k]=m.past.map(q=>q[i]),L=l-90,c=C[k-1];return`${m.origin} about ${a} million years ago, at ${Math.abs(L)}°${L>=0?"N":"S"} then`+(m.key==="coal"&&c?` (${c.code} ${c.name})`:"")}
+const cellAt=(j,x,y)=>Math.min(j.h-1,Math.floor(y*j.h))*j.w+Math.min(j.w-1,Math.floor(x*j.w));
+const shareWord=m=>(m.share<.1?"hardly any":m.share+"%")+" of the "+m.of;
 const HEAT=[[255,226,150],[236,122,48],[158,24,58],[74,8,52]],hex=c=>[1,3,5].map(i=>parseInt(c.slice(i,i+2),16));
 // Materials and sums run from yellow to dark red. One natural resource runs from a pale to a dark shade of its own colour, so that water stays blue.
 function shades(){const p=picked();if(view==="mat"||p.length!==1)return HEAT;const c=hex(p[0].colour),mix=(a,b,t)=>a.map((v,i)=>v+(b[i]-v)*t);return[mix(c,[255,255,235],.78),mix(c,[255,255,235],.38),c,mix(c,[0,0,0],.45)]}
@@ -4772,7 +4796,7 @@ function drawSpots(){const j=data();if(!j||pk().kinds||!$("#mDep").checked)retur
  for(const o of wraps()){oc.save();oc.translate(o,0);for(const q of list){oc.font=`700 ${(q.sign.length>1?R*.95:R*1.1)*u}px system-ui`;for(const d of spotsOf(q).slice(0,most).reverse()){const x=d.x*W,y=d.y*H,r=R*(.8+.35*d.size)*u;oc.globalAlpha=d.reach<HARD?.5:1;if(d===mSpot){oc.beginPath();oc.arc(x,y,r+5*u,0,7);oc.lineWidth=3*u;oc.strokeStyle="#ffe680";oc.stroke()}oc.beginPath();oc.arc(x,y,r,0,7);oc.fillStyle=q.colour;oc.fill();oc.lineWidth=1.6*u;oc.strokeStyle="#fff";oc.stroke();oc.fillStyle="#fff";oc.fillText(q.sign,x,y+.5*u)}}oc.restore()}
  oc.globalAlpha=1;oc.textAlign="start";oc.textBaseline="alphabetic"}
 function pickAt(x,y,head,sea){const j=data(),mat=view==="mat",i=Math.min(j.h-1,Math.floor(y*j.h/H))*j.w+Math.min(j.w-1,Math.floor(x*j.w/W)),v=(q,l)=>q.layers[l][i]/255*q.top[l],list=picked().filter(m=>!sea||m.sea),lay=pk().lay,m=list.length===1&&!pk().kinds&&list[0];let s=head+(sea?"":` · ${mat?"rock":"cover"}: ${j.rocks[j.rock[i]][0].toLowerCase()}`)+"<br>";
- if(m)return s+(v(m,0)<.03?mat?`Hardly any ${m.name.toLowerCase()} can form here`:`<b>${m.name}</b>: hardly any`:mat?`<b>${m.name}</b>: fit ${pct(v(m,0))} · chance of a deposit ${pct(v(m,1))} · within reach ${pct(v(m,2))} · from ${m.ways[m.from[i]]}`:`<b>${m.name}</b>: supply ${pct(v(m,0))} · within reach ${pct(v(m,1))}`);
+ if(m)return s+(v(m,0)<.03?mat?`Hardly any ${m.name.toLowerCase()} can form here`:`<b>${m.name}</b>: hardly any`:mat?`<b>${m.name}</b>: fit ${pct(v(m,0))} · chance of a deposit ${pct(v(m,1))} · within reach ${pct(v(m,2))} · from ${m.ways[m.from[i]]}`:`<b>${m.name}</b>: supply ${pct(v(m,0))} · within reach ${pct(v(m,1))}`+(m.past?`<br>From ${storyOf(m,i)}`:""));
  const some=list.length>1&&!pk().kinds,good=(some?list:j.materials.filter(q=>!!q.sea===!!sea||q.sea)).map(q=>[q,v(q,some?lay:0)]).filter(q=>q[1]>(some?.02:.3)).sort((a,b)=>b[1]-a[1]).slice(0,10);
  return s+(good.length?(some?KIND[view].lays[lay][0]:"Suits")+": "+good.map(([q,a])=>`<b>${q.name.toLowerCase()}</b> ${pct(a)}`).join(", "):some?"None of the ticked ones here":KIND[view].none)}
 const lonOf=d=>{const v=(d.x-.5)*world.lonspan;return Math.abs(v).toFixed(0)+"°"+(v>=0?"E":"W")};
