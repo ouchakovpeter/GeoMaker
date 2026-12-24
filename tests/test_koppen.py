@@ -186,7 +186,7 @@ def test_suggest_plates_and_tectonics_invariants():
     assert isinstance(faults, list)
     assert len(faults) > 0
 
-    valid_types = {"converge", "diverge", "transform"}
+    valid_types = {"converge", "diverge", "transform", "connect"}
     for f in faults:
         assert f["type"] in valid_types
         assert f["side"] in (-1, 1)

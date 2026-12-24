@@ -306,37 +306,117 @@ def _fault_samples(line, step=.5):
     return q, t, np.cross(t, q), s[-1]
 
 
+def _cells_at(v, H, W):
+    """Flat grid index of directions v (..., 3)."""
+    row = np.clip(((90 - np.degrees(np.arcsin(np.clip(v[..., 2], -1, 1)))) * H / 180).astype(int), 0, H - 1)
+    return row * W + ((np.degrees(np.arctan2(v[..., 1], v[..., 0])) + 180) * W / 360).astype(int) % W
+
+
+def _nearest_side(V, lines, cells):
+    """2k for cells on the left of their nearest line k, 2k + 1 on its right."""
+    q, right = (np.concatenate([g[k] for _, g in lines]) for k in (0, 2))
+    number = np.repeat(np.arange(len(lines)), [len(g[0]) for _, g in lines])
+    out = np.empty(len(cells), int)
+    for part in np.array_split(np.arange(len(cells)), len(cells) // 4000 + 1):
+        near = np.einsum("ik,jk->ij", V[cells[part]], q).argmax(1)
+        out[part] = 2 * number[near] + ((V[cells[part]] * right[near]).sum(1) > 0)
+    return out
+
+
+def _enclosed(V, lines, area, H, W, least=.002):
+    """Regions between lines that are connected with each other: the borders are the lines themselves.
+
+    Where a fault still ends in the open, so that the same region lies on both of its sides, that region is divided
+    by the nearest-fault rule instead. Returns the region of every cell, or None if the lines enclose nothing."""
+    from geomaker import label
+    wall = np.zeros(H * W, bool)
+    for _, (p, t, nr, _) in lines:
+        narrow = float(np.sqrt(np.maximum(1 - p[:, 2] ** 2, 0)).min())       # cells shrink towards the poles
+        fine = np.linspace(0, len(p) - 1, int(3 / max(narrow, .03)) * len(p))
+        i = np.minimum(fine.astype(int), len(p) - 2)
+        q = p[i] + (p[i + 1] - p[i]) * (fine - i)[:, None]
+        for off in (-.008, 0, .008):                       # thick enough that nothing slips through diagonally
+            wall[_cells_at(q + nr[i] * off, H, W)] = True
+    # Ends that all but touch another line count as joined, so close what is left of the gap.
+    for k, (_, g) in enumerate(lines):
+        for e in (g[0][0], g[0][-1]):
+            near = [(float((o[0] @ e).max()), o[0][int((o[0] @ e).argmax())]) for m, (_, o) in enumerate(lines) if m != k]
+            if near:
+                cos, q = max(near, key=lambda c: c[0])
+                if cos > np.cos(np.radians(2.2)):
+                    s = np.linspace(0, 1, 12)[:, None]
+                    side = np.cross(e, q - e)
+                    side = side / max(np.linalg.norm(side), 1e-9)
+                    for off in (-.008, 0, .008):
+                        wall[_cells_at(e + (q - e) * s + side * off, H, W)] = True
+    lab, count = label(~wall.reshape(H, W), True)
+    size = np.bincount(lab.ravel(), area, count + 1)
+    size[0] = 0
+    big = size > least * area.sum()
+    if big.sum() < 2:
+        return None
+    owner = _fill(np.where(big[lab], lab, -1)).ravel()
+    every = _fill(np.where(lab > 0, lab, -1)).ravel()      # with the regions that are too small to be plates
+    out, loose = owner * 1000, {}
+    for f, g in lines:
+        if f["type"] != "connect":
+            i, j = (owner[_cells_at(g[0] + g[2] * s, H, W)] for s in (-.035, .035))
+            a, b = (every[_cells_at(g[0] + g[2] * s, H, W)] for s in (-.035, .035))
+            if (i == j).mean() > .5 and (a == b).mean() > .5:
+                loose.setdefault(np.bincount(i[i == j]).argmax(), []).append((f, g))
+    for region, own in loose.items():
+        at = np.flatnonzero(owner == region)
+        out[at] += 1 + _nearest_side(V, own, at)
+    return np.unique(out, return_inverse=True)[1].ravel()
+
+
 def plates_from_faults(elevation, faults, most=12):
     """Plates whose borders and motions follow drawn faults.
 
     faults: {"pts": [(lon, lat), ...], "type": converge|diverge|transform, "side": 1|-1, "speed": cm/yr, "age"}.
 
-    1. Every cell belongs to its nearest fault, on the left or the right of it. A border therefore runs along
-       each fault and carries on in the same direction past its ends, until it meets the land of another fault.
+    1. Faults that are joined, by themselves or by connecting faults (type "connect"), enclose the plates: every
+       closed-in area is one. Where they enclose nothing, every cell belongs to its nearest fault, on the left or the right of it. A border then runs
+       along each fault and carries on in the same direction past its ends, until it meets the land of another fault.
+       A connecting fault asks for no motion of its own. What happens there follows from the plates beside it.
     2. Each plate turns about one pole. All poles are fitted together, so that across every fault the plates
        close in, part or slide past at the speed given for that fault.
     3. Neighbours that can move as one without disturbing any fault are joined. The two sides of a fault never are.
     The net rotation of all plates together is zero.
 
     Only active faults count, unless there are none. Returns the plates and
-    {"used": faults used, "idle": faults left out as no longer active, "off": faults whose motion could not be met}."""
+    {"used": faults used, "links": connecting faults, "idle": faults left out as no longer active, "off": faults whose motion could not be met}."""
     H, W = elevation.shape
     lines = [(f, _fault_samples(f)) for f in faults]
     lines = [(f, g) for f, g in lines if g]
+    links = [(f, g) for f, g in lines if f["type"] == "connect"]
+    lines = [(f, g) for f, g in lines if f["type"] != "connect"]
     active = [(f, g) for f, g in lines if f.get("age", "active") == "active"]
     idle, lines = (len(lines) - len(active), active) if active else (0, lines)
     if not lines:
         raise ValueError("Draw at least one fault line first.")
     V = _vectors(H, W)
     area = np.cos(np.arcsin(V[:, 2]))
-    n = 2 * len(lines)                                     # region 2f is left of fault f, 2f + 1 right of it
-    q, right = (np.concatenate([g[k] for _, g in lines]) for k in (0, 2))
-    number = np.repeat(np.arange(len(lines)), [len(g[0]) for _, g in lines])
-    owner = np.empty(H * W, int)
-    for part in np.array_split(np.arange(H * W), H * W // 4000 + 1):
-        near = np.einsum("ik,jk->ij", V[part], q).argmax(1)
-        owner[part] = 2 * number[near] + ((V[part] * right[near]).sum(1) > 0)
+    owner = _enclosed(V, lines + links, area, H, W)
+    closed = owner is not None
+    if closed:
+        n = owner.max() + 1
+    else:
+        n = 2 * len(lines)                                 # region 2f is left of fault f, 2f + 1 right of it
+        owner = _nearest_side(V, lines, np.arange(H * W))
     owner = _whole(owner.reshape(H, W), area, 1.).ravel()
+    drawn = np.zeros((n, n), bool)                         # regions that a drawn line keeps apart
+    beside = []                                            # for every line: [region on the left, on the right, which samples]
+    for k, (f, (p, t, nr, length)) in enumerate(lines + links):
+        if closed:
+            i, j = (owner[_cells_at(p + nr * s, H, W)] for s in (-.035, .035))
+            pairs = [(a, b, (i == a) & (j == b)) for a, b in sorted(set(zip(i.tolist(), j.tolist()))) if a != b]
+            pairs = [q for q in pairs if q[2].sum() >= max(2, .12 * len(p))]        # not just a corner
+        else:
+            pairs = [(2 * k, 2 * k + 1, np.ones(len(p), bool))] if k < len(lines) else []
+        beside.append(pairs)
+        for a, b, _ in pairs:
+            drawn[a, b] = drawn[b, a] = True
 
     # Least squares for the poles: cost = x A x - 2 b x + c, with three numbers per region (cm/yr).
     A, b, c = np.zeros((n, 3, n, 3)), np.zeros((n, 3)), 0.
@@ -356,8 +436,12 @@ def plates_from_faults(elevation, faults, most=12):
         across, along = {"converge": (-speed, 0.), "diverge": (speed, 0.)}.get(f["type"], (0., -side * speed))
         w = float(np.clip(length / 20, .5, 2)) / len(p)
         slip = f["type"] == "transform"
-        want(2 * k, 2 * k + 1, np.cross(p, nr), across, w)
-        want(2 * k, 2 * k + 1, np.cross(p, t), along, w * (1 if slip else .15))
+        for i, j, on in beside[k]:
+            want(i, j, np.cross(p, nr)[on], across, w)
+            want(i, j, np.cross(p, t)[on], along, w * (1 if slip else .15))
+    for k, (f, (p, t, nr, length)) in enumerate(links, len(lines)):
+        for i, j, on in beside[k]:                         # rather sliding past than pushing or parting
+            want(i, j, np.cross(p, nr)[on], 0., .08 * float(np.clip(length / 20, .5, 2)) / len(p))
     # Borders between regions that nobody drew. As little as possible should happen there.
     grid = owner.reshape(H, W)
     shared = np.zeros((n, n))
@@ -371,7 +455,7 @@ def plates_from_faults(elevation, faults, most=12):
         np.add.at(shared, (grid[edge], g2[edge]), (size * np.where(on_land & l2, 4, 1))[edge])      # rather not through a continent
         where = V.reshape(H, W, 3)[edge]
         for i, j in set(zip(grid[edge].tolist(), g2[edge].tolist())):
-            if i // 2 != j // 2:
+            if not drawn[i, j]:
                 at = where[(grid[edge] == i) & (g2[edge] == j)]
                 M = (np.eye(3) * len(at) - at.T @ at) * .02 / 20
                 for u, v, sign in ((i, i, 1), (j, j, 1), (i, j, -1), (j, i, -1)):
@@ -398,7 +482,7 @@ def plates_from_faults(elevation, faults, most=12):
         apart = np.zeros((len(groups),) * 2, bool)
         for i, g in enumerate(groups):
             for j, h in enumerate(groups):
-                apart[i, j] = i >= j or bool({k // 2 for k in g} & {k // 2 for k in h})
+                apart[i, j] = i >= j or drawn[np.ix_(g, h)].any()
         pairs = np.argwhere(~apart & (shared > 0))
         if not len(pairs):
             break
@@ -428,10 +512,12 @@ def plates_from_faults(elevation, faults, most=12):
     # Who rides on top: the plates that the faults put there, then the ones with more land.
     votes, off = np.zeros(len(groups)), []
     for k, (f, (p, t, nr, length)) in enumerate(lines):
-        i, j = lookup[2 * k], lookup[2 * k + 1]
-        if f["type"] == "converge":
-            votes[[i, j]] += np.array([-1, 1]) * length * (1 if f.get("side", 1) >= 0 else -1)
-        v = np.cross(x[j] - x[i], p)
+        v = np.zeros_like(p)
+        for i, j, on in beside[k]:
+            i, j = lookup[i], lookup[j]
+            if f["type"] == "converge":
+                votes[[i, j]] += np.array([-1, 1]) * length * on.mean() * (1 if f.get("side", 1) >= 0 else -1)
+            v[on] = np.cross(x[j] - x[i], p[on])
         got = (v * (t if f["type"] == "transform" else nr)).sum(1).mean()
         speed = float(np.clip(f.get("speed") or 5, .5, 20))
         aim = {"converge": -speed, "diverge": speed}.get(f["type"], -speed * (1 if f.get("side", 1) >= 0 else -1))
@@ -445,7 +531,7 @@ def plates_from_faults(elevation, faults, most=12):
         k = x[i] / rate if rate > 1e-9 else np.array([0., 0., 1.])
         plates.append(Plate(len(plates), owner == i, float(np.degrees(np.arcsin(np.clip(k[2], -1, 1)))),
                             float(np.degrees(np.arctan2(k[1], k[0]))), rate / CM_YR, lift=int(lift[i])))
-    return plates, {"used": len(lines), "idle": idle, "off": len(off)}
+    return plates, {"used": len(lines), "links": len(links), "idle": idle, "off": len(off)}
 
 
 def _initial_age(V, owner, sea, omega):

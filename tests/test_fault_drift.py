@@ -50,7 +50,7 @@ def check(plates, f, slack=.3):
 def test_plates_move_as_the_fault_says(kind, side, speed):
     f = fault(kind, speed, side)
     plates, told = drift.plates_from_faults(E, [f])
-    assert len(plates) == 2 and told == {"used": 1, "idle": 0, "off": 0}
+    assert len(plates) == 2 and told == {"used": 1, "links": 0, "idle": 0, "off": 0}
     assert (sum(p.mask.astype(int) for p in plates) == 1).all()
     check(plates, f, .1)
 
@@ -88,7 +88,7 @@ def test_old_faults_do_not_move_unless_there_are_no_others():
     old = fault("converge", age="ancient", pts=[(60, 0), (90, 10)])
     plates, told = drift.plates_from_faults(E, [fault("diverge"), old])
     assert len(plates) == 2 and told["idle"] == 1
-    assert drift.plates_from_faults(E, [old])[1] == {"used": 1, "idle": 0, "off": 0}
+    assert drift.plates_from_faults(E, [old])[1] == {"used": 1, "links": 0, "idle": 0, "off": 0}
 
 
 def test_no_faults_and_dots_are_refused():

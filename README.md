@@ -297,15 +297,27 @@ The program looks at your coastlines and suggests likely faults. If you already 
 |---|---|---|
 | Pushing together | High ranges and plateaus, or volcanic ranges along a coast | Volcanic island chains |
 | Pulling apart | Rift valleys | Underwater ridges, sometimes an island |
-| Sliding past | Short, broken ridges | Nothing visible |
+| Sliding past | Short, broken ridges, higher where a bend gets squeezed | Nothing visible |
+| Connecting fault | Nothing. It only joins other faults | Nothing |
 
 For each fault you can also set (depending on its type):
 
 - **Plate speed:** faster plates make higher mountains.
 - **Age:** older faults make lower, worn-down mountains.
-- **Flip side:** when plates push together, the teeth on the line point to the side where mountains or islands rise.
+- **Flip side:** works on every fault that moves.
+  - *Pushing together:* the teeth point to the plate on top. If that is the land, a high range rises inland. If it is the sea, the coast gets a lower range and islands rise out at sea. Ranges with heights set by hand, such as those traced from terrain, are mirrored.
+  - *Pulling apart:* changes which side of the rift is higher.
+  - *Sliding past:* the plates slide the other way, and on a bent line the ridges move.
 
 - **Set heights by hand:** replaces plate speed with your own range height, plateau height and width. The mountains then stand right on the line.
+
+**Plates and connecting faults**
+
+Faults that are joined up cut out plates: every closed-in area is one plate. **Connecting faults** (dotted) close the gaps between the others. They raise no mountains, and the plates decide what moves there.
+
+- Draw your own, or let the program do it. **Raise mountains** joins every loose end that is still active. It looks along the direction of the last point for a fault close by, best one that points back, so that the two lines run on into each other.
+- Those lines are worked out anew each time. Change one to make it yours, or turn off **Connect loose ends when raising mountains**.
+- Every suggestion has all four types, and is already joined up.
 
 Click **Raise mountains** to see the result.
 
@@ -373,7 +385,7 @@ Open a map, then click **Simulate drift** to watch the plates move up to 200 mil
 
 **Your faults decide what happens.** Every active fault is a plate border, and the plates push together, pull apart or slide past there at the speed you set. Your mountains are there from the start.
 
-- Lines that end in the open carry on in the same direction until they meet another plate border, because plates have no loose ends.
+- Loose ends are joined by connecting faults first, and every closed-in area is a plate. If you turn that off, lines that end in the open carry on in the same direction until they meet another plate border.
 - The speed of a fault is how fast its two plates move against each other, so each plate itself is slower.
 - Faults that are no longer active are left out, unless you have no others.
 - On a sliding fault, the arrows show which way each side moves. **Slide the other way** turns them round.

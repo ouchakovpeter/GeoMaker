@@ -100,6 +100,8 @@ def settings(lines, shape, px, arc_at):
         out[name] = np.maximum(out[name], np.clip(a, 0, 1))
     w = lambda km: math.hypot(km, .7 * px)              # nothing narrower than a grid cell
     for f, d, o, u, amp in lines:
+        if f["type"] == "connect":     # only a plate border, nothing happened there
+            continue
         young, mid, deep = WORN.get(f["age"], WORN["active"])
         if f.get("hand"):
             tall = np.mean([float(q.get("c") or 0) + float(q.get("h") or 0) for q in f["pts"]])

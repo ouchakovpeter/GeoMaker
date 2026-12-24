@@ -2206,6 +2206,9 @@ def step(x):
     return 1 / (1 + np.exp(-np.clip(x, -40, 40)))
 
 
+FAULTS = ("converge", "diverge", "transform", "connect")      # "connect" is only a plate border: it raises nothing
+
+
 class Tectonics:
     def __init__(self, world):
         w = self.w = world
@@ -2322,7 +2325,7 @@ class Tectonics:
         land = w.land_hi
         self.find_continents()
         lines = [self.line(f) for f in faults]
-        ends = [(L["xy"][e], i) for i, L in enumerate(lines) if L for e in (0, -1)]
+        ends = [(L["xy"][e], i) for i, L in enumerate(lines) if L and faults[i]["type"] != "connect" for e in (0, -1)]
         cells = lambda km: float(np.clip(self.kmx / km, 3, gw / 2.5))
         n_long = (noise(gh, gw, cells(520), seed + 11, 2) - .5) * 2.6
         n_mid = (noise(gh, gw, cells(210), seed + 12, 3) - .5) * 2.8
@@ -2338,9 +2341,9 @@ class Tectonics:
                 return 1500
             top = lambda k, hi: max(min(hi, float(q.get(k) or 0)) for q in f["pts"])
             return max(3 * max(top("r", 900), 5), 1.2 * max(top("w", 4000), top("v", 4000), 5)) + 60
-        fields = list(POOL.map(lambda job: job[1] and self.field(job[1], reach(job[0])), zip(faults, lines)))
+        fields = list(POOL.map(lambda job: job[1] and job[0]["type"] != "connect" and self.field(job[1], reach(job[0])), zip(faults, lines)))
         for i, (f, L) in enumerate(zip(faults, lines)):
-            if L is None:
+            if L is None or f["type"] == "connect":
                 info.append(None)
                 continue
             v, age = float(np.clip(f["speed"], 1, 12)), AGES.get(f["age"], 1.)
@@ -2389,6 +2392,12 @@ class Tectonics:
                 for s, on, off in ((d, o, 1 - u), (-d, u, 1 - o)):
                     rng = np.exp(-((s - ARC_OFFSET) / (88 * worn * wide ** .4)) ** 2)
                     back = .62 * np.exp(-((s - ARC_OFFSET - 210) / 130) ** 2) * np.clip((v - 5) / 4, 0, 1)
+                    if s is not d:
+                        # The land is on the plate that is pushed under. Land is too light to sink, so it jams: a lower
+                        # range right at the coast, as on Taiwan, and volcanic islands on the other side of the line.
+                        rng, back = .62 * np.exp(-((s - 60) / (75 * worn * wide ** .4)) ** 2), 0.
+                        top = (1500 + 330 * v) * age * A * on * off * np.exp(-((d - ARC_OFFSET) / (48 * wide)) ** 2)
+                        isl = np.maximum(isl, top * (1 + .95 * n_mid + .35 * n_long) - 2350)
                     up = np.maximum(up, np.minimum(pk2 * A * np.maximum(rng, back) * np.clip(1 + .16 * n_mid, .6, 1.4), pk2 * 1.08) * on * off)
                     sea = np.minimum(sea, -A * on * off * np.exp(-((s + 10) / (45 * wide)) ** 2))
                 peaks["andes"] = (pk2, float((L["over"] * (1 - L["under"]) + L["under"] * (1 - L["over"])).mean()))
@@ -2405,7 +2414,8 @@ class Tectonics:
                 on = np.minimum(1, o + u)
                 sh = (850 + 210 * v) * age
                 a = np.abs(d)
-                shoulders = np.exp(-((a - 95 * wide ** .5) / (62 * wide ** .5)) ** 2)
+                # One shoulder of a rift is higher than the other, on the side the fault says.
+                shoulders = np.exp(-((a - 95 * wide ** .5) / (62 * wide ** .5)) ** 2) * (1 + .3 * np.tanh(d / 45))
                 dome = .55 * np.exp(-(a / 260) ** 2)
                 up = np.maximum(up, sh * A * on * np.maximum(shoulders, dome) * (1 + .5 * np.maximum(n_mid, 0)))
                 oc = (1 - o) * (1 - u)
@@ -2416,13 +2426,19 @@ class Tectonics:
             else:
                 on = np.maximum(o, u)
                 hgt = (700 + 130 * v) * age
-                bits = np.clip(.45 + .75 * n_mid, 0, 1.5)
+                # Bends push the ground up when the plates slide into them, and let it sink when they slide out.
+                turn = np.degrees(np.unwrap(np.arctan2(L["ty"], L["tx"])))
+                wide_ = max(1, int(round(250 / max(L["s"][1] - L["s"][0], 1))))
+                n_ = len(turn)
+                bend = turn[np.minimum(np.arange(n_) + wide_, n_ - 1)] - turn[np.maximum(np.arange(n_) - wide_, 0)]
+                press = 1 - .8 * f["side"] * np.tanh(smooth1(bend, max(1, wide_ // 3)) / 18)
+                bits = np.clip(.45 + .75 * n_mid, 0, 1.5) * press[j]
                 up = np.maximum(up, hgt * A * on * bits * np.exp(-(np.abs(d) / (62 * wide ** .5)) ** 2))
                 peaks["slip"] = (hgt * 1.2, float(np.maximum(L["over"], L["under"]).mean()))
                 rough = np.maximum(rough, .7 * A * age * (np.abs(d) < 250))
             info.append({"peaks": peaks, "len": L["len"], "d": d})
         # Hide the spacing of the line samples on detailed maps.
-        gap = max([L["s"][1] - L["s"][0] for L in lines if L], default=0) / (self.px_km * W / gw)
+        gap = max([L["s"][1] - L["s"][0] for f, L in zip(faults, lines) if L and f["type"] != "connect"], default=0) / (self.px_km * W / gw)
         if gap > 1.2:
             up, isl = blur(up, min(gap * .8, 8), w.wrap), blur(isl, min(gap * .5, 4), w.wrap)
         big_up = lambda a: upscale(a, W, H, Image.Resampling.BICUBIC, w.wrap)
@@ -2847,6 +2863,21 @@ def suggest_small(world, seed, width, height):
         q = c + knots[:, None] * ax + (mid + wob + off)[:, None] * nr
         return q[:, 0] / span[0], q[:, 1] / span[1]
     out, k = [], seed % 4
+    # A small plate beside the land, so that every kind of fault has its place: the main fault, another one further out
+    # to sea, and two borders that join their ends.
+    def beside(main, off, kind, side, note, slide=True):
+        room = lambda v: np.clip(v, .03, .97)
+        way = 1 if off >= 0 else -1
+        x, y = path(off + way * max(320., 1.1 * spread.mean() + 200, .45 * half))
+        x, y = room(x), room(y)
+        out.append(_fault(kind, side(way), rng.uniform(2, 5), "active", x, y, note))
+        for e, link in ((0, "transform" if slide else "connect"), (-1, "connect")):
+            a, b = np.array([main[0][e], main[1][e]]), np.array([x[e], y[e]])
+            if np.hypot(*((a - b) * span)) < 30:
+                continue
+            mid = (a + b) / 2 + rng.normal(0, .06, 2) * np.hypot(*((a - b) * span)) / span
+            out.append(_fault(link, 1 if rng.random() < .5 else -1, 3, "active", *np.stack([a, mid, b]).T,
+                              "Lets the two faults beside it move past each other." if link == "transform" else ""))
     if k in (0, 1):
         s = 1 if k == 0 else -1
         # The volcanic line should run through the land, so the trench lies one arc-offset away.
@@ -2856,14 +2887,17 @@ def suggest_small(world, seed, width, height):
         side = s                                        # nr is the right-hand side of travel along ax
         out.append(_fault("converge", side, rng.uniform(5, 8), "active", x, y,
                           "Sea floor sinking under the island, which raises a line of volcanoes."))
+        beside((x, y), -s * float(np.mean(gap)), "diverge", lambda way: 1, "New sea floor that forms further out and then sinks under the island.")
     elif k == 2:
         x, y = path(0)
         out.append(_fault("diverge", 1, rng.uniform(2, 4), "active", x, y,
                           "The land is splitting along its long axis, like Iceland."))
+        beside((x, y), 60. if rng.random() < .5 else -60., "converge", lambda way: -way, "The sea floor that forms in the split sinks again here.")
     else:
         x, y = path(-.15 * spread.mean())
         out.append(_fault("converge", 1, rng.uniform(3, 5), "old", x, y,
                           "An old collision along the spine of the land, like New Guinea."))
+        beside((x, y), 60. if rng.random() < .5 else -60., "diverge", lambda way: 1, "The land is moving away from here today.", False)
         a = rng.uniform(.9, 1.25)
         d = ax * math.cos(a) + nr * math.sin(a)
         t = np.linspace(-1, 1, 4) * half * .8
@@ -2974,11 +3008,13 @@ def suggest_plates(world, seed):
                     heapq.heappush(heap, (nd, ny, nx, i))
 
     chains = _trace(plate, w.wrap)
-    parts = []
+    parts, short = [], []
     for path in chains:
         km = sum(math.hypot((b[1] - a[1]) * dx[min(a[0], h - 1)], (b[0] - a[0]) * dy[min(a[0], h - 1)])
                  for a, b in zip(path, path[1:]))
-        if km < 900:
+        if km < 900:                                       # too short to act by itself, but part of the network
+            if km > 120:
+                short.append((path, km))
             continue
         cut = max(1, round(km / 6500))
         for q in range(cut):
@@ -3029,11 +3065,24 @@ def suggest_plates(world, seed):
             best = (sc, vel)
     vel = best[1]
     out = []
+    def motion(f):
+        """(type, speed, how much of it is sliding) of a border."""
+        rel = vel[f["right"]] - vel[f["left"]]
+        open_, along = float(rel @ np.array(f["n"])), abs(float(rel @ np.array([f["n"][1], -f["n"][0]])))
+        return "transform" if abs(open_) < .45 * along else "diverge" if open_ > 0 else "converge", math.hypot(*rel), along / max(abs(open_), 1e-6), open_
+    # Every kind of fault should show up. Where the motions give none of a kind, the border that comes closest takes its part.
+    for f in feats:
+        f["kind"], f["speed"], f["slide"], f["open"] = motion(f)
+        if f["speed"] < 1.2:
+            f["kind"] = "connect"                          # these two plates hardly move against each other
+    for kind, fit in (("converge", lambda f: -f["open"]), ("diverge", lambda f: f["open"]), ("transform", lambda f: f["slide"]), ("connect", lambda f: -f["speed"])):
+        count = {q: sum(f["kind"] == q for f in feats) for q in FAULTS}
+        spare = [f for f in feats if count[f["kind"]] > 1]
+        if not count[kind] and spare and not (kind == "connect" and short):
+            max(spare, key=fit)["kind"] = kind
     for f in feats:
         rel = vel[f["right"]] - vel[f["left"]]
-        open_ = float(rel @ np.array(f["n"]))
-        along = abs(float(rel @ np.array([f["n"][1], -f["n"][0]])))
-        kind = "transform" if abs(open_) < .45 * along else "diverge" if open_ > 0 else "converge"
+        kind, note = f["kind"], ""
         c_, a_, n_, l_ = f["hit"][:4]
         L, R = f["L"], f["R"]
         side = 1 if R > L + .12 else -1 if L > R + .12 else (1 if rng.random() < .5 else -1)
@@ -3047,7 +3096,11 @@ def suggest_plates(world, seed):
             note = "Plates sliding past each other" + (" through land." if l_ > .4 else " under the sea.")
         a = np.array(f["seg"], float)
         xs, ys = _simplify(a[:, 1] / W, a[:, 0] / h, f["km"], 1500)
-        out.append(_fault(kind, side, np.clip(math.hypot(*rel), 1.5, 10), "active", xs, ys, note))
+        out.append(_fault(kind, side, 5 if kind == "connect" else np.clip(f["speed"], 1.5, 10), "active", xs, ys, note))
+    for path, km in short:
+        a = np.array(path, float)
+        xs, ys = _simplify(a[:, 1] / W, a[:, 0] / h, km, 500)
+        out.append(_fault("connect", 1, 5, "active", xs, ys, ""))
 
     # Large continents usually carry the worn-down scar of an older collision on their quiet side.
     for c in cont[:4]:
@@ -3084,6 +3137,128 @@ def suggest_plates(world, seed):
         out.append(_fault("converge", 1 if rng.random() < .5 else -1, rng.uniform(2, 4), "ancient", rx / W, (ry + .5) / h,
                           "Possible old collision belt, worn down like the Appalachians."))
     return out
+
+
+def connect_faults(world, faults, gap=120.):
+    """Connecting faults from every loose end to the fault that fits it best, so that the faults enclose plates.
+
+    An end looks ahead along its own direction. The best partner is close, lies ahead, and is another loose end that points
+    back, so that the two lines run on into each other. Otherwise the line runs into the side of a fault, or off a map that
+    does not show the whole globe. Only faults that still move count, because old ones are scars inside a plate."""
+    span = world.lon_span
+    grid = np.linspace(-.02, 1.02, 1500)
+    lats = world.row_lat(np.clip(grid, 0, 1))
+    def unit(xy):
+        la, lo = np.radians(world.row_lat(np.clip(xy[:, 1], 0, 1))), np.radians((xy[:, 0] - .5) * span)
+        return np.stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)], 1)
+    def flat(v, near):
+        """Back to map fractions, with x running on from `near` across the seam."""
+        y = np.interp(-np.degrees(np.arcsin(np.clip(v[:, 2], -1, 1))), -lats, grid)
+        x = np.degrees(np.arctan2(v[:, 1], v[:, 0])) / span + .5
+        out = []
+        for q in x:
+            q = q + round((near - q) * span / 360) * 360 / span
+            out.append(q)
+            near = q
+        return np.stack([out, np.clip(y, 0, 1)], 1)
+    norm = lambda v: v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-12)
+    km = lambda a, b: 6371 * np.arccos(np.clip(a @ b, -1, 1))
+    towards = lambda p, q: norm(q - (q @ p)[..., None] * p)               # direction from p to each q, along the ground
+    lines = []
+    def add(f):
+        xy = curve(f)
+        v = unit(xy)
+        cum = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(v, axis=0), axis=1))])
+        if cum[-1] * 6371 < 1:
+            return
+        at = np.linspace(0, cum[-1], int(np.clip(cum[-1] * 6371 / 60, 8, 600)))
+        xy = np.stack([np.interp(at, cum, xy[:, i]) for i in (0, 1)], 1)
+        lines.append((xy, unit(xy)))
+    for f in faults:
+        if f["type"] in FAULTS and len(f["pts"]) > 1 and f.get("age", "active") == "active":
+            add(f)
+    if not lines:
+        return []
+    size = max(world.lon_span * 111.2 * float(np.cos(np.radians(world.lat)).max()), 100)
+    gap = min(gap, .012 * size)                                           # this close counts as joined
+    loose = []
+    for k, (xy, v) in enumerate(lines):
+        for e in (0, -1):
+            x, y = xy[e]
+            if y < .015 or y > .985 or not world.wrap and not .015 < x < .985:
+                continue                                                  # runs off the map
+            if any(km(u, v[e]).min() < gap for i, (_, u) in enumerate(lines) if i != k):
+                continue
+            back = v[min(3, len(v) - 1)] if e == 0 else v[-1 - min(3, len(v) - 1)]
+            loose.append({"line": k, "e": e, "p": v[e], "xy": xy[e], "out": -towards(v[e], back[None])[0]})
+    if len(lines) == 1 and world.wrap:
+        return []                                                         # nothing to connect with
+    def crosses(path, a, b):
+        """Whether a path runs over a fault, apart from where it starts and ends."""
+        mid = path[(km(path, path[0]) > 1.5 * gap) & (km(path, path[-1]) > 1.5 * gap)]
+        return len(mid) and any((mid @ u.T).max() > math.cos(.35 * max(gap, 60) / 6371) for _, u in lines)
+    def draw(p, out, q, into, far):
+        """A smooth line on the globe that leaves p along `out` and arrives at q along `into`."""
+        t = np.linspace(0, 1, 25)[:, None]
+        reach = min(far / 6371, 1.2) * .9
+        a, b = p, q
+        h = (2 * t ** 3 - 3 * t ** 2 + 1) * a + (t ** 3 - 2 * t ** 2 + t) * reach * out + (3 * t ** 2 - 2 * t ** 3) * b + (t ** 3 - t ** 2) * reach * into
+        return norm(h)
+    added = []
+    while loose:
+        options = []
+        for n, s in enumerate(loose):
+            ahead = lambda q: np.degrees(np.arccos(np.clip(towards(s["p"], q) @ s["out"], -1, 1)))
+            for m, o in enumerate(loose):
+                if m <= n or o["line"] == s["line"]:
+                    continue
+                far, a = float(km(o["p"], s["p"])), float(ahead(o["p"][None])[0])
+                b = float(np.degrees(np.arccos(np.clip(towards(o["p"], s["p"][None])[0] @ o["out"], -1, 1))))
+                options.append((far * (1 + (a / 55) ** 2 + (b / 55) ** 2), n, m, o["p"], o["xy"], -o["out"], far))
+            for k, (xy, v) in enumerate(lines):
+                if k == s["line"]:
+                    continue
+                far, a = km(v, s["p"]), ahead(v)
+                cost = 1.6 * far * (1 + (a / 50) ** 2) + 250 * min(1, size / 8000)
+                i = int(cost.argmin())
+                options.append((float(cost[i]), n, None, v[i], xy[i], None, float(far[i])))
+            if not world.wrap:                                            # straight on to the edge of the map
+                far = np.linspace(20, 1.6 * size, 300) / 6371
+                ray = np.cos(far)[:, None] * s["p"] + np.sin(far)[:, None] * s["out"]
+                la, lo = np.degrees(np.arcsin(ray[:, 2])), np.degrees(np.arctan2(ray[:, 1], ray[:, 0]))
+                off = (np.abs(lo) >= span / 2) | (la >= lats[0]) | (la <= lats[-1])
+                i = int(off.argmax()) if off.any() else len(far) - 1
+                options.append((float(far[i] * 6371 * 1.3), n, None, ray[i], None, s["out"], float(far[i] * 6371)))
+        options.sort(key=lambda o: o[0])
+        for loosely in (False, True):                                     # a line that cannot avoid the others may cross one
+            for cost, n, m, q, at, into, far in options:
+                s = loose[n]
+                if far < 1:
+                    continue
+                straight = towards(q, s["p"][None])[0] * -1
+                for out, inn in ((s["out"], straight if into is None else into), (towards(s["p"], q[None])[0], straight)):
+                    path = draw(s["p"], out, q, inn, far)
+                    if loosely or not crosses(path, s, q):
+                        break
+                else:
+                    continue
+                break
+            else:
+                continue
+            break
+        else:
+            break
+        keep = path[np.linspace(0, len(path) - 1, int(np.clip(round(far / 1200) + 2, 3, 6))).round().astype(int)]
+        xy = flat(keep, s["xy"][0])
+        xy[0] = s["xy"]
+        if at is not None:                                                # end exactly on the other fault
+            xy[-1] = at[0] + round((xy[-1, 0] - at[0]) * span / 360) * 360 / span, at[1]
+        f = _fault("connect", 1, 5, "active", xy[:, 0], xy[:, 1], "")
+        f["auto"] = True
+        added.append(f)
+        add(f)
+        loose = [o for i, o in enumerate(loose) if i not in (n, m)]
+    return added
 
 
 def _trace(plate, wrap):
@@ -3439,10 +3614,18 @@ class App:
         n = int(q.get("seed", 0))
         if q.get("earth"):
             if n == 0:
-                return {"faults": earth_faults(), "title": "Earth's real plate boundaries, simplified"}
+                faults = earth_faults()
+                return {"faults": faults + connect_faults(self.world, faults), "title": "Earth's real plate boundaries, simplified"}
             n -= 1
         self.step = "Reading the coastlines for likely faults"
-        return {"faults": suggest(self.world, n), "title": f"Suggestion {n + 1}"}
+        faults = suggest(self.world, n)
+        return {"faults": faults + connect_faults(self.world, faults), "title": f"Suggestion {n + 1}"}
+
+    def connect(self, q):
+        """New connecting faults for the ends that still lie in the open."""
+        self.need_world()
+        faults = [f for f in (q.get("faults") or [])[:200] if f["type"] in FAULTS and len(f["pts"]) > 1]
+        return {"faults": self.recall(self.memo, ("connect", json.dumps(faults, sort_keys=True)), lambda: connect_faults(self.world, faults), 8)}
 
     def tectonics(self, q):
         self.need_world()
@@ -3466,7 +3649,7 @@ class App:
     def _raised(self, q):
         w, faults = self.flat_world(self.read_land(q)), []
         for f in (q["faults"] or [])[:200]:
-            if f["type"] not in ("converge", "diverge", "transform") or len(f["pts"]) < 2:
+            if f["type"] not in FAULTS or len(f["pts"]) < 2:
                 continue
             f = dict(f, side=1 if f["side"] >= 0 else -1)
             if f["type"] != "converge":
@@ -3516,7 +3699,7 @@ class App:
         world = [{"code": CODES[i], "name": CLASSES[i][1], "colour": "#%02x%02x%02x" % CLASSES[i][2],
                   "biome": BIOMES[BIOME_OF[i]][0], "share": round(float(share[i]) * 100, 1)}
                  for i in np.argsort(-share) if share[i] > .001]
-        kept = [i for i, f in enumerate(q["faults"][:200]) if f["type"] in ("converge", "diverge", "transform") and len(f["pts"]) > 1]
+        kept = [i for i, f in enumerate((q["faults"] or [])[:200]) if f["type"] in FAULTS and len(f["pts"]) > 1]
         self.step = "Following the water downhill"
         water, flows = waters(n, sim, elev if full else ground, not full)
         return {"water": water, "scene": self.remember(n, sim, elev, flows),
@@ -3525,7 +3708,7 @@ class App:
                 "classes": b64(np.where(n.land_hi, np.maximum(filled(n, np.where(n.land, sim["K"], -1)).ravel()[n.flat_hi], 0), 255).astype(np.uint8).tobytes()),
                 "terrain": self.pack_ground(ground),
                 "islands": label(terrain_new(r["new"]), n.wrap)[1], "world": world,
-                "report": [dict(self.describe_fault(faults[j], r["info"][j], n, sim, flat, elev), index=i) for j, i in enumerate(kept)]}
+                "report": [dict(self.describe_fault(faults[j], r["info"][j], n, sim, flat, elev), index=i) for j, i in enumerate(kept) if faults[j]["type"] != "connect"]}
 
     def describe_fault(self, f, info, w, sim, flat, elev):
         if info is None:
@@ -3721,7 +3904,7 @@ class App:
     @staticmethod
     def told_faults(q):
         return [dict(f, side=1 if f["side"] >= 0 else -1) for f in (q.get("faults") or [])[:200]
-                if f["type"] in ("converge", "diverge", "transform") and len(f["pts"]) > 1]
+                if f["type"] in FAULTS and len(f["pts"]) > 1]
 
     def export(self, q):
         """The terrain on the painting as a 16-bit heightmap."""
@@ -3759,7 +3942,7 @@ class App:
         """The faults of the page with their curves as longitudes and latitudes, for the drift model."""
         out = []
         for f in faults[:200]:
-            if f["type"] in ("converge", "diverge", "transform") and len(f["pts"]) > 1:
+            if f["type"] in FAULTS and len(f["pts"]) > 1:
                 c = curve(f)
                 out.append(dict(f, pts=np.stack([(c[:, 0] - .5) * self.world.lon_span, self.world.row_lat(np.clip(c[:, 1], 0, 1))], 1)))
         return out
@@ -4029,14 +4212,14 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 <div id="faultPane" hidden><h2>Fault lines</h2><p class="mut">The terrain follows these lines. Changing a line changes the ground around it. The rest of your terrain stays.</p>
 <div class="tools"><button data-ft="edit" class="on2">Edit</button><button data-ft="draw">Draw new</button></div>
 <div id="drawPane" hidden><p class="mut">Which way do the plates move?</p><div class="kind" id="drawKind"></div>
-<ul class="help"><li>Click to add points. Drag while clicking to bend the curve.</li><li>Press Enter or double-click to finish, Esc to cancel.</li><li>Ends snap to other faults.</li></ul></div>
+<p class="mut" id="linkT" hidden>A connecting fault joins two other faults, so that together they cut out a plate. It raises no mountains.</p><ul class="help"><li>Click to add points. Drag while clicking to bend the curve.</li><li>Press Enter or double-click to finish, Esc to cancel.</li><li>Ends snap to other faults, also to the middle of a line.</li></ul></div>
 <div id="editPane"><div id="prop" hidden><h2 id="pName"></h2><div class="kind" id="propKind"></div>
 <label class="r" id="spRow"><span>Plate speed</span><input type="range" id="fSpeed" min="1" max="12" step="0.5"><output></output></label>
 <div id="handRows"><label class="r"><span>Range height</span><input type="range" id="hc" min="0" max="7000" step="100"><output></output></label>
 <label class="r"><span>Plateau height</span><input type="range" id="hh" min="0" max="6000" step="100"><output></output></label>
 <label class="r"><span>Width</span><input type="range" id="hw" min="10" max="1500" step="10"><output></output></label></div>
 <div class="tools" id="handT"><button id="fHand"></button></div>
-<label class="r"><span>Age</span><select id="fAge"><option value="active">Still active</option><option value="recent">Stopped recently</option><option value="old">Old, worn</option><option value="ancient">Ancient, very worn</option></select></label>
+<label class="r" id="ageRow"><span>Age</span><select id="fAge"><option value="active">Still active</option><option value="recent">Stopped recently</option><option value="old">Old, worn</option><option value="ancient">Ancient, very worn</option></select></label>
 <div class="tools"><button id="fFlip">Flip side</button><button id="fDel">Delete fault</button></div>
 <div class="tools" id="ptTools"><button id="pAuto">Smooth point</button><button id="pDel">Remove point</button></div>
 <p class="mut" id="fNote"></p></div>
@@ -4048,6 +4231,7 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 <h2>Options</h2>
 <label class="mut"><input type="checkbox" id="isl" checked> Let faults add new islands</label><br>
 <p class="mut" id="zoneT" hidden></p>
+<label class="mut" title="Every loose end is joined to the nearest fault that runs on in the same direction"><input type="checkbox" id="fJoin" checked> Connect loose ends when raising mountains</label><br>
 <label class="mut"><input type="checkbox" id="fShow"> Show fault lines on every map</label>
 <div class="tools" style="margin-top:10px"><button id="fUndo">Undo</button><button id="fClear">Remove all</button></div></div></aside>
 <div id="mid"><div id="tabs" role="tablist"></div>
@@ -4362,7 +4546,8 @@ function driftPic(b){if(b)$("#driftImg").style.backgroundImage=`url(data:image/p
 new ResizeObserver(()=>{if(!$("#driftImg").hidden)driftPic()}).observe($("#stage"));
 // The plates follow the fault lines of the page. Without any, they come from the terrain or from the suggested faults.
 // Only the untouched sample Earth keeps its measured plates.
-async function driftFaults(){if(faults.length&&(fEdited||!isEarth))return faults;if(isEarth&&!fEdited&&!hasTerrain())return null;
+const driftFaults=async()=>joined(await plateFaults());
+async function plateFaults(){if(faults.length&&(fEdited||!isEarth))return faults;if(isEarth&&!fEdited&&!hasTerrain())return null;
  if(hasTerrain()){const t=(built||await api("trace",{})).faults;if(t.length)return t}if(isEarth&&!fEdited)return null;
  if(fEdited)throw Error("Draw at least one fault line first. The plates follow your faults.");return(await api("suggest",{seed,earth:false})).faults}
 const driftTo=back=>{if(draft)finish();driftStop();work("Moving the plates",async()=>{await follow(true);if(stale)await newWorld();const own=faults.length&&fEdited,f=await driftFaults(),ask={faults:f,terrain:hasTerrain()?enc16(mount):null};
@@ -4383,9 +4568,9 @@ $("#driftImg").onpointermove=e=>{const d=drifted[+dBack],{r,k}=dSize();if(dGrab)
 $("#driftImg").onpointerleave=()=>$("#info").textContent="";
 
 // ---- faults ----
-const K={converge:["Pushing together","#ff5a55"],diverge:["Pulling apart","#ffb224"],transform:["Sliding past","#cf8bff"]};
+const K={converge:["Pushing together","#ff5a55"],diverge:["Pulling apart","#ffb224"],transform:["Sliding past","#cf8bff"],connect:["Connecting fault","#63d3f5"]};
 for(const id of["drawKind","propKind"])for(const k in K){const b=document.createElement("button");b.dataset.k=k;b.innerHTML=`<i style="background:${K[k][1]}"></i>${K[k][0]}`;
- b.onclick=()=>{if(id==="drawKind")drawKind=k;else edit(f=>{f.type=k;f.note=""});refresh()};$("#"+id).append(b)}
+ b.onclick=()=>{if(id==="drawKind")drawKind=k;else edit(f=>{f.type=k;f.note="";if(k==="connect")f.hand=false});refresh()};$("#"+id).append(b)}
 // ---- moving work between the modes ----
 // fs remembers what the faults have done: “done” are the faults whose mountains are in the terrain, “sync” the terrain when they last
 // were, and “raw” and “rawL” (worked out when needed) the ground and land that those faults make by themselves on the land “from”.
@@ -4415,7 +4600,11 @@ const sug=d=>{if(!world)return;work("Reading the coastlines for likely faults",a
 $("#sNext").onclick=()=>sug(1);$("#sPrev").onclick=()=>sug(-1);
 const fState=()=>({faults:structuredClone(faults),seed,fEdited,sug:$("#sugT").textContent,t:terrain()});
 function fSnap(){fUndo.push(fState());if(fUndo.length>40)fUndo.shift()}
-function edit(fn){if(!faults[fSel])return;fSnap();fn(faults[fSel]);touched()}
+function edit(fn){if(!faults[fSel])return;fSnap();fn(faults[fSel]);delete faults[fSel].auto;touched()}
+// Mountains with heights set by hand stand on the line itself, so there the whole cross-section is mirrored.
+function flip(f){f.side=f.side>=0?-1:1;if(f.type==="converge"&&f.hand)for(const q of f.pts){[q.w,q.v]=[q.v,q.w];q.g=-(+q.g||0)}}
+// Joins every loose end to the fault that fits it best. The program's own connecting faults are worked out anew each time.
+async function joined(list){if(!list||!$("#fJoin").checked)return list;const own=list.filter(f=>!f.auto);return own.length?[...own,...(await api("connect",{faults:own})).faults]:list}
 function touched(){fTouched=true;driftHide();fEdited=true;synced=false;dirty=true;view="paint";clearTimeout(gT);gT=setTimeout(()=>follow(),300);refresh()}
 // The terrain follows the faults shortly after every change. No climate is worked out yet, so this is quick.
 let gT=0,gRun=null;
@@ -4440,7 +4629,7 @@ $("#fUndo").onclick=()=>{const u=fUndo.pop();if(!u)return;clearTimeout(gT);gT=0;
 $("#isl").onchange=()=>{if(fEdited){fSnap();touched()}};
 $("#fClear").onclick=()=>{if(!faults.length)return;fSnap();faults=[];fSel=pSel=-1;touched()};
 $$("[data-ft]").forEach(b=>b.onclick=()=>{fTool=b.dataset.ft;draft=null;view="paint";refresh()});
-$("#fFlip").onclick=()=>edit(f=>f.side*=-1);$("#fDel").onclick=()=>{pSel=-1;removeSel()};$("#pDel").onclick=()=>removeSel();$("#pAuto").onclick=()=>edit(f=>{f.pts[pSel].hx=f.pts[pSel].hy=null});
+$("#fFlip").onclick=()=>edit(flip);$("#fDel").onclick=()=>{pSel=-1;removeSel()};$("#pDel").onclick=()=>removeSel();$("#pAuto").onclick=()=>edit(f=>{f.pts[pSel].hx=f.pts[pSel].hy=null});
 $("#fAge").onchange=e=>edit(f=>f.age=e.target.value);
 $("#fSpeed").onpointerdown=$("#fSpeed").onkeydown=()=>{if(faults[fSel])fSnap()};$("#fSpeed").oninput=e=>{if(faults[fSel]){faults[fSel].speed=+e.target.value;touched()}};
 $("#fShow").onchange=draw;
@@ -4451,12 +4640,12 @@ for(const id of["hc","hh","hw"]){const e=$("#"+id);e.onpointerdown=()=>{if(fault
   else{const k=id==="hc"?"c":"h",m=mean(k);if(m<1||v===0){for(const q of p){q[k]=v;if(k==="h")q.g=0}}else scale(k==="h"?["h","g"]:["c"],m)}touched()};e.onchange=()=>e.blur()}
 function removeSel(){if(!faults[fSel])return;fSnap();if(pSel>=0&&faults[fSel].pts.length>2)faults[fSel].pts.splice(pSel,1);else{faults.splice(fSel,1);fSel=-1}pSel=-1;touched()}
 function faultUI(){const f=faults[fSel];{const m=W&&zone.some(v=>v);$("#zoneT").hidden=!m;if(m)$("#zoneT").textContent=priority==="elevation"?"The areas you marked as “No mountains” or “Keep low” also hold these mountains down.":"“Climate first” is on, so your marked areas do not limit these mountains."}$$("[data-ft]").forEach(b=>b.classList.toggle("on2",b.dataset.ft===fTool));$("#drawPane").hidden=fTool!=="draw";$("#editPane").hidden=fTool!=="edit";
- $$("#drawKind button").forEach(b=>b.classList.toggle("on2",b.dataset.k===drawKind));$("#fUndo").disabled=!fUndo.length;$("#fClear").disabled=!faults.length;$("#sPrev").disabled=!world||!seed;$("#sNext").disabled=!world;
+ $("#linkT").hidden=drawKind!=="connect";$$("#drawKind button").forEach(b=>b.classList.toggle("on2",b.dataset.k===drawKind));$("#fUndo").disabled=!fUndo.length;$("#fClear").disabled=!faults.length;$("#sPrev").disabled=!world||!seed;$("#sNext").disabled=!world;
  $("#prop").hidden=!f;if(!f)return;$("#pName").textContent=`Fault ${fSel+1} of ${faults.length}`;$$("#propKind button").forEach(b=>b.classList.toggle("on2",b.dataset.k===f.type));
- $("#fSpeed").value=f.speed;$("#fSpeed").nextElementSibling.textContent=f.speed+" cm/yr";$("#fAge").value=f.age;$("#fFlip").disabled=f.type==="diverge"||f.type==="converge"&&!!f.hand;$("#fFlip").textContent=f.type==="transform"?"Slide the other way":"Flip side";
- const hand=f.type==="converge"&&f.hand,mean=k=>f.pts.reduce((a,q)=>a+(+q[k]||0),0)/f.pts.length;$("#spRow").hidden=hand;$("#handRows").hidden=!hand;$("#handT").hidden=f.type!=="converge";$("#fHand").textContent=hand?"Use plate speed instead":"Set heights by hand";
+ $("#fSpeed").value=f.speed;$("#fSpeed").nextElementSibling.textContent=f.speed+" cm/yr";$("#fAge").value=f.age;const link=f.type==="connect";$("#fFlip").hidden=$("#ageRow").hidden=link;$("#fFlip").textContent=f.type==="transform"?"Slide the other way":"Flip side";
+ const hand=f.type==="converge"&&f.hand,mean=k=>f.pts.reduce((a,q)=>a+(+q[k]||0),0)/f.pts.length;$("#spRow").hidden=hand||link;$("#handRows").hidden=!hand;$("#handT").hidden=f.type!=="converge";$("#fHand").textContent=hand?"Use plate speed instead":"Set heights by hand";
  if(hand&&document.activeElement?.closest?.("#handRows")==null){const w=mean("h")>0?(mean("w")+mean("v"))/2:mean("r");for(const[id,v]of[["hc",mean("c")],["hh",mean("h")],["hw",w]]){$("#"+id).value=v;$("#"+id).nextElementSibling.textContent=(+$("#"+id).value).toLocaleString()+(id==="hw"?" km":" m")}}$("#ptTools").hidden=pSel<0;
- $("#fNote").textContent=(f.note?f.note.replace(/[.]?$/,". "):"")+(f.type==="converge"&&f.hand?"The mountains stand right on this line. Range and plateau heights are set here instead of by plate speed.":f.type==="converge"?"The teeth point to the plate that rides on top. Mountains or islands rise on that side.":f.type==="diverge"?"On land this makes a rift valley. At sea it makes an underwater ridge.":"Makes short, broken ridges where it crosses land. The arrows show which way each side moves.")}
+ $("#fNote").textContent=(f.note?f.note.replace(/[.]?$/,". "):"")+(f.type==="converge"&&f.hand?"The mountains stand right on this line. Range and plateau heights are set here instead of by plate speed. Flip side mirrors them and changes which plate rides on top. A range that is the same on both sides looks the same after that.":f.type==="converge"?"The teeth point to the plate that rides on top. Mountains or islands rise on that side. If the sea is on top, the coast only gets a low range, with islands out at sea.":f.type==="diverge"?"On land this makes a rift valley. The bigger arrows point to its higher side. At sea it makes an underwater ridge.":link?"Joins other faults, so that they cut out a plate together. It raises nothing, and the plates decide what moves here."+(f.auto?" The program added this one and works it out again each time you raise mountains. Change it to make it yours, or turn off “Connect loose ends”.":""):"Makes short, broken ridges where it crosses land. The arrows show which way each side moves. Ridges are higher where a bend gets squeezed, so on a bent line they move when you flip it.")}
 // geometry, in map pixels
 function handle(f,i){const p=f.pts,q=p[i],n=p.length;if(q.hx!=null&&q.hy!=null)return[q.hx*W,q.hy*H];if(n<2)return[0,0];
  const a=p[Math.max(0,i-1)],b=p[Math.min(n-1,i+1)],k=i===0||i===n-1?3:6;return[(b.x-a.x)*W/k,(b.y-a.y)*H/k]}
@@ -4469,11 +4658,11 @@ function every(p,gap,fn){let left=gap/2;for(let i=1;i<p.length;i++){const dx=p[i
 function dot(x,y,r,fill,line){oc.beginPath();oc.arc(x,y,r,0,7);oc.fillStyle=fill;oc.fill();oc.lineWidth=1.6/scale;oc.strokeStyle=line;oc.stroke()}
 function drawFault(f,on,live){const u=1/scale,p=flat(f),c=K[f.type][1];oc.globalAlpha=f.age==="ancient"?.65:f.age==="old"?.8:1;oc.lineJoin=oc.lineCap="round";
  const line=(w,col,off=0)=>{oc.beginPath();p.forEach((q,i)=>{const a=p[Math.max(0,i-1)],b=p[Math.min(p.length-1,i+1)],l=Math.hypot(b[0]-a[0],b[1]-a[1])||1;const x=q[0]-(b[1]-a[1])/l*off,y=q[1]+(b[0]-a[0])/l*off;i?oc.lineTo(x,y):oc.moveTo(x,y)});oc.lineWidth=w*u;oc.strokeStyle=col;oc.stroke()};
- oc.setLineDash(f.age==="ancient"||f.age==="old"?[7*u,6*u]:[]);
+ oc.setLineDash(f.type==="connect"?[2*u,6*u]:f.age==="ancient"||f.age==="old"?[7*u,6*u]:[]);
  if(f.type==="diverge"){line(on?9:7,on?"#fff":"#0b1a26cc");line(on?6.5:5.5,c);line(2,"#0b1a26")}else{line(on?7:5,on?"#fff":"#0b1a26cc");line(on?4:3,c)}
  oc.setLineDash([]);oc.fillStyle=oc.strokeStyle=c;
  if(f.type==="converge")every(p,26*u,(x,y,dx,dy)=>{const nx=-dy*f.side,ny=dx*f.side;oc.beginPath();oc.moveTo(x-dx*5.5*u,y-dy*5.5*u);oc.lineTo(x+nx*10*u,y+ny*10*u);oc.lineTo(x+dx*5.5*u,y+dy*5.5*u);oc.fill();oc.lineWidth=.8*u;oc.strokeStyle="#0b1a26";oc.stroke()});
- if(f.type==="diverge")every(p,60*u,(x,y,dx,dy)=>{for(const s of[1,-1]){const nx=-dy*s,ny=dx*s;oc.beginPath();oc.moveTo(x+nx*6*u,y+ny*6*u);oc.lineTo(x+nx*15*u,y+ny*15*u);oc.lineWidth=2*u;oc.strokeStyle=c;oc.stroke();oc.beginPath();oc.moveTo(x+nx*19*u,y+ny*19*u);oc.lineTo(x+nx*13*u+dx*4*u,y+ny*13*u+dy*4*u);oc.lineTo(x+nx*13*u-dx*4*u,y+ny*13*u-dy*4*u);oc.fill()}});
+ if(f.type==="diverge")every(p,60*u,(x,y,dx,dy)=>{for(const s of[1,-1]){const nx=-dy*s,ny=dx*s;const v=u*(s===(f.side<0?-1:1)?1.15:.88);oc.beginPath();oc.moveTo(x+nx*6*u,y+ny*6*u);oc.lineTo(x+nx*15*v,y+ny*15*v);oc.lineWidth=2*v;oc.strokeStyle=c;oc.stroke();oc.beginPath();oc.moveTo(x+nx*21*v,y+ny*21*v);oc.lineTo(x+nx*13*v+dx*5*v,y+ny*13*v+dy*5*v);oc.lineTo(x+nx*13*v-dx*5*v,y+ny*13*v-dy*5*v);oc.fill()}});
  if(f.type==="transform")every(p,60*u,(x,y,dx,dy)=>{for(const s of[1,-1]){const nx=-dy*s*7*u,ny=dx*s*7*u,ex=-dx*s*f.side*9*u,ey=-dy*s*f.side*9*u;oc.beginPath();oc.moveTo(x+nx-ex,y+ny-ey);oc.lineTo(x+nx+ex,y+ny+ey);oc.lineTo(x+nx*1.8+ex*.3,y+ny*1.8+ey*.3);oc.lineWidth=2*u;oc.strokeStyle=c;oc.stroke()}});
  oc.globalAlpha=1;
  if(view==="paint")f.pts.forEach((q,i)=>{if(on||live){if(on&&i===pSel||live&&i===f.pts.length-1){const h=shown(f,i),x=q.x*W,y=q.y*H;oc.strokeStyle="#fff";oc.lineWidth=1.3*u;oc.beginPath();oc.moveTo(x-h[0],y-h[1]);oc.lineTo(x+h[0],y+h[1]);oc.stroke();dot(x+h[0],y+h[1],4.5*u,"#8fd3ff","#0b1a26");dot(x-h[0],y-h[1],4.5*u,"#8fd3ff","#0b1a26")}
@@ -4487,7 +4676,8 @@ function hit(m){const R=11/scale;for(const o of wraps()){const x=m[0]-o,y=m[1],n
   let b=null;faults.forEach((g,k)=>{const p=flat(g);for(let i=1;i<p.length;i++){const ax=p[i-1][0],ay=p[i-1][1],dx=p[i][0]-ax,dy=p[i][1]-ay,l=dx*dx+dy*dy||1,t=Math.max(0,Math.min(1,((x-ax)*dx+(y-ay)*dy)/l)),d=Math.hypot(ax+dx*t-x,ay+dy*t-y);if(d<R*.8&&(!b||d<b.d))b={t:"line",f:k,d,seg:p[i-1][2],u:p[i-1][3]+t/24,o}}});if(b)return b}
  return null}
 const isEnd=(f,i)=>i===0||i===f.pts.length-1;
-function snapEnd(x,y,skip){for(const o of wraps())for(const f of faults){if(f===skip)continue;for(const i of[0,f.pts.length-1]){const q=f.pts[i];if(Math.hypot(q.x*W+o-x,q.y*H-y)<11/scale)return[q.x*W+o,q.y*H]}}return[x,y]}
+function snapEnd(x,y,skip){for(const o of wraps())for(const f of faults){if(f===skip)continue;for(const i of[0,f.pts.length-1]){const q=f.pts[i];if(Math.hypot(q.x*W+o-x,q.y*H-y)<11/scale)return[q.x*W+o,q.y*H]}}
+ let b=null;for(const o of wraps())for(const f of faults){if(f===skip)continue;const p=flat(f);for(let i=1;i<p.length;i++){const ax=p[i-1][0]+o,ay=p[i-1][1],dx=p[i][0]-p[i-1][0],dy=p[i][1]-ay,l=dx*dx+dy*dy||1,t=Math.max(0,Math.min(1,((x-ax)*dx+(y-ay)*dy)/l)),d=Math.hypot(ax+dx*t-x,ay+dy*t-y);if(d<9/scale&&(!b||d<b[2]))b=[ax+dx*t,ay+dy*t,d]}}return b?b.slice(0,2):[x,y]}
 function insert(f,i,t){const s=seg(f,i),l=(a,b)=>[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t],a=l(s[0],s[1]),b=l(s[1],s[2]),c=l(s[2],s[3]),d=l(a,b),e=l(b,c),m=l(d,e);
  // one shared handle per point: keep the direction and use the mean length
  const v=[(e[0]-d[0])/2,(e[1]-d[1])/2];const q={x:m[0]/W,y:m[1]/H,hx:v[0]/W,hy:v[1]/H};if(f.hand)for(const k of"crhwvg")q[k]=(+f.pts[i][k]||0)*(1-t)+(+f.pts[i+1][k]||0)*t;f.pts.splice(i+1,0,q);pSel=i+1}
@@ -4496,7 +4686,7 @@ function fDown(e){const m=pos(e),dbl=e.timeStamp-lastDown<380&&Math.hypot(m[0]-l
  over.setPointerCapture(e.pointerId);
  if(fTool==="draw"){if(dbl&&draft){finish();return}const[x,y]=snapEnd(m[0],m[1]);if(!draft)draft={type:drawKind,side:1,speed:5,age:"active",note:"",pts:[]};draft.pts.push({x:x/W,y:y/H,hx:null,hy:null});drag={t:"new",x,y};draw();return}
  const h=hit(m);if(!h){fSel=pSel=-1;refresh();startPan(e);return}
- if(h.t==="line"&&dbl){fSnap();fSel=h.f;insert(faults[h.f],h.seg,Math.min(.95,Math.max(.05,h.u)));touched();return}
+ if(h.t==="line"&&dbl){fSnap();fSel=h.f;delete faults[h.f].auto;insert(faults[h.f],h.seg,Math.min(.95,Math.max(.05,h.u)));touched();return}
  const before=fState();
  if(h.t==="handle")drag={...h,before};
  else if(h.t==="pt"){fSel=h.f;pSel=h.i;const q=faults[h.f].pts[h.i],mates=isEnd(faults[h.f],h.i)?faults.flatMap((f,k)=>k===h.f?[]:[0,f.pts.length-1].map(i=>f.pts[i]).filter(p=>Math.abs((p.x-q.x+1.5)%1-.5)*W<1.5&&Math.abs(p.y-q.y)*H<1.5)):[];drag={...h,before,mates}}
@@ -4511,11 +4701,11 @@ function fMove(){if(!drag){if(view==="paint"){const h=fTool==="edit"&&hit(mouse)
  else if(drag.t==="pt"){let[x,y]=m;if(isEnd(f,pSel)&&!drag.mates.length)[x,y]=snapEnd(x,y,f);y=Math.max(0,Math.min(H,y));const q=f.pts[pSel],dx=x/W-q.x,dy=y/H-q.y;for(const p of[q,...drag.mates]){p.x+=dx;p.y+=dy}}
  else{const p=JSON.parse(drag.orig),dx=(mouse[0]-drag.from[0])/W,dy=(mouse[1]-drag.from[1])/H;f.pts=p.map(q=>({...q,x:q.x+dx,y:q.y+dy}))}
  drawOver()}
-function fUp(){if(!drag)return;const d=drag;drag=null;if(d.moved){fUndo.push(d.before);const f=faults[fSel];if(f&&round()){const k=Math.floor(f.pts.reduce((a,q)=>a+q.x,0)/f.pts.length);if(k)for(const q of f.pts)q.x-=k}touched()}else refresh()}
+function fUp(){if(!drag)return;const d=drag;drag=null;if(d.moved){fUndo.push(d.before);const f=faults[fSel];if(f&&round()){const k=Math.floor(f.pts.reduce((a,q)=>a+q.x,0)/f.pts.length);if(k)for(const q of f.pts)q.x-=k}if(f)delete f.auto;touched()}else refresh()}
 function finish(){if(draft){const p=draft.pts;while(p.length>1&&Math.hypot((p.at(-1).x-p.at(-2).x)*W,(p.at(-1).y-p.at(-2).y)*H)<4/scale)p.pop();if(p.length>1){fSnap();faults.push(draft);fSel=faults.length-1;pSel=-1;fTool="edit";draft=null;touched()}else{draft=null;say("A fault needs at least two points.",3500)}}refresh()}
-const raise=()=>{if(draft)finish();if(!faults.length){say("Draw at least one fault line first, or use a suggestion.");return}return work("Raising mountains along the faults",async()=>{clearTimeout(gT);gT=0;if(gRun)await gRun;if(!synced)fSnap();fEdited=true;while(!await raiseGround());
+const raise=()=>{if(draft)finish();if(!faults.length){say("Draw at least one fault line first, or use a suggestion.");return}return work("Raising mountains along the faults",async()=>{clearTimeout(gT);gT=0;if(gRun)await gRun;const all=await joined(faults),more=JSON.stringify(all)!==JSON.stringify(faults);if(!synced||more)fSnap();if(more){fSel=pSel=-1;faults=all}fEdited=true;while(!await raiseGround());
  const j=await api("tectonics",{faults,islands:$("#isl").checked,zones:zonesNow(),currents:fCur,land:enc(fland),ground:{land:enc(land),terrain:enc16(mount),full,kept:keptCells(tect)}});j.g=grid(j.grid);j.final=dec16(j.final);j.land=land;j.classes=dec(j.classes);j.status=new Uint8Array(j.final.length);j.biomes=biomesIn(j.final);result=j;const im={};
- for(const k in j.images){const i=new Image;i.src="data:image/png;base64,"+j.images[k];await i.decode();im[k]=i}imgs=im;setWater();view="biomes";driftHide();pSel=-1;
+ for(const k in j.images){const i=new Image;i.src="data:image/png;base64,"+j.images[k];await i.decode();im[k]=i}imgs=im;setWater();view="biomes";driftHide();pSel=-1;{const n=faults.filter(f=>f.auto).length;if(more&&n)say(`${n} connecting ${n===1?"fault joins":"faults join"} your loose ends, so that the faults enclose plates. You can change or delete them under “My faults”.`,9000)}
  const box=$("#report"),n=j.islands;box.innerHTML=`<p>Highest point ${j.top.toLocaleString()} m.${n?` The faults made ${n} new ${n===1?"island or stretch":"islands or stretches"} of coast.`:""}</p><h2>Climates and biomes</h2>`+j.world.map(c=>`<div class="bar"><i style="background:${c.colour}"></i><span><b>${c.code}</b> ${c.name}</span><em>${c.share<1?"&lt;1":Math.round(c.share)}%</em></div>`).join("")+"<h2>What each fault did</h2>";
  j.report.forEach(r=>{const b=document.createElement("button");b.className="res";b.innerHTML=`<div class="t"><b>${r.title}</b>${r.km?`<span class="v">${r.km.toLocaleString()} km</span>`:""}</div>`+r.text.map(t=>`<p>${t}</p>`).join("");
   b.onclick=async()=>{if(mode!=="fault")await setMode("fault");fSel=r.index;pSel=-1;fTool="edit";{const q=faults[r.index]?.pts;if(q)centre(...["x","y"].map(k=>q.reduce((a,p)=>a+p[k],0)/q.length))}$$(".res").forEach(x=>x.classList.toggle("on",x===b));view="paint";refresh()};box.append(b)});
@@ -4903,7 +5093,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local() or self.headers.get("X-Koppen") != "1":
             return self.reply(b"{}", code=403)
         job = {"/api/map": APP.load, "/api/world": APP.make_world, "/api/why": APP.why, "/api/solve": APP.solve, "/api/height": APP.height, "/api/wish": APP.wish, "/api/satellite": APP.satellite, "/api/routes": APP.routes, "/api/journey": APP.journey, "/api/materials": APP.materials, "/api/nature": APP.nature, "/api/trace": APP.trace, "/api/ground": APP.ground, "/api/export": APP.export,
-               "/api/suggest": APP.suggest, "/api/tectonics": APP.tectonics, "/api/drift": APP.drift,
+               "/api/suggest": APP.suggest, "/api/connect": APP.connect, "/api/tectonics": APP.tectonics, "/api/drift": APP.drift,
                "/api/drift/climate": APP.drift_climate}.get(self.path)
         if job is None:
             return self.reply(b"{}", code=404)
