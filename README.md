@@ -1,9 +1,11 @@
 # GeoMaker
 
-A worldbuilding tool that connects mountains and climate. It works in both directions, and you can move your work back and forth between them:
+A worldbuilding tool that connects mountains and climate. It works in several directions, and you can move your work back and forth between them:
 
 - **Climates → mountains:** paint the climates you want, and it finds the mountains, high ground or ocean currents that would cause them. If nothing could, it refuses and tells you why.
 - **Faults → climates:** draw tectonic faults, and it raises mountains and islands along them, then shows the climates and biomes that follow.
+- **Climates → whole world:** sketch climates on an empty map. It makes the land, finds the latitudes and raises the mountains, so that as many of your climates as possible really exist.
+- **Draw land:** shape coasts in black and white, on an empty map or on a picture, and save the silhouette.
 
 Climates use the 30 classes of the [Köppen climate classification](https://en.wikipedia.org/wiki/K%C3%B6ppen_climate_classification).
 
@@ -40,7 +42,7 @@ GeoMaker keeps one terrain, and everything works on it:
 ## Quick start
 
 1. Choose a mode on the start screen. You can switch later at the top of the window.
-2. Click **Open map**, or **Use rough Earth** to try the sample. Your map should have white land and black sea. If yours is the other way round, click **Swap land/sea**.
+2. Start with an empty map of the whole planet, **Equirectangular (2:1)** or **Mercator (square)**. Or click **Open map**, or **Use rough Earth** to try the sample. You can start a new empty map later with **New map…** at the top. A map you open should have white land and black sea. If yours is the other way round, click **Swap land/sea**.
 3. On the right, under **Map shows**, choose what your map covers: a planet, a continent or an island. For anything else, type the top and bottom latitudes. South is negative.
 
 Set the latitudes before you start painting or editing. They decide the temperature, the winds and how wide mountains look on your map.
@@ -259,6 +261,53 @@ For each fault you can also set (depending on its type):
 
 Click **Raise mountains** to see the result.
 
+## Mode 3: Climates → whole world
+
+For when you know which climates you want, but not where they belong.
+
+1. Start with an empty map and pick a climate on the left.
+2. Draw it anywhere. The latitude does not matter yet. Everything you draw becomes land. **Add random climates** scatters a few for you.
+3. Click **Find my world**. It takes about half a minute, and over a minute for a dozen climates.
+
+The program tries a few hundred planets with its climate model and keeps the best one. You decide what it may do:
+
+| Option | What it does |
+|---|---|
+| Turn the whole globe | Moves the poles, so that your whole sketch lies at better latitudes |
+| Move single landmasses | Puts one landmass at another latitude, or turns it round |
+| Split off climates that cannot be neighbours | A rainforest next to an ice cap breaks apart into two landmasses |
+| Add land | Deserts, dry summers and very cold winters need large continents, or a continent on one side |
+| Change the warming and the axial tilt | Also looks for a warmer, colder or more tilted planet. Off at first |
+| Land around climates | How much extra coast every climate gets |
+
+Then it raises mountains as in mode 1. The result tells you how many of your climates exist, what was moved, and which ones are missing. **Undo** brings your sketch back.
+
+- A climate counts as present when at least a small part of its area has it. Some, such as Mediterranean climates, only ever fill a strip along a coast.
+- The rarest climates (Csc, Cwc, Dsa, Dsb, Dsd) often fail, because they hardly exist on Earth either.
+- Land the program added is a little darker. If you change the sketch and search again, that land is worked out anew.
+- On a map you opened yourself, splitting and adding land are off at first, so that your coasts stay. On a map of one region, the program only shifts its latitudes and adds land if you allow it.
+- Faults from before are removed when the land moves. Switch to the fault mode to trace new ones.
+
+## Mode 4: Draw land
+
+The map is a black and white picture: white is land, black is sea.
+
+| Tool | What it does |
+|---|---|
+| Draw land, Draw sea | A brush for each |
+| Outline land, Cut out sea | Draw around an area to turn all of it into land or sea |
+| Push coast | Drags the land like dough, along with its mountains |
+| Fill or drain | Fills a lake with land, or sinks a whole island |
+| Grow coast, Wear away | Moves the coast outwards or inwards while you hold |
+| Roughen, Smooth | Makes a coast more ragged or more even |
+| Break into islands | Cuts channels through the land |
+
+- **Edges** sets how coasts look: natural, spiky with fjords, or exact pixels. Zoom in with a small brush to draw single pixels.
+- **Open picture** starts from any picture. **White above** sets how bright a pixel must be to count as land.
+- **Save silhouette** saves a PNG with exactly two colours at the size of the map. Opening it again gives the same land. It is also under **Export** in every mode.
+
+Switch to any other mode to give your land climates or faults.
+
 ## Moving between the modes
 
 Switch at the top of the window. The terrain is the same in both.
@@ -300,7 +349,7 @@ Changing any planet or map setting clears the last result, but keeps your painti
 ## Saving
 
 - **Save project** stores the map, painting, faults and settings in one file. **Load project** opens it again.
-- **Export** saves the climate, biome, satellite, terrain, river, travel, material, rain and temperature maps and a 16-bit heightmap as PNG images, plus a text report.
+- **Export** saves a black and white silhouette, the climate, biome, satellite, terrain, river, travel, material, rain and temperature maps and a 16-bit heightmap as PNG images, plus a text report.
 
 `Ctrl+Z` (`Cmd+Z` on a Mac) undoes the last change.
 
