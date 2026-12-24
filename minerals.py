@@ -4,9 +4,13 @@ The faults say what the plates did, and that decides which rocks and hot fluids 
 * where a plate sinks under a continent, volcanoes stand over cooling magma: copper there, silver and tin further inland;
 * where continents collide, buried rock melts to granite (tin) and limestone bakes to marble (lapis lazuli);
 * where land splits apart, basins fill with sediment, salt and lava (obsidian);
+* the middle of a split also brings up strange melts from great depth (rare earths, thorium);
 * far from all of that lies old, worn-down crust: iron and gold where it is bare, limestone, flint and salt where it is covered.
 The age of a fault counts. Young volcanoes still have their obsidian and hot-spring silver; it takes long erosion to lay
-bare the granites and deep gold veins. Rivers then wash gold and tin downstream, and climate adds salt, bog iron and rust.
+bare the granites and deep gold veins. Rivers then wash gold and tin downstream, and climate adds salt, bog iron, rust and bauxite.
+
+Oil and gas are left out: they depend on source rock, seals and burial depth, which the map says nothing about. Gallium
+and germanium are left out as well, because nobody mines them: they are by-products of bauxite, zinc and coal.
 
 Three layers follow for each material, each a part of the one before:
     potential   how well the geology suits it (0 to 1)
@@ -39,7 +43,36 @@ MATERIALS = [
     ("obsidian", "Obsidian", "Ob", "#2b2b33", .50, 1.0, "Very sharp blades, traded over long distances."),
     ("flint", "Flint", "Fl", "#a08a5c", .70, 1.0, "Blades, arrowheads, fire starting."),
     ("salt", "Salt", "Na", "#d874a4", .60, 1.0, "Preserving food, and trade."),
+    # Later in the list, so that the first thirteen keep the deposits they had. GROUPS sets the order on the page.
+    ("coal", "Coal", "C", "#26282c", .60, .70, "Heating and smelting, then steam engines and steel. Some coal also carries germanium."),
+    ("uranium", "Uranium", "U", "#6fae1f", .22, .30, "Nuclear power. Before that only a yellow pigment for glass."),
+    ("thorium", "Thorium", "Th", "#4f7d4a", .18, .40, "Lamp mantles, and a possible nuclear fuel."),
+    ("bauxite", "Bauxite", "Al", "#7c3f2e", .65, .90, "The ore of aluminium, and the main source of gallium. Useless without a lot of electricity."),
+    ("lithium", "Lithium", "Li", "#b03a9a", .25, .45, "Batteries, glass and ceramics."),
+    ("nickel", "Nickel", "Ni", "#5f9a86", .30, .45, "Stainless steel, coins and batteries."),
+    ("cobalt", "Cobalt", "Co", "#1f49d6", .18, .45, "Blue glass and glazes since antiquity. Now batteries and hard alloys."),
+    ("titanium", "Titanium", "Ti", "#5b6b8c", .35, .55, "White paint, and light, strong metal."),
+    ("tungsten", "Tungsten", "W", "#3f5560", .20, .40, "Very hard tools and lamp filaments."),
+    ("tantalum", "Tantalum", "Ta", "#7b4f9e", .12, .45, "Small electronic parts."),
+    ("rare", "Rare earths", "RE", "#e0568f", .16, .40, "Strong magnets, screens and lamps."),
+    ("platinum", "Platinum metals", "Pt", "#7d95ad", .10, .35, "Jewellery, and cleaning exhaust gases."),
+    ("silica", "Silica sand", "Si", "#c9a53f", .80, 1.0, "Glass, casting moulds and concrete."),
+    ("graphite", "Graphite", "Gr", "#4a4a52", .25, .70, "Crucibles, pencils, lubricant and batteries."),
+    ("phosphate", "Phosphate rock", "P", "#8f7a3a", .35, .75, "Fertiliser."),
+    ("potash", "Potash", "K", "#e77a5b", .30, .15, "Fertiliser. Mostly far too deep to reach without machines."),
+    ("sulfur", "Sulfur", "S", "#d8c400", .45, .90, "Gunpowder, medicine, bleaching and acid."),
+    ("limestone", "Limestone", "Ls", "#5fa3bd", .90, 1.0, "Building stone, mortar and cement."),
+    ("clay", "Clay", "Cy", "#b4714a", .90, 1.0, "Pottery, bricks and tiles."),
+    ("gypsum", "Gypsum", "Gy", "#c58fb8", .60, .95, "Plaster and alabaster."),
+    ("fluorspar", "Fluorspar", "F", "#8e5bd0", .25, .60, "Helps metal melt. Now also for steel, aluminium and chemicals."),
+    ("borates", "Borates", "B", "#2fa8c9", .20, .85, "Soldering and glazes. Now heat-proof glass."),
 ]
+GROUPS = [("Metals known since antiquity", "copper tin gold silver lead iron arsenic antimony"),
+          ("Metals of the industrial age", "bauxite nickel cobalt titanium tungsten platinum lithium tantalum rare"),
+          ("Energy", "coal uranium thorium"),
+          ("Stone, clay and glass", "limestone clay silica flint obsidian gypsum graphite"),
+          ("Salts and chemicals", "salt potash phosphate sulfur borates fluorspar"),
+          ("Gemstones", "lapis turquoise")]
 ROCKS = [("Granite and other deep magma rock", (205, 120, 120)), ("Volcanic rock", (120, 72, 88)),
          ("Metamorphic rock (slate, schist, marble)", (150, 130, 176)), ("Ancient shield (old gneiss and granite)", (222, 160, 130)),
          ("Limestone and chalk", (150, 196, 214)), ("Sandstone and shale", (222, 206, 142)),
@@ -206,6 +239,47 @@ def material_map(world, sim, elev, flows, tectonics, faults, seed=0, size=400, s
         "salt": [(1., "saltlake", saltlake), (.75, "pan", pan), (.8, "evaporite", evaporite)],
     }
 
+    # -- more kinds of ground for the later materials
+    silt = np.maximum(ramp(np.log10(np.maximum(g.flow, 1)), 1.5, 3.5) * flat, .9 * np.clip(g.swamp + g.lake, 0, 1))
+    young = either(E("fresh_arc"), E("fresh_isles"), E("fresh_inner"), E("fresh_rift"), .7 * E("arc"), .7 * E("inner"))
+    fiery = np.clip(2 * spread(young, 300, g.km_x, g.km_y, g.wrap), 0, 1)
+    swampy = field(1000, 9)                             # where swamp forests grew long ago
+    layered = shield * ramp(field(1000, 10), .6, .7)    # great pools of dark magma that settled in layers
+    deepmelt = either(.75 * E("rift") * ramp(field(450, 11), .45, .6), .8 * shield * ramp(field(450, 12), .6, .7))
+    old_rock = np.clip(1.5 * spread(either(shield, E("granite")), 450, g.km_x, g.km_y, g.wrap), 0, 1)
+    sandstone = cover * low * (1 - .85 * lime)
+    edge = 4 * shield * (1 - np.clip(shield, 0, 1)) * low
+    soaked = spread(wet_hot * (1 - .8 * climate("Aw")) + .7 * climate("Aw") + .35 * climate("Cwa Cfa"), 120, g.km_x, g.km_y, g.wrap) * land
+    leached = soaked * np.exp(-g.rough / 200) * low * (1 - .9 * np.clip(g.swamp + g.lake, 0, 1))
+    carbon = either(E("marble"), .6 * E("deep_shear"))
+    recipes.update({
+        "coal": [(.85, "swamp", sandstone * ramp(swampy, .5, .64)), (.8, "swampfront", E("foreland") * ramp(swampy, .38, .55)),
+                 (.4, "basin", E("rift") * ramp(swampy, .45, .6))],
+        "uranium": [(.7, "unconformity", edge * ramp(field(700, 13), .45, .6)), (.5, "sandstone", sandstone * ramp(arid, .1, .5) * ramp(field(700, 14), .45, .6)),
+                    (.3, "granite", E("granite"))],
+        "thorium": [(.65, "deepmelt", deepmelt), (.6, "beach", coast * flat * ramp(old_rock, .25, .7)), (.2, "shield", shield)],
+        "bauxite": [(.95, "leached", leached * (1 - .8 * E("stirred")) * ramp(field(600, 15), .3, .5))],
+        "lithium": [(.65, "pegmatite", either(E("granite"), .7 * greenstone) * ramp(field(500, 16), .35, .55)),
+                    (.95, "brine", saltlake * (.25 + .75 * fiery)), (.45, "ashbeds", ramp(arid, .2, .6) * either(E("fresh_inner"), E("fresh_rift")))],
+        "nickel": [(.7, "greenstone", greenstone), (.65, "layered", layered), (.75, "nickelsoil", np.clip(1.4 * E("suture"), 0, 1) * leached), (.25, "suture", E("suture"))],
+        "cobalt": [(.6, "basin", basin * ramp(field(600, 17), .45, .6)), (.55, "nickelsoil", np.clip(1.4 * E("suture"), 0, 1) * leached), (.35, "layered", layered)],
+        "titanium": [(.85, "beach", coast * flat * (.3 + .7 * old_rock)), (.5, "layered", layered)],
+        "tungsten": [(.8, "granite", E("granite")), (.5, "inner", E("inner")), (.35, "skarn", either(E("arc"), .6 * E("granite")) * ramp(seaway, .3, .6))],
+        "tantalum": [(.7, "pegmatite", E("granite") * ramp(field(500, 16), .35, .55)), (.35, "shield", shield * ramp(field(700, 18), .5, .65))],
+        "rare": [(.85, "deepmelt", deepmelt), (.45, "leachedgranite", E("granite") * np.clip(1.5 * soaked, 0, 1)), (.3, "beach", coast * flat * ramp(old_rock, .25, .7))],
+        "platinum": [(.85, "layered", layered), (.2, "suture", E("suture")), (.7, "placer", washed(.85 * layered, g, flows))],
+        "silica": [(.85, "beachsand", coast * flat * (1 - .8 * fiery)), (.6, "sandstone", sandstone), (.35, "riversand", silt * (1 - .6 * fiery))],
+        "graphite": [(.75, "bakedcarbon", carbon * ramp(field(500, 19), .4, .55)), (.5, "shieldcarbon", shield * ramp(field(650, 20), .52, .66))],
+        "phosphate": [(.85, "richsea", lime * ramp(field(800, 21), .48, .62)), (.45, "deepmelt", deepmelt)],
+        "potash": [(.85, "evaporite", evaporite * ramp(saltsea, .55, .85)), (.5, "saltlake", saltlake)],
+        "sulfur": [(.8, "vent", either(E("fresh_arc"), E("fresh_isles"), .5 * E("fresh_rift"))), (.4, "evaporite", evaporite)],
+        "limestone": [(.98, "limestone", lime), (.7, "marble", marble)],
+        "clay": [(.85, "mud", silt), (.7, "leached", np.clip(leached + .5 * climate("Cfa Cfb Cwa Dfa Dfb") * np.exp(-g.rough / 150), 0, 1)), (.45, "shale", sandstone)],
+        "gypsum": [(.85, "evaporite", evaporite), (.7, "pan", pan), (.8, "saltlake", saltlake)],
+        "fluorspar": [(.6, "leadvein", either(E("granite"), .6 * E("inner"))), (.55, "limestone", lime * E("foreland")), (.45, "deepmelt", either(.6 * E("rift"), deepmelt))],
+        "borates": [(.95, "brine", saltlake * fiery), (.6, "ashbeds", ramp(arid, .2, .6) * either(E("fresh_inner"), E("fresh_rift"), .5 * E("fresh_arc")))],
+    })
+
     # -- how easily people come across it, get there and dig
     say("Judging what people could reach")
     relief = ramp(g.rough + g.e / 12, 20, 300)
@@ -233,7 +307,7 @@ def material_map(world, sim, elev, flows, tectonics, faults, seed=0, size=400, s
         parts = np.stack([k * np.clip(a, 0, 1) for k, _, a in ways]) * land
         potential = either(*parts)
         main = parts.argmax(0)
-        rich = 1.7 * ramp(field(520, 20 + n), .3, .72) * (.6 + .8 * field(130, 40 + n))       # ore comes in clusters
+        rich = 1.7 * ramp(field(520, 20 + n + 100 * (n > 12)), .3, .72) * (.6 + .8 * field(130, 40 + n + 200 * (n > 12)))       # ore comes in clusters
         chance = potential * most * np.clip(rich * potential ** .7, 0, 1)
         easy = np.isin(main, [i for i, (_, k, _) in enumerate(ways) if WAYS[k][1]])
         access = chance * np.clip(np.where(easy, 1.1, bare) * reach * np.where(easy, 1, ease), 0, 1)
@@ -257,18 +331,17 @@ def material_map(world, sim, elev, flows, tectonics, faults, seed=0, size=400, s
                   "size": round(float(chance[j, i] / max(chance.max(), 1e-9)), 3), "reach": round(dug(j, i), 3), "way": int(main[j, i]),
                   "lat": round(float(g.lat[j]), 1)} for j, i in spots]
         spots.sort(key=lambda s: -s["size"])
-        out.append({"key": key, "name": name, "sign": sign, "colour": colour, "use": use, "ways": [WAYS[k][0] for _, k, _ in ways],
+        out.append({"key": key, "name": name, "sign": sign, "colour": colour, "use": use, "group": next(i for i, (_, ks) in enumerate(GROUPS) if key in ks.split()), "ways": [WAYS[k][0] for _, k, _ in ways],
                     "layers": [pad(a) for a in (potential, chance, access)], "from": pad(main), "deposits": spots,
                     "share": round(100 * float((area * (potential > .35)).sum() / (area * land).sum()), 1)})
 
     # -- the rock at the surface
-    silt = np.maximum(buried, .9 * np.clip(g.swamp + g.lake, 0, 1))
     score = np.stack([either(.9 * E("granite"), .45 * E("arc") * (1 - E("fresh_arc")), .5 * E("inner")),
                       either(E("fresh_arc"), E("fresh_isles"), .8 * E("fresh_rift"), .6 * E("isles"), .45 * E("arc")),
                       either(.85 * E("marble"), .6 * E("deep_shear")), .8 * shield, .75 * lime, .3 + .25 * basin, .7 * evaporite * (evaporite > .45),
                       .62 * silt, .8 * E("suture") * (E("suture") > .4)])
     score = score * (.85 + .3 * np.stack([field(260, 60 + i) for i in range(len(ROCKS))]))
-    return {"w": w, "h": h, "rock": pad(score.argmax(0)), "materials": out, "faults": len(lines)}
+    return {"w": w, "h": h, "rock": pad(score.argmax(0)), "materials": out, "groups": [t for t, _ in GROUPS], "faults": len(lines)}
 
 
 # What people would read about each way of forming, and whether the material then lies open at the surface.
@@ -285,4 +358,13 @@ WAYS = {
     "marble": ("limestone baked to marble where continents collided", False), "turquoise": ("weathered copper rock in dry country", True),
     "rift": ("lava where the land splits apart", True), "lava": ("lava of young volcanoes", True), "chalk": ("chalk", True),
     "saltlake": ("a salt lake", True), "pan": ("sea water drying on a hot, dry shore", True), "evaporite": ("beds left by a dried-up sea", False),
+    "swamp": ("swamp forests buried in an old lowland", False), "swampfront": ("swamp forests buried at the foot of a mountain range", False),
+    "unconformity": ("the seam where sandstone covers the old shield", False), "sandstone": ("beds of old sandstone", False),
+    "deepmelt": ("strange melts from great depth", False), "beach": ("heavy grains that waves sorted on a beach", True),
+    "leached": ("soil that warm rain has washed out for ages", True), "pegmatite": ("coarse veins at the edge of granite", False),
+    "brine": ("a salt lake fed by volcanic springs", True), "ashbeds": ("volcanic ash in dry basins", True), "layered": ("layered pools of ancient magma", False),
+    "nickelsoil": ("tropical soil on old sea floor", True), "leachedgranite": ("weathered granite in a warm, wet climate", True),
+    "beachsand": ("beaches", True), "riversand": ("river sand", True), "bakedcarbon": ("mud full of plant remains, baked by a mountain belt", False),
+    "shieldcarbon": ("ancient mud baked in the old shield", False), "richsea": ("the bed of an old sea full of life", False),
+    "vent": ("volcanic vents", True), "mud": ("river and lake mud", True), "shale": ("beds of old mud", False),
 }

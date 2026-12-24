@@ -7,7 +7,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import geomaker as kwb
-from minerals import MATERIALS, WAYS, material_map
+from minerals import GROUPS, MATERIALS, WAYS, material_map
 
 H, W = 150, 300
 Y, X = np.mgrid[:H, :W]
@@ -89,6 +89,18 @@ def test_history_changes_old_crust_but_not_the_faults():
     assert np.array_equal(a["by"]["iron"]["layers"][1], c["by"]["iron"]["layers"][1]) and a["by"]["iron"]["deposits"] == c["by"]["iron"]["deposits"]
     assert not np.array_equal(a["by"]["iron"]["layers"][0], b["by"]["iron"]["layers"][0])
     assert np.allclose(strip(a, "arsenic", .2, .3), strip(b, "arsenic", .2, .3))
+
+
+def test_later_materials_follow_climate_and_faults(andes):
+    assert sorted(k for _, ks in GROUPS for k in ks.split()) == sorted(m[0] for m in MATERIALS)
+    out = andes["active"]
+    v = lambda key: out["by"][key]["layers"][0]
+    lat = np.linspace(60, -30, out["h"])
+    assert v("bauxite")[np.abs(lat) < 10].max() > .5 > .25 > v("bauxite")[lat > 45].max()                    # needs warm, wet weather
+    assert strip(out, "sulfur", .2, .32) > .5 and strip(andes["ancient"], "sulfur", .2, .32) < .5            # needs live volcanoes
+    hit, split = build([fault("converge", .5, 1, "old")]), build([fault("diverge", .5)])
+    assert strip(hit, "tungsten", .45, .65) > .4 > strip(split, "tungsten", .45, .55)
+    assert strip(hit, "graphite", .4, .65) > .3
 
 
 def test_no_faults_and_tiny_lands_still_work():

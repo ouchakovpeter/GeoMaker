@@ -13,7 +13,7 @@ Climates use the 30 classes of the [Köppen climate classification](https://en.w
 
 ## Install and run
 
-You need Python 3.8 or newer. Download the whole project: the program needs `drift.py`, `rivers.py`, `routes.py`, `minerals.py` and the `data` folder next to it.
+You need Python 3.8 or newer. Download the whole project: the program needs `drift.py`, `rivers.py`, `routes.py`, `minerals.py`, `nature.py` and the `data` folder next to it.
 
 ```
 python -m pip install pillow numpy
@@ -136,7 +136,21 @@ Click **Travel routes** at the top to see where people would likely travel in yo
 
 ## Material distribution
 
-Click **Material distribution** at the top to see where metals, stone and salt would be found: copper, tin, gold, silver, lead and zinc, iron, arsenic, antimony, lapis lazuli, turquoise, obsidian, flint and salt. If you have not built the world yet, it is built first.
+Click **Material distribution** at the top to see where 35 materials would be found. If you have not built the world yet, it is built first.
+
+| Group | Materials |
+|---|---|
+| Metals known since antiquity | Copper, tin, gold, silver, lead and zinc, iron, arsenic, antimony |
+| Metals of the industrial age | Bauxite (aluminium), nickel, cobalt, titanium, tungsten, platinum metals, lithium, tantalum, rare earths |
+| Energy | Coal, uranium, thorium |
+| Stone, clay and glass | Limestone, clay, silica sand, flint, obsidian, gypsum, graphite |
+| Salts and chemicals | Salt, potash, phosphate rock, sulfur, borates, fluorspar |
+| Gemstones | Lapis lazuli, turquoise |
+
+**Tick as many as you like.** Double-click one to see only that one, or tick a whole group at once.
+
+- **One** is shown from pale to dark, with its best deposits in a list.
+- **Several** each keep their own colour, with stripes where they meet. **Where most meet** shows instead how many of them are well placed in each spot. With more than seven, that is how the map starts.
 
 Each material has three layers. Each one is a part of the one before:
 
@@ -147,7 +161,7 @@ Each material has three layers. Each one is a part of the one before:
 | Accessibility | The chance that people with simple tools could also find it, get there and dig it out |
 
 - **Letters** on the map are single deposits. Faded ones are out of reach for simple tools. Click one in the list to find it on the map.
-- **All together** shows every material at once, and **Rock types** shows the rock at the surface.
+- **Rock types** shows the rock at the surface.
 - Point at the map to read the rock, the three values and how the material formed there.
 - **Show travel routes and places** puts your travel map on top, to see who lives near what.
 
@@ -165,6 +179,23 @@ Each material has three layers. Each one is a part of the one before:
 - **Rivers** wash gold and tin down from the hills. **Climate** adds salt on dry coasts and salt lakes, bog iron in wetlands, iron in tropical soil, and turquoise where copper rock is dry.
 - If you have no faults, the ones that fit your terrain or coastline are used.
 - **Next history** makes up a different past for the old crust, which your faults say nothing about.
+
+## Natural resources
+
+Click **Natural resources** at the top to see what the land and the sea offer. It works like the materials: tick any combination, for example conifers and rubber.
+
+| Group | Resources |
+|---|---|
+| Land and water | Forest, fertile farmland, irrigable land, pasture, fresh water, peat, fishing grounds |
+| Trees | Tropical hardwoods, broadleaf trees, conifers, Mediterranean trees, dry woodland, bamboo, mangroves |
+| Crops | Rubber, cotton, sugar cane, coffee, tea, cocoa, rice, wheat, maize, grapes and olives |
+
+- **Natural supply** shows how much there is, or how well a crop would grow. **Within reach** is lower where few people could live or where getting there is hard.
+- **Plant cover** shows which kind of forest, grassland or desert would cover each place.
+- **Letters** mark up to ten of the best places for each.
+- Crops are shown wherever they *could* grow. On Earth, rubber came from the Amazon only, but it grows in Malaysia just as well.
+- Nothing has been cleared or used up yet: it is the world before people changed it.
+- Land rich in minerals is not in this list, because the materials show it in more detail.
 
 ## Satellite view
 
@@ -349,7 +380,7 @@ Changing any planet or map setting clears the last result, but keeps your painti
 ## Saving
 
 - **Save project** stores the map, painting, faults and settings in one file. **Load project** opens it again.
-- **Export** saves a black and white silhouette, the climate, biome, satellite, terrain, river, travel, material, rain and temperature maps and a 16-bit heightmap as PNG images, plus a text report.
+- **Export** saves a black and white silhouette, the climate, biome, satellite, terrain, river, travel, material, natural resource, rain and temperature maps and a 16-bit heightmap as PNG images, plus a text report.
 
 `Ctrl+Z` (`Cmd+Z` on a Mac) undoes the last change.
 
@@ -444,7 +475,17 @@ This is a fast, worldbuilding-grade model rather than a research geodynamics sim
 - **Old crust** away from faults (shields, former seas, salt basins) cannot be known from your map. It is random but repeatable, and set by **Next history**. The exact spots of all deposits are random too.
 - **Accessibility** combines how bare the rock is, ice, forest, slope, how far people live from it, and how hard the material is to work by hand. Hammers and fire are assumed, not deep mines or pumps. Iron needs hotter furnaces than bronze does, which is not counted.
 - How common each material is was set by judgement, not measured, so compare places and materials rather than trusting the exact percentages. On the sample Earth the Andes, the East African rift and the Pacific islands come out well. Places whose geology is older than the 22 simplified faults, such as Cornwall's tin, do not.
+- **The later materials** (from coal to borates) use the same rock and fault maps, plus old swamps, rich seas and very old dark magma that are made up along with the old crust. So their exact places are less certain than those of copper or tin.
+- **Left out:** oil and gas, because they depend on source rock, seals and burial depth, which the map says nothing about. Gallium and germanium are by-products of bauxite, zinc and coal, so look there.
 - **Not included:** the past positions of plates. The drift simulation does not change the materials.
+
+### Natural resources (`nature.py`)
+
+- **Trees** need a warmest month of about 10 °C and enough rain for the heat (rain against evaporation, after Turc). Long droughts thin them out. Which trees grow follows from the coldest and hottest month, the rain and the dry season.
+- **Soil** is best in moderately wet grassland country, on river mud and near young volcanoes. Heavy tropical rain washes it out, which is why most rainforest is poor farmland.
+- **Crops** each have a range of temperature, rain and height, simplified from farming handbooks such as FAO's EcoCrop. Cotton, rice, sugar cane, wheat and maize can also live on river water in dry country.
+- **Fish** gather over shallow sea, most of all along cool, stormy coasts, off big rivers, and where cold water rises beside dry west coasts.
+- **Not included:** plant diseases, breeding, terraces, and which plants evolved on which continent.
 
 ## Running tests
 
