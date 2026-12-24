@@ -41,6 +41,13 @@ GeoMaker keeps one terrain, and everything works on it:
 
 ## Quick start
 
+**In a hurry?** Click **Make a random world** on the start screen. The program makes up continents, plates, mountains and climates, and you get a finished world in about 10 seconds. Pick a kind first if you like: continents, one big continent or islands. Everything in it can be changed afterwards.
+
+- **New map… → Random world** makes another one, of the same kind.
+- Every random world has a number, shown on the right. **New map… → Random world by number…** makes it again. The warming and axial tilt are not part of the number.
+
+To build one yourself:
+
 1. Choose a mode on the start screen. You can switch later at the top of the window.
 2. Start with an empty map of the whole planet, **Equirectangular (2:1)** or **Mercator (square)**. Or click **Open map**, or **Use rough Earth** to try the sample. You can start a new empty map later with **New map…** at the top. A map you open should have white land and black sea. If yours is the other way round, click **Swap land/sea**.
 3. On the right, under **Map shows**, choose what your map covers: a planet, a continent or an island. For anything else, type the top and bottom latitudes. South is negative.
@@ -330,7 +337,7 @@ For when you know which climates you want, but not where they belong.
 
 1. Start with an empty map and pick a climate on the left.
 2. Draw it anywhere. The latitude does not matter yet. Everything you draw becomes land. **Add random climates** scatters a few for you.
-3. Click **Find my world**. It takes about half a minute, and over a minute for a dozen climates.
+3. Click **Find my world**. It takes about 10 seconds, and over a minute for a dozen climates.
 
 The program tries a few hundred planets with its climate model and keeps the best one. You decide what it may do:
 
