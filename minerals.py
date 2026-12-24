@@ -172,15 +172,21 @@ def old_crust(world, h, w, stirred, seed=0):
     return field, old, seaway, saltsea, (1 - stirred) * ramp(old, .52, .68)
 
 
-def bedrock(world, sim, elev, flows, tectonics, faults, seed=0, size=400):
-    """The rocks of a finished world, as maps from 0 to 1 on the grid `g`. Shared by the materials and the colour of sand."""
+def fault_belts(g, world, tectonics, faults):
+    """The faults as `Tectonics.settings` gives them, and what they made of the crust on the grid `g`."""
     from geomaker import ARC_OFFSET
+    lines = tectonics.settings(faults)
+    env = settings(lines, (tectonics.gh, tectonics.gw), tectonics.px_km * world.W / tectonics.gw, ARC_OFFSET)
+    return lines, {k: np.clip(resize(v, g.h, g.w, Image.Resampling.BILINEAR), 0, 1) for k, v in env.items()}
+
+
+def bedrock(world, sim, elev, flows, tectonics, faults, seed=0, size=400, past=None):
+    """The rocks of a finished world, as maps from 0 to 1 on the grid `g`. Shared by the materials and the colour of sand.
+
+    past: the result of `fossils.past_climates`. With it, half of the limestone and salt away from the faults comes from the simulated old seas."""
     g = Ground(world, sim, elev, flows, size)
     h, w, land = g.h, g.w, g.land
-    lines = tectonics.settings(faults)
-    shape = (tectonics.gh, tectonics.gw)
-    env = settings(lines, shape, tectonics.px_km * world.W / shape[1], ARC_OFFSET)
-    env = {k: np.clip(resize(v, h, w, Image.Resampling.BILINEAR), 0, 1) for k, v in env.items()}
+    lines, env = fault_belts(g, world, tectonics, faults)
     E = lambda k: env[k]
     field, old, seaway, saltsea, shield = old_crust(world, h, w, E("stirred"), seed)
 
@@ -191,6 +197,12 @@ def bedrock(world, sim, elev, flows, tectonics, faults, seed=0, size=400):
     low = ramp(-g.e, -1500, -500)
     cover = np.clip(1 - shield, 0, 1) * (.35 + .65 * quiet)
     lime = either(cover * ramp(seaway, .42, .62) * (.4 + .6 * low) * ramp(-lat, -72, -50), .55 * E("foreland") * ramp(seaway, .25, .5))
+    been = beds = None
+    if past:                           # the other half is older than the simulated 200 million years
+        from fossils import follow, sea_beds
+        been = follow(g, world, env, past, seed)
+        beds = sea_beds(g, been)
+        lime = either(.55 * lime, .9 * cover * low * beds["lime"])
     chalk = lime * low * ramp(field(700, 4), .4, .55)
     marble = E("marble") * ramp(seaway, .2, .5)
 
@@ -208,10 +220,12 @@ def bedrock(world, sim, elev, flows, tectonics, faults, seed=0, size=400):
     pan = coast * flat * ramp(arid, .15, .5)
     evaporite = either(cover * low * ramp(saltsea, .7, .82) * .8, .7 * E("rift") * (.4 + .6 * ramp(arid, .1, .5)),
                        .45 * E("foreland") * ramp(saltsea, .5, .7))
+    if past:
+        evaporite = either(.55 * evaporite, .85 * low * np.maximum(cover, E("rift")) * beds["salt"])
     basin = either(.8 * E("rift"), .5 * E("foreland") * (1 - ramp(seaway, .3, .6)))
     greenstone = shield * ramp(field(900, 5), .5, .62)
     banded = shield * ramp(field(1100, 6), .48, .6)
-    return SimpleNamespace(g=g, h=h, w=w, land=land, lines=lines, env=env, field=field, seaway=seaway, saltsea=saltsea, shield=shield, climate=climate, lat=lat, quiet=quiet, low=low, cover=cover, lime=lime, chalk=chalk, marble=marble, arid=arid, wet_hot=wet_hot, kinds=kinds, bog=bog, saltlake=saltlake, coast=coast, flat=flat, pan=pan, evaporite=evaporite, basin=basin, greenstone=greenstone, banded=banded)
+    return SimpleNamespace(been=been, beds=beds, g=g, h=h, w=w, land=land, lines=lines, env=env, field=field, seaway=seaway, saltsea=saltsea, shield=shield, climate=climate, lat=lat, quiet=quiet, low=low, cover=cover, lime=lime, chalk=chalk, marble=marble, arid=arid, wet_hot=wet_hot, kinds=kinds, bog=bog, saltlake=saltlake, coast=coast, flat=flat, pan=pan, evaporite=evaporite, basin=basin, greenstone=greenstone, banded=banded)
 
 
 def material_map(world, sim, elev, flows, tectonics, faults, seed=0, size=400, say=lambda s: None, past=None):
@@ -220,10 +234,12 @@ def material_map(world, sim, elev, flows, tectonics, faults, seed=0, size=400, s
     w, h       size of the grids
     rock       number in ROCKS for every cell
     materials  one per row of MATERIALS: "layers" (potential, chance, access: grids from 0 to 1), "from" (number of the
-               main way of forming in "ways"), "ways",
-               past: the result of `fossils.past_climates`. With it, coal lies where the simulated past put it, "deposits" (largest first) and "share" (% of land that suits it well)"""
+               main way of forming in "ways"), "ways", "deposits" (largest first) and "share" (% of land that suits it well)
+    seas       only with `past`: the old seas, see `fossils.old_seas`
+
+    past: the result of `fossils.past_climates`. With it, coal, limestone, salt, gypsum, potash and phosphate follow the simulated past."""
     say("Working out the rocks along the faults")
-    b = bedrock(world, sim, elev, flows, tectonics, faults, seed, size)
+    b = bedrock(world, sim, elev, flows, tectonics, faults, seed, size, past)
     E = b.env.__getitem__
     g, h, w, land, lines, env, field, seaway, saltsea = b.g, b.h, b.w, b.land, b.lines, b.env, b.field, b.seaway, b.saltsea
     shield, climate, lat, quiet, low, cover, lime, chalk, marble = b.shield, b.climate, b.lat, b.quiet, b.low, b.cover, b.lime, b.chalk, b.marble
@@ -295,7 +311,8 @@ def material_map(world, sim, elev, flows, tectonics, faults, seed=0, size=400, s
 
     if past:
         from fossils import fossil_fuels
-        coal = fossil_fuels(g, world, env, past, seed)["coal"]["amount"]
+        coal = fossil_fuels(g, world, env, past, seed, b.been)["coal"]["amount"]
+        recipes["phosphate"] = [(.85, "richsea", either(.55 * lime * ramp(field(800, 21), .48, .62), cover * low * b.beds["rich"])), (.45, "deepmelt", deepmelt)]
         recipes["coal"] = [(1., "swamp", coal * (E("foreland") < .35)), (1., "swampfront", coal * (E("foreland") >= .35))]
 
     # -- how easily people come across it, get there and dig
@@ -355,13 +372,18 @@ def material_map(world, sim, elev, flows, tectonics, faults, seed=0, size=400, s
                     "layers": [pad(a) for a in (potential, chance, access)], "from": pad(main), "deposits": spots,
                     "share": round(100 * float((area * (potential > .35)).sum() / (area * land).sum()), 1)})
 
+    seas = None
+    if past:
+        from fossils import old_seas
+        seas = old_seas(g, past, b.been)
+
     # -- the rock at the surface
     score = np.stack([either(.9 * E("granite"), .45 * E("arc") * (1 - E("fresh_arc")), .5 * E("inner")),
                       either(E("fresh_arc"), E("fresh_isles"), .8 * E("fresh_rift"), .6 * E("isles"), .45 * E("arc")),
                       either(.85 * E("marble"), .6 * E("deep_shear")), .8 * shield, .75 * lime, .3 + .25 * basin, .7 * evaporite * (evaporite > .45),
                       .62 * silt, .8 * E("suture") * (E("suture") > .4)])
     score = score * (.85 + .3 * np.stack([field(260, 60 + i) for i in range(len(ROCKS))]))
-    return {"w": w, "h": h, "rock": pad(score.argmax(0)), "materials": out, "groups": [t for t, _ in GROUPS], "faults": len(lines)}
+    return {"w": w, "h": h, "rock": pad(score.argmax(0)), "materials": out, "groups": [t for t, _ in GROUPS], "faults": len(lines), "seas": seas}
 
 
 # What people would read about each way of forming, and whether the material then lies open at the surface.

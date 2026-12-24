@@ -189,7 +189,7 @@ Click **Natural resources** at the top to see what the land and the sea offer. I
 | Land and water | Forest, fertile farmland, irrigable land, pasture, fresh water, peat, fishing grounds |
 | Trees | Tropical hardwoods, broadleaf trees, conifers, Mediterranean trees, dry woodland, bamboo, mangroves |
 | Crops | Rubber, cotton, sugar cane, coffee, tea, cocoa, rice, wheat, maize, grapes and olives |
-| Fossil fuels | Coal, oil, natural gas, oil shale |
+| Fossil fuels | Coal, oil, natural gas, oil shale, oil sands |
 
 - **Natural supply** shows how much there is, or how well a crop would grow. **Within reach** is lower where few people could live or where getting there is hard.
 - **Plant cover** shows which kind of forest, grassland or desert would cover each place.
@@ -203,15 +203,18 @@ Click **Natural resources** at the top to see what the land and the sea offer. I
 Fossil fuels take millions of years to form, so today's climate says little about them. The program looks at the past of your world instead:
 
 1. It runs your plates backwards for 200 million years.
-2. Every 10 million years it simulates the climate, and follows each piece of land back to where it lay then.
-3. It notes where swamp forests grew (coal) and where shallow seas were full of plankton (oil, gas and oil shale).
-4. It buries and heats those layers while the plates carry them to where they are today.
+2. Every 10 million years it sets the temperature of that age. In warm ages the ice melts and the sea floor rides higher, so the sea rises, by up to about 170 m.
+3. The high sea floods low ground. Inland seas form most easily at the foot of mountain ranges, because their weight bends the crust down. That is how North America got the sea that left Alberta's oil.
+4. It simulates the climate with those seas, and follows each piece of land back to where it lay then.
+5. It notes where swamp forests grew (coal) and where shallow seas were full of plankton (oil, gas and oil shale). Oil does not need the tropics: only frozen seas have little plankton.
+6. It buries and heats those layers while the plates carry them to where they are today. Oil that creeps up to the cool edge of a basin turns to tar: oil sands.
 
-- Point at the map, or tick a single fuel, to read where it comes from, such as "from swamp forest about 120 million years ago, at 8°S then".
+- Point at the map, or tick a single fuel, to read where it comes from, such as "from a sea full of plankton about 80 million years ago, at 39°N then, when it was 12 °C warmer than now".
+- **Ancient seas** shows how warm the planet was. Move **Look back** to see which of today's land lay under the sea at that time. It is in the material distribution too.
 - **Watch the plates of that time** plays the same past in the drift panel. **Climate then** shows the climate of each step.
 - Oil and gas also lie under the sea near coasts. **Within reach** is low for them almost everywhere, because they take drilling.
-- **Next history** changes which old lowlands were flooded, and with it the fuels. The plates and climates stay the same.
-- The first time takes about 20 seconds. Coal in the material distribution comes from the same past.
+- **Next history** changes which old ground lay low, and when the planet was warm. History 1 has about the same warm ages as the real Earth. The plates stay the same.
+- The first time takes about 20 seconds. In the material distribution, coal, limestone, salt, gypsum, potash and phosphate use the same past.
 
 ## Satellite view
 
@@ -506,8 +509,9 @@ This is a fast, worldbuilding-grade model rather than a research geodynamics sim
 - **Accessibility** combines how bare the rock is, ice, forest, slope, how far people live from it, and how hard the material is to work by hand. Hammers and fire are assumed, not deep mines or pumps. Iron needs hotter furnaces than bronze does, which is not counted.
 - How common each material is was set by judgement, not measured, so compare places and materials rather than trusting the exact percentages. On the sample Earth the Andes, the East African rift and the Pacific islands come out well. Places whose geology is older than the 22 simplified faults, such as Cornwall's tin, do not.
 - **The later materials** (from uranium to borates) use the same rock and fault maps, plus rich seas and very old dark magma that are made up along with the old crust. So their exact places are less certain than those of copper or tin. Coal follows the simulated past instead, as described under fossil fuels.
+- **Old seas** of the last 200 million years come from the same simulation. Warm ones leave limestone, those that dried up in deserts leave salt, gypsum and potash, and rich ones leave phosphate. About half of these layers are older than that, so they stay random. The sand colours in the satellite view use only the random part.
 - **Left out:** gallium and germanium, which are by-products of bauxite, zinc and coal, so look there. Oil and gas are under **Natural resources**.
-- **Not included:** the past positions of plates, except for coal.
+- **Not included:** the past positions of plates, except for coal and the beds of old seas.
 
 ### Natural resources (`nature.py`)
 
@@ -520,13 +524,17 @@ This is a fast, worldbuilding-grade model rather than a research geodynamics sim
 ### Fossil fuels (`fossils.py`)
 
 - **The past** is the backward drift of `drift.py`. Every piece of a plate turns with its plate, so its old place is known. The climate of each time comes from the same model as the map.
+- **Temperature** in history 1 follows the real Earth, rounded from reconstructions such as Scotese and others (2021): about 14 °C warmer 90 million years ago. Studies differ by several degrees. The poles warm far more than the tropics. Other histories have random warm and cold ages. Rain and evaporation both grow by a few percent per degree, so they are taken to cancel out.
+- **Sea level** follows the temperature. Melting today's ice adds about 60 m. The rest stands for busy ocean ridges, which are hot and high and also give off CO2. The peak of about 165 m is close to the 170 m of Müller and others (2008).
+- **Old seas** flood the ground that lay lower than that. The foot of mountain ranges, rifts and quiet plains near the coast go first.
 - **Coal** needs swamps: rain close to what could evaporate, summers above about 10 to 16 °C, and low ground beside a sea or in a sinking basin.
-- **Oil and gas** need plankton in a shallow sea. Most is kept in warm, half-enclosed seas and off west coasts where water rich in food wells up.
+- **Oil and gas** need plankton in a shallow sea. Most is kept in half-enclosed seas, off west coasts where water rich in food wells up, and in warm ages, when deep water holds little oxygen. Cold seas count for about half.
 - **Burial** is slow in quiet basins and fast in front of mountain ranges, in rifts, and along coasts that split off another continent in the simulated past.
 - **Heat** rises by about 28 °C per kilometre, more in rifts and near volcanoes. Oil forms at about 60 to 130 °C, gas above that. Colder mud stays oil shale. Nothing younger than 10 million years counts.
 - **Traps** in front of ranges, in rifts and under salt keep oil and gas. Mountain building destroys them.
-- **Made up:** which old crust lay low, and when the sea stood high.
-- **Not included:** anything older than 200 million years, such as the great coal swamps of the Carboniferous, warmer or colder ages of the whole planet, and changes in how the plates moved. On the sample Earth the fields will therefore not match the real ones.
+- **Oil sands** form at the edge of a basin, where the layers are thin and cool and bacteria eat the light part of the oil.
+- **Made up:** which old crust lay low, and in histories after the first, when the planet was warm.
+- **Not included:** anything older than 200 million years, such as the great coal swamps of the Carboniferous, and changes in how the plates moved. On the sample Earth the fields will therefore not match the real ones.
 
 ## Running tests
 

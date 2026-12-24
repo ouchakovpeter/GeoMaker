@@ -28,9 +28,9 @@ from PIL import Image, ImageDraw, ImageFilter
 from PIL.PngImagePlugin import PngInfo
 from drift import POOL
 from rivers import KINDS, water_map
-from routes import travel_map
-from minerals import ROCKS, material_map
-from fossils import past_climates
+from routes import Ground, travel_map
+from minerals import ROCKS, fault_belts, material_map
+from fossils import low_ground, on_globe, past_climates
 from nature import COVER, resource_map
 from sand import ROCK as SAND_ROCKS, SHADES, sands
 
@@ -211,9 +211,9 @@ class World:
     """A land mask plus planet settings. `simulate` turns terrain into climate."""
 
     def __init__(self, land, top=85., bottom=-85., projection="equirectangular",
-                 warming=0., tilt=23.4, max_cells=170, wrap=None):
+                 warming=0., tilt=23.4, max_cells=170, wrap=None, mild=0.):
         self.top, self.bottom = float(top), float(bottom)
-        self.projection, self.warming, self.tilt = projection, float(warming), float(tilt)
+        self.projection, self.warming, self.tilt, self.mild = projection, float(warming), float(tilt), float(mild)
         if not -90 <= self.bottom < self.top <= 90:
             raise ValueError("The top latitude must be larger than the bottom one (both between -90 and 90).")
         if projection == "mercator" and max(abs(self.top), abs(self.bottom)) > 86:
@@ -364,6 +364,8 @@ class World:
         # A more tilted planet has warmer poles and a cooler equator on average.
         mean = mean + (self.tilt - 23.4) * .45 * (np.sin(np.radians(L)) ** 2 - 1 / 3)
         mean = mean + self.warming * (.75 + .6 * np.sin(np.radians(L)) ** 2)   # polar amplification
+        # In warm ages the poles warmed far more than the tropics: up to `mild` degrees less difference, same average.
+        mean = mean + self.mild * (np.sin(np.radians(L)) ** 2 - 1 / 3)
         hot_sub = 3.0 * bump(L, 20, 9) * self.cont - 3.0 * bump(L, 65, 14) * self.cont
         mo = np.cos(2 * np.pi * (np.arange(12) - 6.3) / 12)[:, None, None]
         # At low latitudes the year has little rhythm, so hemispheres blend smoothly.
@@ -3851,7 +3853,7 @@ class App:
             raise ValueError("The history must be a whole number from 0 to 9999.")
         faults = self.told_faults(q)
         def run():
-            out = material_map(*scene, Tectonics(scene[0]), faults, seed, say=self.tell, past=self.past(q, scene))
+            out = material_map(*scene, Tectonics(scene[0]), faults, seed, say=self.tell, past=self.past(q, scene, faults, seed))
             return self.pack_layers(out, ROCKS, 1e-6)
         key = hashlib.sha1(json.dumps(faults, sort_keys=True).encode()).hexdigest()
         return self.recall(self.memo, ("materials", q["scene"], seed, key, self.past_key(q)), run, 30)
@@ -3860,14 +3862,17 @@ class App:
     def past_key(q):
         return hashlib.sha1(json.dumps(q.get("past"), sort_keys=True).encode()).hexdigest() if q.get("past") else None
 
-    def past(self, q, scene):
+    def past(self, q, scene, faults, seed):
         """The climates of the last 200 million years, with the plates run backwards as in the drift panel. None if not asked for."""
         if not q.get("past"):
             return None
         moved = self.drift_run({"faults": q["past"].get("faults") or None, "terrain": q["past"].get("terrain"), "back": True})
-        if "past" not in moved:
-            moved["past"] = past_climates(moved["frames"], moved["plates"], scene[0].warming, scene[0].tilt, self.tell)
-        return moved["past"]
+        def run():
+            # Which ground lay low depends on the faults and the history, and old seas change the climate around them.
+            g = Ground(*scene, 400)
+            up = low_ground(g, scene[0], fault_belts(g, scene[0], Tectonics(scene[0]), faults)[1], seed)
+            return past_climates(moved["frames"], moved["plates"], scene[0].warming, scene[0].tilt, self.tell, on_globe(g, scene[0], up, 9e3), seed)
+        return self.recall(moved.setdefault("pasts", {}), (q["scene"], seed, json.dumps(faults, sort_keys=True)), run, 4)
 
     def tell(self, s):
         self.step = s
@@ -3887,6 +3892,8 @@ class App:
             if "past" in m:
                 m["past"] = [pack(a) for a in m["past"]]
         out["rock"], out["rocks"] = pack(out["rock"]), kinds
+        if out.get("seas"):
+            out["seas"] = {"ages": out["seas"]["ages"], "bits": b64(out["seas"]["bits"].astype("<u4").tobytes())}
         return out
 
     def nature(self, q):
@@ -3899,7 +3906,7 @@ class App:
         faults = self.told_faults(q)
         key = hashlib.sha1(json.dumps(faults, sort_keys=True).encode()).hexdigest()
         return self.recall(self.memo, ("nature", q["scene"], seed, key, self.past_key(q)),
-                           lambda: self.pack_layers(resource_map(*scene, Tectonics(scene[0]), faults, say=self.tell, past=self.past(q, scene), seed=seed), COVER, .6), 30)
+                           lambda: self.pack_layers(resource_map(*scene, Tectonics(scene[0]), faults, say=self.tell, past=self.past(q, scene, faults, seed), seed=seed), COVER, .6), 30)
 
     @staticmethod
     def told_faults(q):
@@ -4140,6 +4147,10 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 <div id="mMix" hidden><h2>Show several as</h2><div class="tools" role="group" aria-label="Show several as"><button data-mix="own">Own colours</button><button data-mix="sum">Where most meet</button></div></div>
 <label class="mut"><input type="checkbox" id="mDep" checked> <span id="mDepT"></span></label><br>
 <label class="mut"><input type="checkbox" id="mTrav"> Show travel routes and places</label>
+<div id="mSeas" hidden><h2>Ancient seas</h2>
+<svg id="mWarm" viewBox="0 0 240 54" width="100%" role="img" aria-label="Temperature over the last 200 million years"></svg>
+<label class="r"><span>Look back</span><input type="range" id="mBack" min="0" max="20" value="0" aria-label="Look back in steps of 10 million years"><output></output></label>
+<p class="mut" id="mSeaT"></p></div>
 <div id="mText"></div>
 <div id="mPast"><h2>Before your faults</h2><p class="mut" id="mPastT"></p>
 <div class="tools"><button id="mPrev">Previous</button><button id="mNext">Next history</button></div></div></div>
@@ -4336,7 +4347,7 @@ function refresh(){
  $("#priT").textContent=priority==="climate"?"Your climates win. The terrain changes to fit them: ground is raised, lowered or carved away where needed.":"Your terrain and marked areas win. The program may add mountains, but never lowers yours.";
  $$("[data-tool]").forEach(b=>b.classList.toggle("on2",b.dataset.tool===tool&&!moveMode));
  $$("#list .cls").forEach((b,i)=>{b.classList.toggle("on",i===sel&&(mode==="wish"?wTool==="climate":tool==="paint")&&!moveMode);b.classList.toggle("no",ready&&mode!=="wish"&&world.never[i])});
- $$("input[type=range]").forEach(r=>{const o=r.nextElementSibling;if(o)o.textContent=r.id==="warming"?(r.value>0?"+":"")+r.value+" °C":r.id==="tilt"?r.value+"°":r.id==="mh"?(+r.value).toLocaleString()+" m":r.id==="ms"?r.value+"%":r.id==="fSpeed"?r.value+" cm/yr":r.id==="hc"||r.id==="hh"?(+r.value).toLocaleString()+" m":r.id==="hw"||r.id==="wMargin"?(+r.value).toLocaleString()+" km":r.id==="hTop"?(+r.value).toLocaleString()+" m":r.id==="wd"||r.id==="td"?r.value+" of 10":r.id==="sMon"?MONTHS[r.value]:r.id==="sIce"?(+r.value?Math.abs(r.value)+(r.value>0?"° more":"° less"):"Normal"):r.id==="dt"?(dBack&&+r.value?"-":"")+r.value+" Myr from now":r.value});
+ $$("input[type=range]").forEach(r=>{const o=r.nextElementSibling;if(o)o.textContent=r.id==="warming"?(r.value>0?"+":"")+r.value+" °C":r.id==="tilt"?r.value+"°":r.id==="mh"?(+r.value).toLocaleString()+" m":r.id==="ms"?r.value+"%":r.id==="fSpeed"?r.value+" cm/yr":r.id==="hc"||r.id==="hh"?(+r.value).toLocaleString()+" m":r.id==="hw"||r.id==="wMargin"?(+r.value).toLocaleString()+" km":r.id==="hTop"?(+r.value).toLocaleString()+" m":r.id==="wd"||r.id==="td"?r.value+" of 10":r.id==="sMon"?MONTHS[r.value]:r.id==="sIce"?(+r.value?Math.abs(r.value)+(r.value>0?"° more":"° less"):"Normal"):r.id==="mBack"?(+r.value?r.value*10+" Myr":"Off"):r.id==="dt"?(dBack&&+r.value?"-":"")+r.value+" Myr from now":r.value});
  draw()}
 let dpr=1,z=1,ox=0,oy=0,sw=1,sh=1;
 const round=()=>!!world&&world.lonspan>340,wx=x=>round()?((x%W)+W)%W:x;
@@ -4962,13 +4973,13 @@ const data=(v=view)=>(v==="nat"?result?.nats:result?.mats)?.[mSeed],picked=()=>(
 async function matFaults(){if(fEdited&&!faults.length)return[];return await driftFaults()||(await api("suggest",{seed:0,earth:true})).faults}
 async function getPick(){const r=result,n=mSeed,nat=view==="nat",keep=nat?r.nats=r.nats||{}:r.mats=r.mats||{};if(keep[n])return;if(stale)await newWorld();r.matF=r.matF||await matFaults();
  // The same question as the drift panel asks, so that both share one simulation of the past. No faults at all: the program makes up plates.
- r.past=r.past||{faults:await driftFaults().catch(()=>[]),terrain:hasTerrain()?enc16(mount):null};const j=await api(nat?"nature":"materials",{scene:r.scene,seed:n,faults:r.matF,past:r.past});j.rock=dec(j.rock);for(const m of j.materials){m.layers=m.layers.map(dec);if(m.from)m.from=dec(m.from);if(m.past)m.past=m.past.map(dec)}keep[n]=j}
+ r.past=r.past||{faults:await driftFaults().catch(()=>[]),terrain:hasTerrain()?enc16(mount):null};const j=await api(nat?"nature":"materials",{scene:r.scene,seed:n,faults:r.matF,past:r.past});j.rock=dec(j.rock);for(const m of j.materials){m.layers=m.layers.map(dec);if(m.from)m.from=dec(m.from);if(m.past)m.past=m.past.map(dec)}if(j.seas)j.seas.bits=new Uint32Array(dec(j.seas.bits).slice().buffer);keep[n]=j}
 async function loadPick(){if(!result||busy)return;const trav=$("#mTrav").checked&&!travel();if(data()&&!trav){refresh();return}await work(KIND[view].busy,async()=>{await getPick();if(trav)await getTravel()})}
 for(const[id,v]of[["goMat","mat"],["goNat","nat"]])$("#"+id).onclick=async()=>{if(busy||!world)return;if(!result)await(mode==="fault"?raise():work("Planning",()=>build()));if(result){mSpot=null;setView(v)}};
 const pickChange=f=>{f(pk());mSpot=null;if(!mouse)$("#info").textContent="";refresh()};
 $("#mAll").onclick=()=>pickChange(p=>{p.on=new Set(data()?.materials.map(m=>m.key));p.kinds=false});$("#mNone").onclick=()=>pickChange(p=>{p.on=new Set;p.kinds=false});$("#mKinds").onclick=()=>pickChange(p=>p.kinds=!p.kinds);
 $$("[data-mix]").forEach(b=>b.onclick=()=>pickChange(p=>p.mix=b.dataset.mix));
-$("#mDep").onchange=()=>refresh();$("#mTrav").onchange=async()=>{refresh();if($("#mTrav").checked&&!travel()&&result&&!busy)await work("Finding the easiest ways between the places",getTravel)};
+$("#mBack").oninput=()=>refresh();$("#mDep").onchange=()=>refresh();$("#mTrav").onchange=async()=>{refresh();if($("#mTrav").checked&&!travel()&&result&&!busy)await work("Finding the easiest ways between the places",getTravel)};
 const mTurn=d=>{if(busy)return;mSeed=Math.max(0,mSeed+d);mSpot=null;satStop();refresh();view==="sat"?loadSat():loadPick()};$("#sandNext").onclick=()=>mTurn(1);$("#sandPrev").onclick=()=>mTurn(-1);$("#mNext").onclick=()=>mTurn(1);$("#mPrev").onclick=()=>mTurn(-1);
 const HARD=.3,reachWord=r=>r>=.55?"easy to reach":r>=HARD?"within reach":r>=.12?"hard to reach":"nearly out of reach",sizeWord=s=>s>.75?"Rich":s>.45?"Good":"Modest",pct=v=>v<=0?"0%":v<.001?"under 0.1%":v<.1?+(v*100).toFixed(1)+"%":Math.round(v*100)+"%";
 // On the last layer only places that people could really use are shown.
@@ -4976,10 +4987,11 @@ const lastLay=()=>pk().lay===KIND[view].lays.length-1,spotsOf=m=>m.deposits.filt
 // Above seven colours the map gets hard to read, so then it starts with where most of them meet.
 const summed=()=>(pk().mix||(picked().length>7?"sum":"own"))==="sum";
 function pickUI(){$("#mPane").hidden=!picking()||!result;$("#sandPrev").disabled=!mSeed;if(!picking()||!result)return;const j=data(),K=KIND[view],p=pk();
- $("#mTitle").textContent=K.title;$("#mPickT").textContent=K.pick;$("#mKinds").textContent=K.kinds;$("#mDepT").textContent=K.dep;$("#mPastT").textContent=view==="mat"?"Nobody knows what the old crust was like, so the program makes it up. This changes everything that forms far from faults, such as iron, coal, flint and salt, and the exact spots of all deposits.":"The plates and their climates are simulated for the last 200 million years. Which parts of the old crust lay low and were flooded is made up. Another history changes the fossil fuels, and nothing else here.";
+ $("#mTitle").textContent=K.title;$("#mPickT").textContent=K.pick;$("#mKinds").textContent=K.kinds;$("#mDepT").textContent=K.dep;$("#mPastT").textContent=view==="mat"?"Nobody knows what the old crust was like, so the program makes it up. Another history has other warm ages and old seas. It changes everything that forms far from faults, such as iron, coal, limestone and salt, and the exact spots of all deposits.":"The plates, climates and seas are simulated for the last 200 million years. Which old ground lay low is made up. History 1 has about the same warm ages as the real Earth, and the others have their own. This changes the fossil fuels, and nothing else here.";
  $("#mLay").replaceChildren(...K.lays.map(([n],i)=>{const b=document.createElement("button"),on=p.lay===i;b.textContent=n;b.classList.toggle("on2",on);b.setAttribute("aria-pressed",on);b.disabled=p.kinds;b.onclick=()=>pickChange(q=>q.lay=i);return b}));
  $("#mLayT").textContent=p.kinds?K.kindsT:K.lays[p.lay][1];$("#mPrev").disabled=!mSeed;$("#mDep").disabled=p.kinds;$("#mKinds").classList.toggle("on2",p.kinds);$("#mKinds").setAttribute("aria-pressed",p.kinds);
  $("#mMix").hidden=p.kinds||picked().length<2;$$("[data-mix]").forEach(b=>{const on=(b.dataset.mix==="sum")===summed();b.classList.toggle("on2",on);b.setAttribute("aria-pressed",on)});
+ seaUI(j);
  const key=[view,[...p.on],p.kinds,p.lay,mSeed].join();if(mShown.key===key&&mShown.j===j)return;const same=mShown.j===j&&mShown.view===view;mShown={key,j,view};
  if(!j){$("#mList").replaceChildren();$("#mText").innerHTML="";return}
  // The list itself stays when only the ticks change, so that a double click and the keyboard keep their place.
@@ -4995,8 +5007,13 @@ function pickUI(){$("#mPane").hidden=!picking()||!result;$("#sandPrev").disabled
  box.innerHTML=`<h2>${m.name}</h2><p class="mut">${m.use}</p><p class="mut">${mat?(m.share<.1?"Hardly any":m.share+"% of the")+" land suits it well.":"Plenty of it: "+shareWord(m)+"."}${mat&&ways.length?" Here it comes mostly from "+ways.slice(0,2).map(([w])=>m.ways[w]).join(", and from ")+".":""}</p><h2>${mat?lastLay()?"Best deposits people could use":"Most promising deposits":"Best places"}</h2>`+(L.length?"":`<p class="mut">${m.deposits.length?mat?"There are deposits, but none that people with simple tools could use.":"There are good places, but none that people could easily use.":!mat?"Your world has no good place for this.":m.share>0?"The ground would suit it in places, but no deposit formed. Another history may have one.":"Your world has no good ground for this. It would have to come from elsewhere."}</p>`);
  [...L].sort((a,b)=>lastLay()?b.size*b.reach-a.size*a.reach:0).slice(0,8).forEach(d=>{const b=document.createElement("button");b.className="res";b.innerHTML=`<div class="t"><b>${sizeWord(d.size)} ${mat?"deposit":"place"}</b><span class="v">${lat2(d)}</span></div><div class="m">${mat?`From ${m.ways[d.way]}, ${reachWord(d.reach)}`:m.past?`From ${storyOf(m,cellAt(j,d.x,d.y))}. ${reachWord(d.reach)[0].toUpperCase()+reachWord(d.reach).slice(1)}`:`${pct(d.size)} supply, ${reachWord(d.reach)}`}</div>`;b.onclick=()=>{mSpot=mSpot===d?null:d;$$("#mText .res").forEach(x=>x.classList.toggle("on",x===b&&mSpot===d));if(mSpot===d)centre(d.x,d.y);drawOver()};box.append(b)});
  if(m.past){const b=document.createElement("button");b.textContent="Watch the plates of that time";b.onclick=()=>{if(!busy)driftTo(true)};box.append(b)}}
+// The warm and cold ages, and the sea of the age that is picked.
+function seaUI(j){const s=j?.seas,n=+$("#mBack").value;$("#mSeas").hidden=!s;if(!s)return;const A=s.ages,lo=Math.min(-2,...A.map(a=>a.warmer)),hi=Math.max(10,...A.map(a=>a.warmer)),X=i=>+(8+i*224/20).toFixed(1),Y=v=>+(44-(v-lo)/(hi-lo)*36).toFixed(1),a=A[n];
+ $("#mWarm").innerHTML=`<line x1="8" x2="232" y1="${Y(0)}" y2="${Y(0)}" stroke="#b9c0c0" stroke-dasharray="3 3"/><polyline points="${A.map((q,i)=>X(i)+","+Y(q.warmer)).join(" ")}" fill="none" stroke="#c4432b" stroke-width="2"/><circle cx="${X(n)}" cy="${Y(a.warmer)}" r="4" fill="#c4432b" stroke="#fff" stroke-width="1.5"/><text x="8" y="53" font-size="8" fill="#5d6b70">Now</text><text x="232" y="53" font-size="8" text-anchor="end" fill="#5d6b70">200 million years ago</text>`;
+ $("#mSeaT").textContent=n?`${a.t} million years ago it was ${degrees(a.warmer)}, and the sea stood ${Math.abs(a.sea)} m ${a.sea<0?"lower":"higher"}. Blue is today's land that lay under shallow sea then: ${a.under}% of it.`:"The red line is how warm the planet was, and the dashes are today. Move the slider to see which of today's land lay under the sea."}
+const degrees=v=>v?`${Math.abs(v)} °C ${v>0?"warmer":"colder"} than now`:"as warm as now";
 // Where the main layer of a fossil fuel comes from: how old it is, and where it lay then.
-function storyOf(m,i){if(!m.past)return"";const[a,l,k]=m.past.map(q=>q[i]),L=l-90,c=C[k-1];return`${m.origin} about ${a} million years ago, at ${Math.abs(L)}°${L>=0?"N":"S"} then`+(m.key==="coal"&&c?` (${c.code} ${c.name})`:"")}
+function storyOf(m,i){if(!m.past)return"";const[a,l,k]=m.past.map(q=>q[i]),L=l-90,c=C[k-1],age=data()?.seas?.ages[a/10];return`${m.origin} about ${a} million years ago, at ${Math.abs(L)}°${L>=0?"N":"S"} then`+(m.key==="coal"&&c?` (${c.code} ${c.name})`:"")+(age?.warmer?`, when it was ${degrees(age.warmer)}`:"")}
 const cellAt=(j,x,y)=>Math.min(j.h-1,Math.floor(y*j.h))*j.w+Math.min(j.w-1,Math.floor(x*j.w));
 const shareWord=m=>(m.share<.1?"hardly any":m.share+"%")+" of the "+m.of;
 const HEAT=[[255,226,150],[236,122,48],[158,24,58],[74,8,52]],hex=c=>[1,3,5].map(i=>parseInt(c.slice(i,i+2),16));
@@ -5004,7 +5021,7 @@ const HEAT=[[255,226,150],[236,122,48],[158,24,58],[74,8,52]],hex=c=>[1,3,5].map
 function shades(){const p=picked();if(view==="mat"||p.length!==1)return HEAT;const c=hex(p[0].colour),mix=(a,b,t)=>a.map((v,i)=>v+(b[i]-v)*t);return[mix(c,[255,255,235],.78),mix(c,[255,255,235],.38),c,mix(c,[0,0,0],.45)]}
 const heatAt=(v,H=HEAT)=>{const p=Math.min(.999,v)*3,i=p|0,f=p-i;return H[i].map((a,k)=>a+(H[i+1][k]-a)*f)},SHOWN=.3;
 // The coloured map at full size. The grids are read smoothly between their cells, and every resource stays on its own side of the coast.
-function pickMap(){const j=data(),p=pk(),list=picked(),sum=summed(),key=[view,[...p.on],p.kinds,p.lay,sum].join();if(mDrawn?.j===j&&mDrawn.key===key)return mDrawn.c;
+function pickMap(){const j=data(),p=pk(),list=picked(),sum=summed(),back=j.seas?+$("#mBack").value:0,key=[view,[...p.on],p.kinds,p.lay,sum,back].join();if(mDrawn?.j===j&&mDrawn.key===key)return mDrawn.c;
  const c=document.createElement("canvas");c.width=W;c.height=H;const x=c.getContext("2d"),im=x.createImageData(W,H),d=im.data,L=result.land||land,gw=j.w,gh=j.h,ring=round();
  if(p.kinds){for(let y=0,i=0;y<H;y++){const r=Math.min(gh-1,y*gh/H|0)*gw;for(let X=0;X<W;X++,i++)if(L[i]){const q=j.rocks[j.rock[r+Math.min(gw-1,X*gw/W|0)]][1],o=i*4;d[o]=q[0];d[o+1]=q[1];d[o+2]=q[2];d[o+3]=235}}}
  else if(list.length){const n=list.length,x0=new Int32Array(W),x1=new Int32Array(W),fx=new Float32Array(W);for(let X=0;X<W;X++){const u=(X+.5)*gw/W-.5,i=Math.floor(u);fx[X]=u-i;x0[X]=ring?(i+gw)%gw:Math.max(0,i);x1[X]=ring?(i+1)%gw:Math.min(gw-1,i+1)}
@@ -5016,8 +5033,10 @@ function pickMap(){const j=data(),p=pk(),list=picked(),sum=summed(),key=[view,[.
     if(m1<0||v[m1]<.07)continue;let q=m1;if(m2>=0&&v[m2]>SHOWN){const w=m3>=0&&v[m3]>SHOWN?3:2,b=((X+y)/5|0)%w;q=b===0?m1:b===1?m2:m3}
     const t=v[q],w=t>SHOWN?0:.55*(1-t/SHOWN),h=col[q];d[o]=h[0]+(255-h[0])*w;d[o+1]=h[1]+(255-h[1])*w;d[o+2]=h[2]+(250-h[2])*w;d[o+3]=t>SHOWN?120+120*Math.min(1,(t-SHOWN)/.6):120*(t-.07)/(SHOWN-.07)}}
   if(sum)for(let i=0;i<tot.length;i++){const t=tot[i]/top;if(t<.02)continue;const q=ramp[t*255|0],o=i*4;d[o]=q[0];d[o+1]=q[1];d[o+2]=q[2];d[o+3]=Math.min(235,60+230*Math.pow(t,.7))}}
- x.putImageData(im,0,0);mDrawn={j,key,c};return c}
-function pickLegend(){const j=data(),p=pk(),list=picked(),S=shades(),at=v=>`rgb(${heatAt(v,S).map(Math.round)})`,mat=view==="mat";if(p.kinds){const on=new Set(j.rock);return legend(j.rocks.map(([n,c],i)=>[`rgb(${c})`,n,i]).filter(q=>on.has(q[2])))}
+ x.putImageData(im,0,0);
+ if(back){const s=document.createElement("canvas"),b=j.seas.bits;s.width=gw;s.height=gh;const q=s.getContext("2d"),m=q.createImageData(gw,gh);for(let i=0;i<b.length;i++)m.data.set([38,120,214,b[i]>>>back&1?165:0],i*4);q.putImageData(m,0,0);x.imageSmoothingQuality="high";x.globalCompositeOperation="destination-over";x.drawImage(s,0,0,W,H)}
+ mDrawn={j,key,c};return c}
+function pickLegend(){const j=data(),p=pk(),back=j.seas&&+$("#mBack").value,legend=l=>window.legend(back?[...l,["#2678d6",`Under the sea ${back*10} million years ago`]]:l),list=picked(),S=shades(),at=v=>`rgb(${heatAt(v,S).map(Math.round)})`,mat=view==="mat";if(p.kinds){const on=new Set(j.rock);return legend(j.rocks.map(([n,c],i)=>[`rgb(${c})`,n,i]).filter(q=>on.has(q[2])))}
  if(!list.length)return legend([["#fff",`Tick something on the left to see it`]]);
  const dots=$("#mDep").checked?[["#fff",mat?"Letters: a deposit"+(lastLay()?" people could use":" (faded: out of reach for simple tools)"):"Letters: the best places"]]:[];
  if(list.length===1){const t=list[0].full[p.lay],w=v=>pct(t*v)+(mat?p.lay?" chance":" fit":"");return legend([...(t<.005?[]:[[at(.12),"Low"],[at(.5),w(.5)],[at(1),w(1)+" or more"]]),...dots])}

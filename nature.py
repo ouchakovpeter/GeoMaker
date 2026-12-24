@@ -22,8 +22,8 @@ import math
 import numpy as np
 from PIL import Image
 
-from fossils import FROM, FUELS, fossil_fuels
-from minerals import bell, either, ramp, settings
+from fossils import FROM, FUELS, follow, fossil_fuels, old_seas
+from minerals import bell, either, fault_belts, ramp
 from rivers import evaporation_limit, resize, runoff
 from routes import CODES, LIVE, STEPS, Ground, spread
 
@@ -76,7 +76,7 @@ def resource_map(world, sim, elev, flows, tectonics, faults, size=400, say=lambd
 
     rock       number in COVER for every cell
     materials  one per row of RESOURCES: "layers" (supply, reach), "deposits" (the best places) and "share" (% of land, or of sea)"""
-    from geomaker import ARC_OFFSET, LAPSE
+    from geomaker import LAPSE
     say("Working out soil, water and seasons")
     g = Ground(world, sim, elev, flows, size)
     h, w, land = g.h, g.w, g.land
@@ -108,9 +108,7 @@ def resource_map(world, sim, elev, flows, tectonics, faults, size=400, say=lambd
     kinds = np.asarray(flows["map"])
     big = ramp(np.log10(np.maximum(g.flow, 1)), 1.3, 3.6)
     river = np.clip(np.maximum(big, 2.2 * near(big, 90)), 0, 1)
-    lines = tectonics.settings(faults)
-    env = settings(lines, (tectonics.gh, tectonics.gw), tectonics.px_km * world.W / tectonics.gw, ARC_OFFSET)
-    env = {k: np.clip(resize(a, h, w, Image.Resampling.BILINEAR), 0, 1) for k, a in env.items()}
+    lines, env = fault_belts(g, world, tectonics, faults)
     ash = np.clip(1.6 * near(either(env["fresh_arc"], env["fresh_isles"], .5 * env["fresh_inner"], .7 * env["fresh_rift"]), 130), 0, 1)
 
     # -- land and water
@@ -171,10 +169,11 @@ def resource_map(world, sim, elev, flows, tectonics, faults, size=400, say=lambd
         "maize": ramp(months(16), 2.6, 4.2) * drink(420, 650, 1600, 2800, .7) * ramp(growing, 2, 4) * (1 - .4 * ramp(rain, 1800, 3000)) * ground,
         "vines": between(cold, -5, 1, 11, 15) * ramp(hot, 17, 20.5) * drink(280, 420, 850, 1300, .4) * (.35 + .65 * dry_summer) * np.exp(-g.rough / 600) * (1 - swamp),
     }
-    fuels = {}
+    fuels, seas = {}, None
     if past:
         say("Burying old swamps and seas")
-        fuels = fossil_fuels(g, world, env, past, seed)
+        been = follow(g, world, env, past, seed)
+        fuels, seas = fossil_fuels(g, world, env, past, seed, been), old_seas(g, past, been)
     found = {k: f["amount"] for k, f in fuels.items()}
     found.update(forest=trees, farmland=farmland, irrigable=irrigable, pasture=pasture, water=water, peat=peat, fish=fish, **kinds_of, **crops)
 
@@ -225,4 +224,4 @@ def resource_map(world, sim, elev, flows, tectonics, faults, size=400, say=lambd
     best = np.stack([kinds_of[k] * f for k, f in (("tropical", 1), ("broadleaf", 1), ("conifer", 1), ("dryleaf", 1), ("acacia", .62), ("bamboo", .82), ("mangrove", 2.5))])
     open_ground = np.stack([(.12 + .75 * pasture) * (hot > 11.5), .62 * ramp(-wet, -.32, -.1) * (hot > 11.5) + .03, 1. * (hot <= 11.5), 3. * climate("EF")])
     cover = np.concatenate([best, open_ground]).argmax(0)
-    return {"w": w, "h": h, "rock": pad(cover, land), "materials": out, "groups": GROUPS, "faults": len(lines)}
+    return {"w": w, "h": h, "rock": pad(cover, land), "materials": out, "groups": GROUPS, "faults": len(lines), "seas": seas}
