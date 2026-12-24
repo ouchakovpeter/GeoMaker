@@ -13,7 +13,7 @@ Climates use the 30 classes of the [Köppen climate classification](https://en.w
 
 ## Install and run
 
-You need Python 3.8 or newer. Download the whole project: the program needs `drift.py`, `rivers.py`, `routes.py`, `minerals.py`, `nature.py`, `fossils.py` and the `data` folder next to it.
+You need Python 3.8 or newer. Download the whole project: the program needs `drift.py`, `rivers.py`, `routes.py`, `minerals.py`, `nature.py`, `fossils.py`, `sand.py` and the `data` folder next to it.
 
 ```
 python -m pip install pillow numpy
@@ -222,6 +222,7 @@ Every result has a **Satellite** view that shows the world as it might look from
 - **Only show ice that lasts all year** leaves out seasonal snow and ice.
 - **Ice amount** gives you more or less ice in the picture without changing the climate.
 - **Show clouds** adds clouds where the climate is damp.
+- **Desert sand** takes its colour from the rocks it comes from, so neighbouring deserts can be red, golden, pale, white, grey or nearly black. Point at a desert to read what its sand is made of. **Next history** makes up other old rocks, here and in the materials.
 - Save the picture with **Export**. In the drift simulation, use **Satellite then**.
 
 ## Mode 1: Climates → mountains
@@ -468,7 +469,8 @@ This is a fast, worldbuilding-grade model rather than a research geodynamics sim
 
 - **Land ice** appears where even the warmest month is close to freezing, and spreads a little over cold ground nearby. There is no simulation of ice thickness or flow.
 - **Sea ice** follows the simulated sea temperature.
-- **Ground colour** comes from rain, temperature and height. Clouds are decorative, but are placed where it is damp.
+- **Desert sand** (`sand.py`) starts with the same bedrock as the materials: quartz and iron-rich sandstone, old shield and granite, limestone, lava, salt beds and debris of young mountains. Each has its own colour and share of iron. Rivers carry the grains downstream, and the wind blows them on until mountains stop them. On old, quiet ground the iron rusts: red (hematite), or golden brown where it stayed damp (goethite). Steppes show some of their sand between the grass. Which old rocks lie where is partly made up. **Satellite then** in the drift simulation still uses one colour per climate.
+- **Other ground colours** come from rain, temperature and height. Clouds are decorative, but are placed where it is damp.
 
 ### Rivers and wetlands (`rivers.py`)
 

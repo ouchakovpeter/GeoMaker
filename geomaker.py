@@ -16,7 +16,7 @@ moves and adds land and raises mountains until as many of them as possible exist
 Install:  python -m pip install pillow numpy
 Run:      python geomaker.py
 It opens in your web browser but runs only on your own computer.
-Keep drift.py, rivers.py, routes.py, minerals.py, nature.py, fossils.py and the data folder next to this file.
+Keep drift.py, rivers.py, routes.py, minerals.py, nature.py, fossils.py, sand.py and the data folder next to this file.
 
 This is a simplified climate model for worldbuilding, not a scientific one.
 """
@@ -32,6 +32,7 @@ from routes import travel_map
 from minerals import ROCKS, material_map
 from fossils import past_climates
 from nature import COVER, resource_map
+from sand import ROCK as SAND_ROCKS, SHADES, sands
 
 # ===========================================================================
 # 1. KÖPPEN CLASSES
@@ -1876,8 +1877,13 @@ def soft(rgb, weight, px, wrap=False):
     return a / np.maximum(w, .02)[..., None], w
 
 
-def bare_ground(world, sim, elev, water=None):
-    """The part of the satellite picture that stays the same all year."""
+def sim_at(world, k, h, w):
+    """A grid of climate cells, read at h by w evenly spread places."""
+    return k[np.minimum((np.arange(h) + .5) * world.h / h, world.h - 1).astype(int)][:, np.minimum((np.arange(w) + .5) * world.w / w, world.w - 1).astype(int)]
+
+
+def bare_ground(world, sim, elev, water=None, sand=None):
+    """The part of the satellite picture that stays the same all year. sand: the result of `sand.sands`."""
     W, H, land = world.W, world.H, world.land_hi
     big = lambda a: upscale(a, W, H, Image.Resampling.BILINEAR, world.wrap)
     grain, broad, fine = noise(H, W, W / 9, 81, 3) - .5, noise(H, W, 30, 82, 4) - .5, noise(H, W, W / 24, 83, 4) - .5
@@ -1888,8 +1894,27 @@ def bare_ground(world, sim, elev, water=None):
     ground, _ = soft(SPACE[np.where(k == IDX["EF"], IDX["ET"], k)], land, max(2., W / 170), world.wrap)
     rain_ = big(filled(world, np.where(world.land, sim["P"].sum(0), -1)))
     dry = 1 - lift(rain_, 120, 650)
-    ground *= (1 + (.16 + .22 * dry) * broad + .22 * grain)[..., None]
-    ground += (dry * broad * 46)[..., None] * [1, .35, -.1]                      # redder and paler sands
+    open_ = 0.
+    if sand is not None:
+        # Where hardly anything grows, the ground has the colour of its own sand. Steppe grass hides part of it.
+        show = np.zeros(len(CLASSES))
+        show[[IDX[c] for c in ("BWh", "BWk", "BSh", "BSk")]] = 1, .95, .42, .22
+        open_ = gauss(show[k] * land, max(2., W / 170), world.wrap) / np.maximum(gauss(land, max(2., W / 170), world.wrap), .02)
+        h, w = sand["rock"].shape
+        # Different sands meet in ragged tongues, not along smooth lines.
+        y = np.clip((np.arange(H)[:, None] + .5) * h / H - .5 + (noise(H, W, 60, 88, 4) - .5) * 9, 0, h - 1.001)
+        x = (np.arange(W)[None] + .5) * w / W - .5 + (noise(H, W, 60, 89, 4) - .5) * 9
+        x = x % w if world.wrap else np.clip(x, 0, w - 1.001)
+        y0, x0 = y.astype(int), x.astype(int)
+        fy, fx = (y - y0)[..., None], (x - x0)[..., None]
+        c, on, x1 = sand["colour"] * sand["land"][..., None], sand["land"].astype(float)[..., None], (x0 + 1) % w
+        def at(a):
+            return (a[y0, x0] * (1 - fx) + a[y0, x1] * fx) * (1 - fy) + (a[y0 + 1, x0] * (1 - fx) + a[y0 + 1, x1] * fx) * fy
+        known = at(on)
+        open_ = open_ * np.clip(3 * known[..., 0], 0, 1)
+        ground = ground * (1 - open_[..., None]) + at(c) / np.maximum(known, .02) * open_[..., None]
+    ground *= (1 + (.16 + .22 * dry * (1 - .8 * open_)) * broad + .22 * grain)[..., None]
+    ground += (dry * (1 - open_) * broad * 46)[..., None] * [1, .35, -.1]                      # redder and paler sands
     # Local temperature: the climate cell corrected for how high each spot really is.
     high = np.maximum(big(sim["high"]), 0)
     T = sim["T"]
@@ -3582,11 +3607,23 @@ class App:
             raise ValueError("This result is no longer in memory. Build the world again, then open the satellite view.")
         if when != "year" and not (isinstance(when, int) and 0 <= when <= 11):
             raise ValueError("Pick the yearly view or a month from 0 to 11.")
-        ice = float(np.clip(float(q.get("ice", 0)), -20, 20))
+        ice, seed = float(np.clip(float(q.get("ice", 0)), -20, 20)), q.get("seed", 0)
+        if not isinstance(seed, int) or not 0 <= seed <= 9999:
+            raise ValueError("The history must be a whole number from 0 to 9999.")
+        faults = self.told_faults(q)
+        key = q["scene"], seed, hashlib.sha1(json.dumps(faults, sort_keys=True).encode()).hexdigest()
+        def ground():
+            self.step = "Wearing down the rocks to sand"
+            s = sands(*scene, Tectonics(scene[0]), faults, seed)
+            pack = lambda a: b64(a.astype(np.uint8).tobytes())
+            seen = np.isin(CODES, ["BWh", "BWk", "BSh"])[np.maximum(sim_at(scene[0], scene[1]["K"], *s["rock"].shape), 0)] & s["land"]
+            told = {"h": s["rock"].shape[0], "w": s["rock"].shape[1], "rock": pack(s["rock"]), "shade": pack(np.where(seen, s["shade"] + 1, 0)),
+                    "rocks": [r[0] for r in SAND_ROCKS], "shades": SHADES}
+            return bare_ground(*scene, sand=s), told
+        parts, told = self.recall(self.parts, key, ground, 2)
         self.step = "Taking the satellite picture"
-        parts = self.recall(self.parts, q["scene"], lambda: bare_ground(*scene), 2)
-        return self.recall(self.memo, ("satellite", q["scene"], when, clouds, ice),
-                           lambda: {"image": png(satellite(*scene, when, clouds, ice, parts))}, 30)
+        return self.recall(self.memo, ("satellite", *key, when, clouds, ice),
+                           lambda: {"image": png(satellite(*scene, when, clouds, ice, parts)), "sand": told}, 30)
 
     def routes(self, q):
         """Likely travel routes and ocean currents of a finished world, worked out when someone asks.
@@ -4049,7 +4086,9 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 <label class="mut"><input type="checkbox" id="sYear" checked> Only show ice that lasts all year</label>
 <label class="r"><span>Ice amount</span><input type="range" id="sIce" min="-15" max="15" value="0"><output></output></label>
 <label class="mut"><input type="checkbox" id="sCloud"> Show clouds</label>
-<p class="mut">Ice follows the simulated temperature. “Ice amount” only changes this picture. To change the climate too, use Warming.</p></div>
+<p class="mut">Ice follows the simulated temperature. “Ice amount” only changes this picture. To change the climate too, use Warming.</p>
+<h2>Desert sand</h2><p class="mut">Sand takes its colour from the rocks it comes from. Point at a desert to see which. Another history makes up other old rocks, here and in the materials.</p>
+<div class="tools"><button id="sandPrev">Previous</button><button id="sandNext">Next history</button></div></div>
 <div id="hPane" hidden><h2>Heightmap</h2>
 <label class="r"><span>White means</span><input type="range" id="hTop" min="300" max="9000" step="100" value="6000"><output></output></label>
 <div class="tools"><button id="hInv">Swap high and low</button></div>
@@ -4245,7 +4284,7 @@ function info(){const el=$("#info");if(!mouse||!world){return}
  let s=`${lt} · ${done?"Final":mode==="fault"?"Without mountains the":"Natural"} climate${!done&&mode==="fault"?" is":""} <b>${C[k].code} ${C[k].name}</b> · coldest month ${g.tmin[c]} °C, hottest ${g.tmax[c]} °C · ${g.rain[c].toLocaleString()} mm of rain a year`;
  const h=g.high[c]+g.ridge[c];if(done&&h>150)s+=` · ground ${g.high[c].toLocaleString()} m`+(g.ridge[c]>150?`, crests ${h.toLocaleString()} m`:"");else if(!done&&mount[i]>40)s+=` · ${mount[i].toLocaleString()} m high`;
  if(zone[i]&&!done)s+=zone[i]===1?" · marked: no mountains":" · marked: keep low";
- if(picking()&&data()){el.innerHTML=pickAt(x,y,`${lt} · <b>${C[k].code} ${C[k].name}</b>`);return}if(done)s+=waterAt(i,x,mouse[1]);if(view==="travel")s+=travelAt(x,mouse[1]);
+ if(picking()&&data()){el.innerHTML=pickAt(x,y,`${lt} · <b>${C[k].code} ${C[k].name}</b>`);return}if(done)s+=waterAt(i,x,mouse[1]);if(view==="travel")s+=travelAt(x,mouse[1]);if(view==="sat")s+=sandAt(x,y);
  if(mode==="fault"){}
  else if(paint[i]<C.length){s+=`<br>You painted <b>${C[paint[i]].code} ${C[paint[i]].name}</b>`;if(done)s+=result.status[c]===2?" · refused here":result.status[c]===1?" · accepted":""}
  else if(view==="paint"&&tool==="paint")s+=`<br>${C[sel].code} needs: ${C[sel].need}`;
@@ -4613,8 +4652,10 @@ async function moveUp(){const v=mv;mv=null;over.style.cursor="";if(!v.at){refres
  if(!own){faults=[];fs=null}refresh();await makeWorld();if(mode==="fault")await retrace();if(got<had*.9)say("Part of the land moved off the map. Undo brings it back.",6000)}
 
 // ---- satellite view ----
-const satQ=(m=+$("#sMon").value)=>({when:$("#sYear").checked?"year":m,clouds:$("#sCloud").checked,ice:+$("#sIce").value});
-async function satPicture(q=satQ()){const r=result,k=JSON.stringify(q);r.sat=r.sat||{};if(!r.sat[k]){const j=await api("satellite",{scene:r.scene,...q}),i=new Image;i.src="data:image/png;base64,"+j.image;await i.decode();r.sat[k]=i}return r.sat[k]}
+const satQ=(m=+$("#sMon").value)=>({when:$("#sYear").checked?"year":m,clouds:$("#sCloud").checked,ice:+$("#sIce").value,seed:mSeed});
+async function satPicture(q=satQ()){const r=result,k=JSON.stringify(q);r.sat=r.sat||{};if(!r.sat[k]){r.matF=r.matF||await matFaults();const j=await api("satellite",{scene:r.scene,faults:r.matF,...q}),i=new Image;i.src="data:image/png;base64,"+j.image;await i.decode();r.sat[k]=i;j.sand.rock=dec(j.sand.rock);j.sand.shade=dec(j.sand.shade);(r.sand=r.sand||{})[q.seed]=j.sand}return r.sat[k]}
+// What the sand under the pointer is made of. Only where the ground is bare enough to see it.
+function sandAt(x,y){const s=result?.sand?.[mSeed];if(!s)return"";const i=cellAt(s,x/W,y/H),k=s.shade[i];return k?`<br>Sand: <b>${s.shades[k-1]}</b>, coloured mostly by ${s.rocks[s.rock[i]]}`:""}
 // The slider can move faster than pictures are drawn. Only the newest position counts.
 let satBusy=false,satNext=false,satT=0;
 async function loadSat(){if(!result)return;if(satBusy){satNext=true;return}satBusy=true;try{do{satNext=false;const r=result,i=await satPicture();if(result!==r)break;imgs.sat=i;draw()}while(satNext)}catch(e){say(e.message)}satBusy=false}
@@ -4738,13 +4779,13 @@ const pickChange=f=>{f(pk());mSpot=null;if(!mouse)$("#info").textContent="";refr
 $("#mAll").onclick=()=>pickChange(p=>{p.on=new Set(data()?.materials.map(m=>m.key));p.kinds=false});$("#mNone").onclick=()=>pickChange(p=>{p.on=new Set;p.kinds=false});$("#mKinds").onclick=()=>pickChange(p=>p.kinds=!p.kinds);
 $$("[data-mix]").forEach(b=>b.onclick=()=>pickChange(p=>p.mix=b.dataset.mix));
 $("#mDep").onchange=()=>refresh();$("#mTrav").onchange=async()=>{refresh();if($("#mTrav").checked&&!travel()&&result&&!busy)await work("Finding the easiest ways between the places",getTravel)};
-const mTurn=d=>{if(busy)return;mSeed=Math.max(0,mSeed+d);mSpot=null;refresh();loadPick()};$("#mNext").onclick=()=>mTurn(1);$("#mPrev").onclick=()=>mTurn(-1);
+const mTurn=d=>{if(busy)return;mSeed=Math.max(0,mSeed+d);mSpot=null;satStop();refresh();view==="sat"?loadSat():loadPick()};$("#sandNext").onclick=()=>mTurn(1);$("#sandPrev").onclick=()=>mTurn(-1);$("#mNext").onclick=()=>mTurn(1);$("#mPrev").onclick=()=>mTurn(-1);
 const HARD=.3,reachWord=r=>r>=.55?"easy to reach":r>=HARD?"within reach":r>=.12?"hard to reach":"nearly out of reach",sizeWord=s=>s>.75?"Rich":s>.45?"Good":"Modest",pct=v=>v<=0?"0%":v<.001?"under 0.1%":v<.1?+(v*100).toFixed(1)+"%":Math.round(v*100)+"%";
 // On the last layer only places that people could really use are shown.
 const lastLay=()=>pk().lay===KIND[view].lays.length-1,spotsOf=m=>m.deposits.filter(d=>!lastLay()||d.reach>=HARD),lat2=d=>Math.abs(d.lat).toFixed(0)+"°"+(d.lat>=0?"N":"S");
 // Above seven colours the map gets hard to read, so then it starts with where most of them meet.
 const summed=()=>(pk().mix||(picked().length>7?"sum":"own"))==="sum";
-function pickUI(){$("#mPane").hidden=!picking()||!result;if(!picking()||!result)return;const j=data(),K=KIND[view],p=pk();
+function pickUI(){$("#mPane").hidden=!picking()||!result;$("#sandPrev").disabled=!mSeed;if(!picking()||!result)return;const j=data(),K=KIND[view],p=pk();
  $("#mTitle").textContent=K.title;$("#mPickT").textContent=K.pick;$("#mKinds").textContent=K.kinds;$("#mDepT").textContent=K.dep;$("#mPastT").textContent=view==="mat"?"Nobody knows what the old crust was like, so the program makes it up. This changes everything that forms far from faults, such as iron, coal, flint and salt, and the exact spots of all deposits.":"The plates and their climates are simulated for the last 200 million years. Which parts of the old crust lay low and were flooded is made up. Another history changes the fossil fuels, and nothing else here.";
  $("#mLay").replaceChildren(...K.lays.map(([n],i)=>{const b=document.createElement("button"),on=p.lay===i;b.textContent=n;b.classList.toggle("on2",on);b.setAttribute("aria-pressed",on);b.disabled=p.kinds;b.onclick=()=>pickChange(q=>q.lay=i);return b}));
  $("#mLayT").textContent=p.kinds?K.kindsT:K.lays[p.lay][1];$("#mPrev").disabled=!mSeed;$("#mDep").disabled=p.kinds;$("#mKinds").classList.toggle("on2",p.kinds);$("#mKinds").setAttribute("aria-pressed",p.kinds);

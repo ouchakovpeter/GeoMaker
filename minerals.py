@@ -13,6 +13,7 @@ Oil and gas are in fossils.py, because they follow from the planet's past. Galli
 nobody mines them: they are by-products of bauxite, zinc and coal.
 """
 import math
+from types import SimpleNamespace
 
 import numpy as np
 from PIL import Image
@@ -169,16 +170,9 @@ def old_crust(world, h, w, stirred, seed=0):
     return field, old, seaway, saltsea, (1 - stirred) * ramp(old, .52, .68)
 
 
-def material_map(world, sim, elev, flows, tectonics, faults, seed=0, size=400, say=lambda s: None, past=None):
-    """All layers for all materials, ready for the page.
-
-    w, h       size of the grids
-    rock       number in ROCKS for every cell
-    materials  one per row of MATERIALS: "layers" (potential, chance, access: grids from 0 to 1), "from" (number of the
-               main way of forming in "ways"), "ways",
-               past: the result of `fossils.past_climates`. With it, coal lies where the simulated past put it, "deposits" (largest first) and "share" (% of land that suits it well)"""
+def bedrock(world, sim, elev, flows, tectonics, faults, seed=0, size=400):
+    """The rocks of a finished world, as maps from 0 to 1 on the grid `g`. Shared by the materials and the colour of sand."""
     from geomaker import ARC_OFFSET
-    say("Working out the rocks along the faults")
     g = Ground(world, sim, elev, flows, size)
     h, w, land = g.h, g.w, g.land
     lines = tectonics.settings(faults)
@@ -215,6 +209,24 @@ def material_map(world, sim, elev, flows, tectonics, faults, seed=0, size=400, s
     basin = either(.8 * E("rift"), .5 * E("foreland") * (1 - ramp(seaway, .3, .6)))
     greenstone = shield * ramp(field(900, 5), .5, .62)
     banded = shield * ramp(field(1100, 6), .48, .6)
+    return SimpleNamespace(g=g, h=h, w=w, land=land, lines=lines, env=env, field=field, seaway=seaway, saltsea=saltsea, shield=shield, climate=climate, lat=lat, quiet=quiet, low=low, cover=cover, lime=lime, chalk=chalk, marble=marble, arid=arid, wet_hot=wet_hot, kinds=kinds, bog=bog, saltlake=saltlake, coast=coast, flat=flat, pan=pan, evaporite=evaporite, basin=basin, greenstone=greenstone, banded=banded)
+
+
+def material_map(world, sim, elev, flows, tectonics, faults, seed=0, size=400, say=lambda s: None, past=None):
+    """All layers for all materials, ready for the page.
+
+    w, h       size of the grids
+    rock       number in ROCKS for every cell
+    materials  one per row of MATERIALS: "layers" (potential, chance, access: grids from 0 to 1), "from" (number of the
+               main way of forming in "ways"), "ways",
+               past: the result of `fossils.past_climates`. With it, coal lies where the simulated past put it, "deposits" (largest first) and "share" (% of land that suits it well)"""
+    say("Working out the rocks along the faults")
+    b = bedrock(world, sim, elev, flows, tectonics, faults, seed, size)
+    E = b.env.__getitem__
+    g, h, w, land, lines, env, field, seaway, saltsea = b.g, b.h, b.w, b.land, b.lines, b.env, b.field, b.seaway, b.saltsea
+    shield, climate, lat, quiet, low, cover, lime, chalk, marble = b.shield, b.climate, b.lat, b.quiet, b.low, b.cover, b.lime, b.chalk, b.marble
+    arid, wet_hot, kinds, bog, saltlake, coast, flat, pan = b.arid, b.wet_hot, b.kinds, b.bog, b.saltlake, b.coast, b.flat, b.pan
+    evaporite, basin, greenstone, banded = b.evaporite, b.basin, b.greenstone, b.banded
     copper = [(.9, "arc", E("arc")), (.65, "isles", E("isles")), (.6, "suture", E("suture")), (.5, "basin", basin), (.2, "greenstone", greenstone)]
     tin = [(.85, "granite", E("granite")), (.5, "inner", E("inner")), (.25, "shield", shield * ramp(field(800, 7), .55, .68))]
     gold = [(.65, "deep", E("deep_shear")), (.6, "spring", either(E("fresh_arc"), .8 * E("fresh_isles"))), (.6, "greenstone", greenstone),
