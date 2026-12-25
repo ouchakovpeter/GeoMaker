@@ -17,7 +17,7 @@ GeoMaker also runs as a plain website, with nothing to install. The same Python 
 
 - The first visit downloads Python and two libraries, which takes a while. Later visits use the browser's cache.
 - It is slower than the installed program, because the browser runs one job at a time. In a test, a generated world took about 25 seconds and the materials about 50 seconds.
-- It needs an internet connection and a current browser. Save your project often: closing or reloading the page loses unsaved work.
+- It needs an internet connection and a current browser. Save often with **Saved worlds** or **Save project**: closing or reloading the page loses unsaved work.
 
 To build it and try it on your computer:
 
@@ -480,7 +480,14 @@ Changing any planet or map setting clears the last result, but keeps your painti
 
 ## Saving
 
-- **Save project** stores the map, painting, faults and settings in one file. **Load project** opens it again.
+- **Save project** stores the map, painting, faults, settings, world number, species and bookmarks in one file. **Load project** opens it again. A file is checked before it is used, so a damaged or hand-edited one is refused.
+- **Saved worlds** keeps the same thing under a name inside your browser, on your own computer, in both the local and the web version. Clearing the browser's site data removes them, so keep a file of anything you care about. The local version stores them per address: if GeoMaker had to start on another port than 8765, start it on 8765 again to see them.
+- A saved world's **Timeline** is worked out again when you open it, from the same inputs, so it plays the same.
+
+### Bookmarks
+
+In the Timeline, **Bookmark** names the moment you are looking at, with an optional note. Bookmarks appear as dots on the time slider and in the side panel. Click one to jump there; **Rename** and **Delete** are next to each. They are saved with the world.
+
 - **Export** saves a black and white silhouette, the climate, biome, satellite, terrain, river, travel, material, natural resource, rain and temperature maps and a 16-bit heightmap as PNG images, plus a text report.
 
 `Ctrl+Z` (`Cmd+Z` on a Mac) undoes the last change.

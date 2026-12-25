@@ -3594,6 +3594,104 @@ def age_image(frame, back=False):
     return Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8))
 
 
+def check_project(p):
+    """A saved world from a file or the browser's store. Anyone can write one, so only what checks out is kept."""
+    if not isinstance(p, dict) or p.get("app") != "koppen":
+        raise ValueError("That is not a GeoMaker project.")
+
+    def bad(what):
+        return ValueError(f"This project file is damaged: its {what} cannot be read.")
+
+    def number(v, low=-1e12, high=1e12):
+        return type(v) in (int, float) and low <= v <= high      # NaN fails the comparison
+
+    def scalar(v):
+        return v is None or type(v) is bool or number(v) or isinstance(v, str) and len(v) <= 2000
+
+    def items(v, most, what):
+        if v is None:
+            return []
+        if not isinstance(v, list) or len(v) > most or not all(isinstance(q, dict) for q in v):
+            raise bad(what)
+        return v
+
+    w, h = p.get("w"), p.get("h")
+    if not all(type(v) is int and 8 <= v <= 4096 for v in (w, h)) or w * h > 4_000_000:
+        raise bad("map size")
+
+    def grid(v, what, *sizes):
+        try:
+            if len(base64.b64decode(v, validate=True)) in [w * h * n for n in sizes]:
+                return v
+        except (ValueError, TypeError):
+            pass
+        raise bad(what)
+
+    out = {"app": "koppen", "w": w, "h": h, "land": grid(p.get("land"), "land", 1), "paint": grid(p.get("paint"), "painting", 1)}
+    for key, n in (("terrain", 2), ("zone", 1), ("auto", 1), ("natal", 2), ("fland", 1), ("mount", 1), ("hraw", 2)):
+        if p.get(key):
+            out[key] = grid(p[key], key, n)
+    if "terrain" not in out and "mount" not in out:
+        raise bad("terrain")
+    if "fs" in p:
+        fs = p["fs"]
+        if fs is not None and not (isinstance(fs, dict) and (fs.get("done") is None or isinstance(fs["done"], (str, int)))):
+            raise bad("fault state")
+        out["fs"] = None if fs is None else {"done": fs.get("done"), "sync": grid(fs.get("sync"), "fault state", 2)}
+    tect = p.get("tect")
+    if tect is not None:
+        if not isinstance(tect, dict) or not all(tect.get(k) is None or isinstance(tect[k], str) for k in ("high", "ridge")):
+            raise bad("mountain data")
+        out["tect"] = {"high": tect.get("high"), "ridge": tect.get("ridge"), "m0": grid(tect.get("m0"), "mountain data", 1, 2)}
+
+    out["faults"] = []
+    for f in items(p.get("faults"), 200, "faults"):
+        pts = items(f.get("pts"), 2000, "faults")
+        if f.get("type") not in FAULTS or not all(number(q.get("x")) and number(q.get("y")) and
+                                                 all(q.get(k) is None or number(q[k]) for k in ("hx", "hy")) for q in pts):
+            raise bad("faults")
+        out["faults"].append(dict({k: v for k, v in f.items() if scalar(v)},
+                                  pts=[{k: q.get(k) for k in ("x", "y", "hx", "hy")} for q in pts]))
+    out["stops"] = [{"x": q["x"], "y": q["y"], "size": q["size"] if number(q.get("size")) else .6, "name": str(q.get("name") or "")[:60]}
+                    for q in items(p.get("stops"), 40, "places") if number(q.get("x")) and number(q.get("y"))]
+    out["species"] = [{k: v for k, v in q.items() if scalar(v) or isinstance(v, list) and len(v) <= 50 and all(map(scalar, v))}
+                      for q in items(p.get("species"), 12, "species")]
+    marks = []
+    for q in items(p.get("bookmarks"), 100, "bookmarks"):
+        name, note = q.get("name"), q.get("note", "")
+        if not number(q.get("t"), 0, 100) or not isinstance(name, str) or not name.strip() or not isinstance(note, str):
+            raise bad("bookmarks")
+        marks.append({"t": q["t"], "name": name.strip()[:60], "note": note[:500]})
+    out["bookmarks"] = sorted(marks, key=lambda q: q["t"])
+
+    out["gen"] = world_settings(p["gen"]) if p.get("gen") else None
+    given, s = p.get("s") if isinstance(p.get("s"), dict) else {}, {}
+    for key in ("top", "bottom", "warming", "tilt", "wMargin"):
+        v = given.get(key)
+        if isinstance(v, str) and re.fullmatch(r"-?\d{1,9}(\.\d{1,20})?", v):
+            s[key] = v
+    if given.get("projection") in ("equirectangular", "mercator"):
+        s["projection"] = given["projection"]
+    if isinstance(given.get("preset"), str):
+        s["preset"] = given["preset"][:60]
+    if type(given.get("globe")) is bool:
+        s["globe"] = given["globe"]
+    out["s"] = s
+    for key in ("full", "synced", "traceDue", "fEdited", "handed", "likely", "isEarth", "join"):
+        if type(p.get(key)) is bool:
+            out[key] = p[key]
+    for key, top in (("mSeed", 9998), ("rndNo", 999999), ("seed", 10 ** 9), ("hTop", 65535)):
+        if type(p.get(key)) is int and 0 <= p[key] <= top:
+            out[key] = p[key]
+    for key, allowed in (("mode", ("paint", "fault", "wish", "shape")), ("priority", ("climate", "elevation"))):
+        if p.get(key) in allowed:
+            out[key] = p[key]
+    picks = p.get("picks") if isinstance(p.get("picks"), dict) else {}
+    out["picks"] = {k: [v[:60] for v in picks[k][:100] if isinstance(v, str)] for k in ("mat", "nat") if isinstance(picks.get(k), list)}
+    out["name"] = p["name"].strip()[:60] if isinstance(p.get("name"), str) else ""
+    return out
+
+
 class App:
     def __init__(self):
         self.lock = threading.Lock()
@@ -3605,6 +3703,9 @@ class App:
         self.lines = {}                # timelines of worlds (history.py)
         self.worlds = {}               # whole worlds already built, keyed by map and settings
         self.gen = self.planet = None  # the settings and planet of a generated world
+
+    def project(self, q):
+        return check_project(q.get("project"))
 
     def load(self, q):
         gen = planet = None
@@ -4599,8 +4700,14 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 .res p{margin:5px 0 0}.res .m{color:var(--mut);font-size:12.5px}
 .res:hover,.res.on{border-color:var(--acc)}
 .mut{color:var(--mut);font-size:12.5px}
-#tlBar{display:flex;gap:8px;align-items:center;padding:0 14px 8px;flex-wrap:wrap}#tlBar input{flex:1;min-width:120px}#tlBar output{min-width:240px;font-variant-numeric:tabular-nums}
-body.tl header>:not(b,.gap,#view3d,#tlBtn),body.tl :is(#paintPane,#wishPane,#shapePane,#faultPane),body.tl #right>:not(#tlPane,#sPane,#wPane){display:none!important}
+#tlBar{display:flex;gap:8px;align-items:center;padding:0 14px 8px;flex-wrap:wrap}#tlTrack{order:-1;flex:1 0 100%;margin-top:6px;position:relative;display:flex}#tlTrack input{flex:1;min-width:0}
+#tlMarks button{position:absolute;top:-9px;width:12px;height:12px;padding:0;border-radius:50%;transform:translateX(-50%);background:var(--acc);border:2px solid #fff}
+#tlBar #tlMarks button:hover{background:#e5484d;border-color:#e5484d}
+#worlds{width:min(430px,92vw);border:1px solid var(--line);border-radius:9px;color:var(--ink)}#worlds::backdrop{background:#1c344a99}#worldsForm{display:flex;gap:6px}#worldName{flex:1;padding:6px 8px;border:1px solid var(--line);border-radius:6px}
+#worldsList{list-style:none;padding:0;max-height:40vh;overflow:auto}#worldsList li{display:flex;gap:6px;align-items:center;margin:4px 0}#worldsList span{flex:1;overflow-wrap:anywhere}
+#worldsB:hover,#worlds button:hover:not(:disabled){color:#e5484d;border-color:#e5484d}
+#worlds .main:hover:not(:disabled){background:#e5484d;color:#fff}#tlBar output{min-width:240px;font-variant-numeric:tabular-nums}
+body.tl header>:not(b,.gap,#view3d,#tlBtn,#worldsB,#worlds),body.tl :is(#paintPane,#wishPane,#shapePane,#faultPane),body.tl #right>:not(#tlPane,#sPane,#wPane){display:none!important}
 #tlBtn[aria-pressed=true]{background:var(--ink);color:#fff;border-color:var(--ink)}
 #tlBtn:hover:not(:disabled),#tlBar button:hover:not(:disabled),#tlPane button:hover:not(:disabled),#tlPane summary:hover{color:#e5484d;border-color:#e5484d}
 #tlPane .row{display:block;width:100%;text-align:left;margin:3px 0;font-size:12.5px}#tlPane .row[aria-pressed=true],#tlPane .row[aria-current=true]{background:#e2efed;border-color:var(--acc)}
@@ -4613,10 +4720,14 @@ body.tl header>:not(b,.gap,#view3d,#tlBtn),body.tl :is(#paintPane,#wishPane,#sha
 <select id="new" aria-label="New map"><option value="">New map…</option><option value="random">Procedural world generator…</option><option value="number">Procedural world by number…</option><option value="equirectangular">Empty, equirectangular (2:1)</option><option value="mercator">Empty, Mercator (square)</option></select><button id="open">Open map</button><button id="addH" disabled title="Start from the terrain in a black and white heightmap">Add heightmap</button><button id="earth">Sample Earth</button><button id="view3d" disabled title="Look at this map wrapped around a globe">3D globe</button><button id="swap" disabled title="Use this if your land is black and your sea is white">Swap land/sea</button>
 <span class="gap"></span>
 <button id="tlBtn" aria-pressed="false" title="See this world from its formation to the end of its seas" disabled>Timeline</button>
-<button id="saveP" disabled>Save project</button><button id="loadP">Load project</button>
+<button id="worldsB" title="Keep named worlds in this browser and open them again">Saved worlds</button><button id="saveP" disabled>Save project</button><button id="loadP">Load project</button>
 <select id="exp" disabled aria-label="Export"><option value="">Export…</option><option value="bw">Black and white silhouette (PNG)</option><option value="height">Heightmap, 16-bit (PNG)</option><option value="climate">Climate map (PNG)</option><option value="biomes">Biome map (PNG)</option><option value="sat">Satellite picture (PNG)</option><option value="terrain">Terrain map (PNG)</option><option value="water">River map (PNG)</option><option value="travel">Travel map (PNG)</option><option value="mat">Material map (PNG)</option><option value="nat">Natural resource map (PNG)</option><option value="rain">Rain map (PNG)</option><option value="temp">Temperature map (PNG)</option><option value="report">Report (TXT)</option></select>
 <button id="solve" class="main" disabled>Build my world</button>
 <input type="file" id="fMap" accept="image/*" hidden><input type="file" id="fH" accept="image/*,.tif,.tiff" hidden><input type="file" id="fPro" accept=".json" hidden></header>
+<dialog id="worlds" aria-labelledby="worldsT"><h2 id="worldsT">Saved worlds</h2>
+<p class="mut">A saved world keeps its map, settings, seed, species and bookmarks, so its timeline plays the same again. It stays in this browser. To move it elsewhere, use Save project and Load project.</p>
+<form id="worldsForm"><input id="worldName" maxlength="60" required placeholder="Name of this world" aria-label="Name of this world"> <button id="worldSave" class="main">Save</button></form>
+<ul id="worldsList"></ul><form method="dialog"><button>Close</button></form></dialog>
 <aside id="left"><div id="mPane" hidden><h2 id="mTitle"></h2>
 <div class="kind" id="mLay" role="group" aria-label="Layer"></div>
 <p class="mut" id="mLayT"></p>
@@ -4748,11 +4859,12 @@ body.tl header>:not(b,.gap,#view3d,#tlBtn),body.tl :is(#paintPane,#wishPane,#sha
 <div id="start"><div class="rand"><b>Procedural world generator</b><p>Plates and their motion come first; mountains, climates and rivers follow from them. The same world number and settings always give the same world.</p><div><input id="gSeed" type="number" min="1" max="999999" placeholder="Any number" aria-label="World number (seed)"> <select id="rKind" aria-label="Kind of world"><option value="">Surprise me</option><option value="0">Continents</option><option value="1">One big continent</option><option value="2">Islands</option></select> <button id="rGo" class="main">Generate world</button></div><details><summary>More settings (empty means automatic)</summary><div id="gMore"></div></details><button id="gClose" hidden style="color:var(--ink)">Back to the map</button></div><h1>Or how do you want to build it?</h1><div class="pick"><button data-mode="paint" aria-pressed="true"><b>Start from climates</b>Paint the climates you want. The program finds mountains that cause them, or refuses.</button><button data-mode="fault" aria-pressed="false"><b>Start from faults</b>Draw tectonic faults. The program raises mountains and islands and shows the climates that follow.</button><button data-mode="wish" aria-pressed="false"><b>Start from nothing but climates</b>Sketch climates on an empty map. The program makes the land and finds the latitudes and mountains they need.</button><button data-mode="shape" aria-pressed="false"><b>Draw the land yourself</b>Shape coasts in black and white, on an empty map or on a picture, and save the silhouette.</button></div><p>Then start with an empty map of the whole planet:</p><div><button data-new="equirectangular" class="main">Equirectangular (2:1)</button> <button data-new="mercator" class="main">Mercator (square)</button></div><p>Or open a map with white land and black sea, or try the sample.</p><div><button id="open2" style="color:var(--ink)">Open map</button> <button id="earth2" style="color:var(--ink)">Use rough Earth</button></div></div>
 <div id="zoom" role="group" aria-label="Zoom" hidden><button id="zOut" title="Zoom out (-)" aria-label="Zoom out">−</button><button id="zFit" title="Show the whole map (0)">100%</button><button id="zIn" title="Zoom in (+)" aria-label="Zoom in">+</button></div>
 <div id="msg" role="alert" hidden></div><div id="busy" hidden><span></span></div></div>
-<div id="tlBar" role="group" aria-label="Timeline" hidden><button id="tlPlay">Play</button><input type="range" id="tlT" min="0" step="1" aria-label="Time in the history of this world"><output id="tlWhen" aria-live="polite"></output><button id="tlNow">Today</button><button id="tlExit">Back to my map</button></div>
+<div id="tlBar" role="group" aria-label="Timeline" hidden><button id="tlPlay">Play</button><span id="tlTrack"><input type="range" id="tlT" min="0" step="1" aria-label="Time in the history of this world"><span id="tlMarks"></span></span><output id="tlWhen" aria-live="polite"></output><button id="tlNow">Today</button><button id="tlMark" title="Name this moment so you can come back to it">Bookmark</button><button id="tlExit">Back to my map</button></div>
 <div id="strip"><div id="key" hidden></div></div><div id="info"></div></div>
 <aside id="right"><div id="tlPane" hidden><h2 id="tlStage"></h2><div id="tlSky"></div>
 <h2>Place</h2><div id="tlPlace"></div>
 <h2>Life</h2><div id="tlKind" hidden></div><div id="tlLife"></div>
+<h2>Bookmarks</h2><div id="tlMarkList"></div>
 <h2>Event log</h2><div id="tlLog"></div></div><div id="lTreeBox" hidden><h2>Family tree</h2><svg id="lTree" role="group" aria-label="Family tree"></svg><p class="mut" id="lInfo">Press “Run the history” to see it.</p></div><div id="pInfo" hidden></div><h2>Planet and map</h2>
 <label class="r"><span>Map shows</span><select id="preset"><option value="90,-90,equirectangular">Whole planet, 2:1 map</option><option value="85,-85,mercator">Whole planet, Mercator</option><option value="65,5,equirectangular">A continent, north</option><option value="-5,-65,equirectangular">A continent, south</option><option value="50,38,equirectangular">Large island, temperate</option><option value="20,8,equirectangular">Large island, tropical</option><option value="custom">Custom latitudes</option></select></label>
 <label class="mut"><input type="checkbox" id="globe" checked> Whole globe: the left and right edges join</label>
@@ -4990,7 +5102,7 @@ function info(){const el=$("#info");if(!mouse||!world){return}
  el.innerHTML=s}
 
 // loading
-function setMap(j){driftClear();specs=[];lSel=-1;mSeed=0;mSpot=null;stops=[];tUndo=[];tOn=-1;tAdding=false;$("#tAuto").checked=true;clearTimeout(gT);gT=0;W=j.w;H=j.h;land=dec(j.land);paint=new Uint8Array(W*H).fill(255);mount=new Uint16Array(W*H);zone=new Uint8Array(W*H);stale=false;built=null;traceDue=false;handed=false;full=false;base=null;himp=null;auto=natal=lasso=push=pic=null;fland=fs=null;synced=false;fCur=null;moveMode=mv=null;wet=null;wSel=-1;undo=[];result=null;world=null;imgs={};mark=null;view="paint";tect=null;faults=[];fUndo=[];fEdited=false;fSel=-1;pSel=-1;draft=null;seed=0;isEarth=false;rndNo=0;$("#info").textContent="";mouse=null;z=1;ox=NaN;genOpen=false;if(gen&&!j.gen){$("#warming").value=0;$("#tilt").value=23.4}gen=j.gen||null;showPlanet(j.planet);emptyReport();layout()}
+function setMap(j){driftClear();marks=[];wName="";specs=[];lSel=-1;mSeed=0;mSpot=null;stops=[];tUndo=[];tOn=-1;tAdding=false;$("#tAuto").checked=true;clearTimeout(gT);gT=0;W=j.w;H=j.h;land=dec(j.land);paint=new Uint8Array(W*H).fill(255);mount=new Uint16Array(W*H);zone=new Uint8Array(W*H);stale=false;built=null;traceDue=false;handed=false;full=false;base=null;himp=null;auto=natal=lasso=push=pic=null;fland=fs=null;synced=false;fCur=null;moveMode=mv=null;wet=null;wSel=-1;undo=[];result=null;world=null;imgs={};mark=null;view="paint";tect=null;faults=[];fUndo=[];fEdited=false;fSel=-1;pSel=-1;draft=null;seed=0;isEarth=false;rndNo=0;$("#info").textContent="";mouse=null;z=1;ox=NaN;genOpen=false;if(gen&&!j.gen){$("#warming").value=0;$("#tilt").value=23.4}gen=j.gen||null;showPlanet(j.planet);emptyReport();layout()}
 const grid=g=>Object.fromEntries(Object.entries(g).map(([k,v])=>[k,dec16(v)]));
 const keptCells=t=>t?{high:t.high,ridge:t.ridge,m0:enc16(t.m0)}:null;
 async function newWorld(){const t=base||{land,mount,tect,full},q={land:enc(t.land),terrain:t.mount.some(v=>v)?enc16(t.mount):null,full:t.full,kept:keptCells(t.tect),zones:zone.some(v=>v)?enc(zone):null,priority,wrap:$("#globe").checked};for(const k of["top","bottom","warming","tilt"]){if($("#"+k).value==="")throw Error("Fill in both latitudes.");q[k]=+$("#"+k).value}q.projection=$("#projection").value;
@@ -5162,7 +5274,7 @@ function lifeTree(){if(!life)return;const t=life.out.tree,now=+$("#lt").value,or
 
 // ---- timeline ----
 // While it is open, the map and its finished world are swapped for those of the chosen time, so that every view shows that time.
-let tl=null;
+let tl=null,marks=[],wName="";      // named moments of this world's history, and the name it is saved under
 const tlSave=()=>({W,H,land,paint,mount,zone,world,cellOf,result,imgs,wet,veil,wSel,view,mode,faults,stops,mark,auto});
 const tlPut=s=>({W,H,land,paint,mount,zone,world,cellOf,result,imgs,wet,veil,wSel,view,mode,faults,stops,mark,auto}=s);
 const nap=ms=>new Promise(ok=>setTimeout(ok,ms));
@@ -5171,7 +5283,7 @@ function make(tag,text,cls,onclick){const e=document.createElement(tag);if(text!
 function tlWhen(t){const d=t-tl.now,a=Math.abs(d),ago=a<.005?"today":`${a<1?Math.round(a*1000)+" million":a.toFixed(2)+" billion"} years ${d<0?"ago":"from now"}`;return`${t.toFixed(2)} billion years · ${ago}`}
 async function tlOpen(){if(tl||busy||!W)return;await follow(true);let made;
  await work("Writing the history of this world (this takes a while)",async()=>{driftHide();if(stale||!world)await newWorld();
-  const t=base||{land,mount,full},has=t.mount.some(v=>v);
+  const has=hasTerrain();
   made=await api("timeline",{land:enc(land),terrain:has?enc16(mount):null,full:has&&full,faults:faults.length&&fEdited?await driftFaults():null,species:specs,seed:rndNo||1})});
  if(!made)return;const steps=[];for(let i=0;i<=made.end*10;i++)steps.push(i/10);
  tl={...made,times:[...new Set([...steps,made.now,made.end])].sort((a,b)=>a-b),mine:tlSave(),seq:0,want:made.now,pick:null,at:null,play:false,m:null};
@@ -5192,7 +5304,7 @@ function tlApply(j,im){tl.m=j;const resized=W!==j.w||H!==j.h;W=j.w;H=j.h;land=de
  cellOf=new Uint32Array(W*H);for(let i=0;i<W*H;i++)cellOf[i]=cell(i);
  result={...j,g:grid(j.grid),final:dec16(j.final),status:new Uint8Array(j.gw*j.gh),land,matF:[],past:{faults:[],terrain:null}};result.biomes=j.barren?new Set:biomesIn(result.final);
  imgs=im;setWater();mark=tl.at;if(resized){layout();fitView()}
- tlTime(j.t);tlSide();setView(view);if(tl.at&&!tl.play)tlPlaceLoad()}
+ tlTime(j.t);tlSide();tlMarkUI();setView(view);if(tl.at&&!tl.play)tlPlaceLoad()}
 function tlSide(){const m=tl.m,a=m.atmosphere,gas=Object.entries(a.gases).sort((x,y)=>y[1]-x[1]).map(([k,v])=>`${k} ${Math.round(v*100)}%`).join(", ");
  $("#tlStage").textContent=m.stage[0].toUpperCase()+m.stage.slice(1);
  const last=tl.events.reduce((b,e,i)=>e.t<=m.t+1e-4?i:b,-1),ev=tl.events[last];
@@ -5236,6 +5348,19 @@ async function tlPlay(){const T=tl;if(!T)return;if(T.play){T.play=false;$("#tlPl
 $("#tlBtn").onclick=()=>tl?tlClose():tlOpen();$("#tlExit").onclick=tlClose;$("#tlPlay").onclick=tlPlay;
 $("#tlT").oninput=()=>{tl.play=false;$("#tlWhen").textContent=tlWhen(tl.times[+$("#tlT").value])};$("#tlT").onchange=()=>tlGo(tl.times[+$("#tlT").value]);
 $("#tlNow").onclick=()=>{tl.play=false;tlGo(tl.now)};
+// ---- bookmarks ----
+const tlJump=t=>{tl.play=false;tlGo(Math.min(t,tl.end))};
+function tlMarkUI(){const last=Math.max(1,tl.times.length-1);
+ $("#tlMarks").replaceChildren(...marks.map(q=>{const b=make("button",null,null,()=>tlJump(q.t)),n=tl.times.reduce((a,v,i)=>Math.abs(v-q.t)<Math.abs(tl.times[a]-q.t)?i:a,0);
+  b.title=q.name;b.setAttribute("aria-label","Go to bookmark "+q.name);b.style.left=`calc(8px + (100% - 16px) * ${n/last})`;return b}));
+ $("#tlMarkList").replaceChildren(...(marks.length?marks.map(q=>{const d=make("div");d.append(make("button",`${q.t.toFixed(2)} · ${q.name}`,"row",()=>tlJump(q.t)),
+  ...(q.note?[make("p",q.note,"mut")]:[]),make("button","Rename","link",()=>tlMarkEdit(q)),make("button","Delete","link",()=>{if(!confirm(`Delete the bookmark “${q.name}”?`))return;marks=marks.filter(m=>m!==q);dirty=true;tlMarkUI()}));return d})
+  :[make("p","Press Bookmark to name the moment you are looking at. Bookmarks are saved with the world.","mut")]))}
+// Without q, a new bookmark at the time shown.
+function tlMarkEdit(q){if(!q&&(!tl.m||marks.length>=100))return;
+ const name=prompt("Name of this bookmark",q?q.name:"Bookmark "+(marks.length+1))?.trim();if(!name)return;const note=prompt("Note (may be empty)",q?q.note:"");if(note===null)return;
+ if(!q)marks.push(q={t:tl.m.t});q.name=name.slice(0,60);q.note=note.slice(0,500);marks.sort((a,b)=>a.t-b.t);dirty=true;tlMarkUI()}
+$("#tlMark").onclick=()=>tlMarkEdit();
 
 // ---- faults ----
 const K={converge:["Pushing together","#ff5a55"],diverge:["Pulling apart","#ffb224"],transform:["Sliding past","#cf8bff"],connect:["Connecting fault","#63d3f5"]};
@@ -5763,15 +5888,31 @@ $("#exp").onchange=e=>{const v=e.target.value;e.target.value="";if(!v||!world||b
  else if(v==="travel")work("Finding the easiest ways between the places",async()=>{await getTravel();dl("travel map.png",travelPicture())});
  else if(v==="water")riverPicture().then(u=>dl("river map.png",u));
  else dl({climate:"climate map",biomes:"biome map",terrain:"terrain map",rain:"rain map",temp:"temperature map"}[v]+".png","data:image/png;base64,"+result.images[v])};
-$("#saveP").onclick=async()=>{await follow(true);const s={};for(const k of["top","bottom","projection","warming","tilt","preset","wMargin"])s[k]=$("#"+k).value;s.globe=$("#globe").checked;text("geomaker project.json",JSON.stringify({app:"koppen",w:W,h:H,land:enc(land),paint:enc(paint),terrain:enc16(mount),full,auto:auto?enc(auto):null,natal:natal?enc16(natal):null,fland:fland?enc(fland):null,fs:fs?{done:fs.done,sync:enc16(fs.sync)}:null,synced,traceDue,fEdited,zone:enc(zone),priority,handed,faults,stops,species:specs,gen,likely:$("#tAuto").checked,mSeed,picks:{mat:[...picks.mat.on],nat:[...picks.nat.on]},tect:tect?{...tect,m0:enc16(tect.m0)}:null,isEarth,rndNo,seed,mode,s}),"application/json");dirty=false};
-$("#loadP").onclick=()=>$("#fPro").click();
-$("#fPro").onchange=e=>{const f=e.target.files[0];e.target.value="";if(f&&sure())work("Loading project",async()=>{let p;try{p=JSON.parse(await f.text())}catch{}if(p?.app!=="koppen")throw Error("That is not a GeoMaker project.");
- setMap(await api("map",{land:p.land,w:p.w,h:p.h,gen:p.gen}));paint=dec(p.paint);faults=p.faults||[];if(p.zone)zone=dec(p.zone);specs=(Array.isArray(p.species)?p.species:[]).slice(0,12).map(readSpec);lSel=specs.length?0:-1;
+// The open world as text: what Save project downloads and what "Saved worlds" keeps. While the timeline is open, the map on screen is another time's.
+async function project(){await follow(true);const S=tl?tl.mine:{W,H,land,paint,mount,zone,mode,faults,stops,auto},s={};for(const k of["top","bottom","projection","warming","tilt","preset","wMargin"])s[k]=$("#"+k).value;s.globe=$("#globe").checked;
+ return JSON.stringify({app:"koppen",w:S.W,h:S.H,land:enc(S.land),paint:enc(S.paint),terrain:enc16(S.mount),full,auto:S.auto?enc(S.auto):null,natal:natal?enc16(natal):null,fland:fland?enc(fland):null,fs:fs?{done:fs.done,sync:enc16(fs.sync)}:null,synced,traceDue,fEdited,zone:enc(S.zone),priority,handed,faults:S.faults,stops:S.stops,species:specs,gen,likely:$("#tAuto").checked,mSeed,picks:{mat:[...picks.mat.on],nat:[...picks.nat.on]},tect:tect?{...tect,m0:enc16(tect.m0)}:null,isEarth,rndNo,seed,mode:S.mode,s,join:$("#fJoin").checked,name:wName,bookmarks:marks})}
+function openProject(read){if(!sure())return;if(tl)tlClose();work("Loading project",async()=>{let raw;try{raw=JSON.parse(await read())}catch{}
+ const p=await api("project",{project:raw??null});
+ setMap(await api("map",{land:p.land,w:p.w,h:p.h,gen:p.gen}));paint=dec(p.paint);faults=p.faults||[];if(p.zone)zone=dec(p.zone);$("#fJoin").checked=p.join!==false;specs=(Array.isArray(p.species)?p.species:[]).slice(0,12).map(readSpec);lSel=specs.length?0:-1;
  stops=(Array.isArray(p.stops)?p.stops:[]).filter(q=>q&&isFinite(q.x)&&isFinite(q.y)).slice(0,40).map(q=>({x:+q.x,y:+q.y,size:+q.size||.6,name:String(q.name||"").slice(0,60)}));$("#tAuto").checked=p.likely!==false;for(const v of["mat","nat"])if(Array.isArray(p.picks?.[v]))picks[v].on=new Set(p.picks[v].map(String));mSeed=Number.isInteger(p.mSeed)&&p.mSeed>=0&&p.mSeed<9999?p.mSeed:0;
  if(p.terrain){mount=decU16(p.terrain);full=!!p.full;tect=p.tect?{...p.tect,m0:decU16(p.tect.m0)}:null;fland=p.fland?dec(p.fland):null;auto=p.auto?dec(p.auto):null;natal=p.natal?decU16(p.natal):null;synced=!!p.synced;traceDue=!!p.traceDue;fEdited=!!p.fEdited;
   if(p.fs)fs={...inStep([]),done:p.fs.done,sync:decU16(p.fs.sync)};else if(!("fs"in p)&&fEdited&&faults.length)fs=inStep(faults)}
  else{mount=Uint16Array.from(dec(p.mount),v=>v*50);const k=(p.hTop||6000)/65535;if(p.hraw){new Uint16Array(dec(p.hraw).buffer).forEach((v,i)=>{if(land[i])mount[i]=Math.max(mount[i],Math.round(v*k))});full=true}else if(p.tect?.m0)tect={...p.tect,m0:Uint16Array.from(dec(p.tect.m0),v=>v*50)};fEdited=!!faults.length;traceDue=p.mode!=="fault"&&hasTerrain()}
- priority=p.priority||"climate";handed=!!p.handed;isEarth=!!p.isEarth;rndNo=Number.isInteger(p.rndNo)&&p.rndNo>0?p.rndNo:0;seed=p.seed||0;mode=p.mode||"paint";for(const k in p.s)if($("#"+k)&&k!=="globe")$("#"+k).value=p.s[k];$("#globe").checked=p.s.globe??(+p.s.top>=75&&+p.s.bottom<=-75);dirty=false;await newWorld()})};
+ priority=p.priority||"climate";handed=!!p.handed;isEarth=!!p.isEarth;rndNo=Number.isInteger(p.rndNo)&&p.rndNo>0?p.rndNo:0;seed=p.seed||0;mode=p.mode||"paint";for(const k in p.s)if($("#"+k)&&k!=="globe")$("#"+k).value=p.s[k];$("#globe").checked=p.s.globe??(+p.s.top>=75&&+p.s.bottom<=-75);dirty=false;await newWorld();marks=p.bookmarks;wName=p.name;if(marks.length)say(`This world has ${marks.length} ${marks.length===1?"bookmark":"bookmarks"}. Press Timeline to see ${marks.length===1?"it":"them"}.`)})}
+$("#saveP").onclick=async()=>{text((wName.replace(/[^\\w -]+/g,"").trim()||"geomaker")+" project.json",await project(),"application/json");dirty=false};
+$("#loadP").onclick=()=>$("#fPro").click();
+$("#fPro").onchange=e=>{const f=e.target.files[0];e.target.value="";if(!f)return;if(f.size>1e8){say("That file is too big to be a GeoMaker project.");return}openProject(()=>f.text())};
+// The browser's own store (IndexedDB), one record per name.
+const store=(how,job)=>new Promise((ok,no)=>{const o=indexedDB.open("geomaker",1);o.onupgradeneeded=()=>o.result.createObjectStore("worlds",{keyPath:"name"});o.onerror=()=>no(o.error);
+ o.onsuccess=()=>{const db=o.result,t=db.transaction("worlds",how),r=job(t.objectStore("worlds"));t.oncomplete=()=>{db.close();ok(r.result)};t.onabort=()=>{db.close();no(t.error)}}});
+const storeFailed=e=>{$("#worlds").close();say(`The browser could not use its store for saved worlds (${e?.message||"unknown reason"}). Use Save project to keep a file instead.`,12000)};
+async function worldsUI(){const all=await store("readonly",q=>q.getAll());
+ $("#worldsList").replaceChildren(...(all.length?all.sort((a,b)=>b.saved-a.saved).map(q=>{const li=make("li"),name=make("span",q.name);name.title="Saved "+new Date(q.saved).toLocaleString();
+  li.append(name,make("button","Open",null,()=>{$("#worlds").close();openProject(()=>q.json)}),make("button","Delete",null,async()=>{if(!confirm(`Delete the saved world “${q.name}”?`))return;try{await store("readwrite",t=>t.delete(q.name));await worldsUI()}catch(e){storeFailed(e)}}));return li}):[make("li","Nothing saved yet.","mut")]))}
+$("#worldsB").onclick=async()=>{if(busy)return;$("#worldName").value=wName;$("#worldName").disabled=$("#worldSave").disabled=!W;$("#worlds").showModal();try{await worldsUI()}catch(e){storeFailed(e)}};
+$("#worldsForm").onsubmit=async e=>{e.preventDefault();const name=$("#worldName").value.trim();if(!name||!W||busy)return;
+ try{if(name!==wName&&await store("readonly",q=>q.count(name))&&!confirm(`Replace the saved world “${name}”?`))return;
+  wName=name;const json=await project();await store("readwrite",q=>q.put({name,saved:Date.now(),json}));dirty=false;await worldsUI()}catch(x){storeFailed(x)}};
 addEventListener("beforeunload",e=>{if(dirty)e.preventDefault()});
 setTool("paint");
 </script></body></html>
@@ -5789,7 +5930,7 @@ BAD_REQUEST = "The program could not read that request. Reload the page and try 
 
 def answer(app, path, body):
     """One request from the page: (HTTP status, reply). The local server and the web version both use it."""
-    job = {"/api/map": app.load, "/api/world": app.make_world, "/api/why": app.why, "/api/solve": app.solve, "/api/height": app.height, "/api/wish": app.wish, "/api/satellite": app.satellite, "/api/routes": app.routes, "/api/journey": app.journey, "/api/materials": app.materials, "/api/nature": app.nature, "/api/trace": app.trace, "/api/ground": app.ground, "/api/export": app.export,
+    job = {"/api/map": app.load, "/api/project": app.project, "/api/world": app.make_world, "/api/why": app.why, "/api/solve": app.solve, "/api/height": app.height, "/api/wish": app.wish, "/api/satellite": app.satellite, "/api/routes": app.routes, "/api/journey": app.journey, "/api/materials": app.materials, "/api/nature": app.nature, "/api/trace": app.trace, "/api/ground": app.ground, "/api/export": app.export,
                "/api/suggest": app.suggest, "/api/connect": app.connect, "/api/tectonics": app.tectonics, "/api/drift": app.drift,
                "/api/drift/climate": app.drift_climate, "/api/species": app.species,
                "/api/timeline": app.timeline, "/api/timeline/moment": app.moment, "/api/timeline/place": app.place}.get(path)
