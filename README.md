@@ -460,6 +460,17 @@ The **Species** tab above the map lets you invent living things and watch what h
 
 It is a simple worldbuilding model (see `species.py`), not an ecological one.
 
+## Timeline
+
+The **Timeline** button shows the world you have open at any time, from the molten ball it starts as to the day its seas are gone. Your map is "today".
+
+- Drag the slider, or press **Play**. Every view (natural and final climate, biomes, satellite, terrain, rivers, travel, materials, resources, rain, temperature) and the **3D globe** show the planet as it was then.
+- **Click the map** for the height, climate and residents of a place, and for how its ground came to be.
+- **Click a species** for its traits, range, yearly journey and family tree. Species you made in the Species tab are included.
+- The **event log** lists ice ages, eruptions, impacts and extinctions. Click one to jump to it.
+
+Writing the history takes about 20 seconds (about 40 in the web version) and is done once per map. Each moment is then worked out when you look at it (a second or two, up to 10 in the web version), and the last few are kept. **Back to my map** returns to your work unchanged. Times other than today come from a coarser, 2 degree model, so their coasts are less detailed than your map, and the past and future are a plausible story, not a prediction.
+
 ## Planet settings
 
 - **Warming** makes the whole planet hotter or colder than Earth.
