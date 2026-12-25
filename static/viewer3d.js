@@ -15,14 +15,18 @@
     "https://unpkg.com/three@0.169.0/build/three.module.js",
   ];
 
+  const RELIEF_MIN = 0;
+  const RELIEF_SLIDER_MAX = 1.5;
+  const RELIEF_MAX = 10;
+
   const DEFAULTS = {
     theta: 0.4,
     phi: Math.PI * 0.42,
     altitude: 1.85,
-    minAltitude: 0.14,
-    maxAltitude: 4.5,
+    minAltitude: 0.04,
+    maxAltitude: 18.0,
     tilt: 0.0,
-    maxTilt: 1.18,
+    maxTilt: 1.42,
     heading: 0.0,
     relief: 0.09,
     sunAngle: 45,
@@ -37,6 +41,26 @@
 
   function clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
+  }
+
+  function sanitizeRelief(val) {
+    const num = typeof val === "number" ? val : parseFloat(val);
+    if (!Number.isFinite(num)) return null;
+    return clamp(num, RELIEF_MIN, RELIEF_MAX);
+  }
+
+  function getReliefMetrics(relief, hasHeight) {
+    const active =
+      hasHeight && Number.isFinite(relief)
+        ? clamp(relief, RELIEF_MIN, RELIEF_MAX)
+        : 0;
+    const bias = -Math.min(active * 0.35, 0.45);
+    const peakRadius = 1.0 + active + bias;
+    return {
+      active: active,
+      bias: bias,
+      peakRadius: peakRadius,
+    };
   }
 
   function injectStyles() {
@@ -250,6 +274,45 @@
   font-variant-numeric: tabular-nums;
   color: #dce0ea;
   font-size: 11px;
+}
+
+.gv3d-number {
+  width: 54px;
+  padding: 3px 5px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #171b24;
+  color: #dce0ea;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+  -moz-appearance: textfield;
+  transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.gv3d-number::-webkit-inner-spin-button,
+.gv3d-number::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.gv3d-number:hover:not(:disabled),
+.gv3d-number:focus:not(:disabled) {
+  border-color: #e5484d;
+  background: #1d222e;
+}
+
+.gv3d-number:focus:not(:disabled) {
+  box-shadow: 0 0 0 1px rgba(229, 72, 77, 0.45);
+}
+
+.gv3d-number:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 .gv3d-slider {
@@ -518,7 +581,7 @@
       const v = rand();
       const theta = u * Math.PI * 2;
       const phi = Math.acos(2 * v - 1);
-      const r = 24 + rand() * 14;
+      const r = 70 + rand() * 50;
 
       positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
       positions[i * 3 + 1] = r * Math.cos(phi);
@@ -548,7 +611,7 @@
     geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
 
     const mat = new THREE.PointsMaterial({
-      size: 0.14,
+      size: 0.38,
       vertexColors: true,
       transparent: true,
       opacity: 0.9,
@@ -767,12 +830,12 @@
       '<div class="gv3d-toolbar">',
       '  <label class="gv3d-control" title="Terrain relief exaggeration">',
       '    <span class="gv3d-control-label">Relief</span>',
-      '    <input type="range" class="gv3d-slider" data-control="relief" min="0" max="0.30" step="0.005" value="' +
+      '    <input type="range" class="gv3d-slider" data-control="relief" min="0" max="1.50" step="0.01" value="' +
         DEFAULTS.relief +
         '">',
-      '    <span class="gv3d-control-value" data-value="relief">' +
+      '    <input type="number" class="gv3d-number" data-value="relief" min="0" max="10" step="0.01" value="' +
         DEFAULTS.relief.toFixed(2) +
-        "</span>",
+        '" aria-label="Terrain relief value" title="Type a relief value (0 to 10)">',
       "  </label>",
       '  <label class="gv3d-control" title="Sun azimuth angle">',
       '    <span class="gv3d-control-label">Sun</span>',
@@ -863,13 +926,17 @@
 
   function updateRelief(s) {
     if (!s || !s.globeMat) return;
-    const activeRelief = s.hasHeight ? s.relief : 0;
-    s.globeMat.displacementScale = activeRelief;
-    s.globeMat.displacementBias = -activeRelief * 0.35;
-    s.globeMat.bumpScale = activeRelief * 0.32;
+    const m = getReliefMetrics(s.relief, s.hasHeight);
+    s.globeMat.displacementScale = m.active;
+    s.globeMat.displacementBias = m.bias;
+    s.globeMat.bumpScale = Math.min(m.active * 0.32, 0.6);
+    if (s.atmo && s.atmo.group) {
+      const atmoScale = Math.max(1.0, (m.peakRadius + 0.03) / 1.068);
+      s.atmo.group.scale.set(atmoScale, atmoScale, atmoScale);
+    }
     if (s.grid && s.grid.group) {
-      const scale = 1.006 + activeRelief * 0.72;
-      s.grid.group.scale.set(scale, scale, scale);
+      const gridScale = Math.max(1.006, m.peakRadius + 0.012);
+      s.grid.group.scale.set(gridScale, gridScale, gridScale);
     }
   }
 
@@ -917,8 +984,8 @@
       .addScaledVector(fwd, -s.altitude * sinT);
 
     // Prevent camera from clipping inside displaced terrain
-    const activeRelief = s.hasHeight ? s.relief : 0;
-    const minSurfaceR = 1.03 + activeRelief * 0.85;
+    const m = getReliefMetrics(s.relief, s.hasHeight);
+    const minSurfaceR = m.peakRadius + 0.02;
     if (camPos.length() < minSurfaceR) {
       camPos.normalize().multiplyScalar(minSurfaceR);
     }
@@ -1015,7 +1082,7 @@
     stage.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(42, w / h, 0.005, 80);
+    const camera = new THREE.PerspectiveCamera(42, w / h, 0.002, 260);
 
     const stars = buildStarfield(THREE);
     scene.add(stars.points);
@@ -1142,7 +1209,7 @@
           s.velPhi = 0;
         } else {
           // Orbit drag scaled by altitude for crisp close-up control
-          const altScale = clamp(s.altitude / DEFAULTS.altitude, 0.09, 2.2);
+          const altScale = clamp(s.altitude / DEFAULTS.altitude, 0.02, 2.5);
           const speed = 0.0052 * altScale;
           const cosH = Math.cos(s.heading);
           const sinH = Math.sin(s.heading);
@@ -1310,6 +1377,12 @@
         ? "Terrain relief exaggeration"
         : "No heightmap provided";
     }
+    if (s.dom.reliefVal) {
+      s.dom.reliefVal.disabled = !s.hasHeight;
+      s.dom.reliefVal.title = s.hasHeight
+        ? "Type a relief value (0 to 10)"
+        : "No heightmap provided";
+    }
     updateRelief(s);
   }
 
@@ -1336,14 +1409,41 @@
       });
     });
 
-    function onReliefInput() {
-      s.relief = parseFloat(dom.reliefSlider.value);
-      dom.reliefVal.textContent = s.relief.toFixed(2);
+    function onReliefSliderInput() {
+      const next = sanitizeRelief(dom.reliefSlider.value);
+      if (next === null) return;
+      s.relief = next;
+      dom.reliefVal.value = s.relief.toFixed(2);
       updateRelief(s);
     }
-    dom.reliefSlider.addEventListener("input", onReliefInput);
+    dom.reliefSlider.addEventListener("input", onReliefSliderInput);
     s.cleanups.push(function () {
-      dom.reliefSlider.removeEventListener("input", onReliefInput);
+      dom.reliefSlider.removeEventListener("input", onReliefSliderInput);
+    });
+
+    function onReliefNumberInput() {
+      const next = sanitizeRelief(dom.reliefVal.value);
+      if (next === null) return;
+      s.relief = next;
+      dom.reliefSlider.value = String(clamp(s.relief, RELIEF_MIN, RELIEF_SLIDER_MAX));
+      updateRelief(s);
+    }
+    function onReliefNumberCommit() {
+      const next = sanitizeRelief(dom.reliefVal.value);
+      if (next !== null) {
+        s.relief = next;
+        updateRelief(s);
+      }
+      dom.reliefVal.value = s.relief.toFixed(2);
+      dom.reliefSlider.value = String(clamp(s.relief, RELIEF_MIN, RELIEF_SLIDER_MAX));
+    }
+    dom.reliefVal.addEventListener("input", onReliefNumberInput);
+    dom.reliefVal.addEventListener("change", onReliefNumberCommit);
+    dom.reliefVal.addEventListener("blur", onReliefNumberCommit);
+    s.cleanups.push(function () {
+      dom.reliefVal.removeEventListener("input", onReliefNumberInput);
+      dom.reliefVal.removeEventListener("change", onReliefNumberCommit);
+      dom.reliefVal.removeEventListener("blur", onReliefNumberCommit);
     });
 
     function onSunInput() {

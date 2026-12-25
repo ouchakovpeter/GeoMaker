@@ -67,6 +67,20 @@ def test_viewer3d_exports_and_features():
     ):
         assert label in src, f"Missing toolbar control or shortcut: {label}"
 
+    # Widened zoom/tilt bounds and editable relief controls
+    for token in (
+        "minAltitude: 0.04",
+        "maxAltitude: 18.0",
+        "maxTilt: 1.42",
+        'max="1.50"',
+        'step="0.01"',
+        'type="number"',
+        'data-value="relief"',
+        'max="10"',
+        "Number.isFinite",
+    ):
+        assert token in src, f"Missing widened limit or editable relief token: {token}"
+
     # Resource cleanup
     for cleanup in ("dispose()", "cancelAnimationFrame", "removeEventListener"):
         assert cleanup in src, f"Missing cleanup call: {cleanup}"
