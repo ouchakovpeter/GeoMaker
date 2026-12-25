@@ -65,3 +65,47 @@ def test_flood():
     assert pl.flood(height, 100)[1] < share < pl.flood(height, -200)[1] == 1
     with pytest.raises(ValueError):
         pl.flood([1., 2.])
+
+
+def test_default_world_is_earth():
+    w, p = pl.world(), pl.planet()
+    assert all(w[k] == p[k] for k in p if k != "because")
+    assert w["warnings"] == [] and w["liquid_present"] and w["seas"][0] == "Ocean"
+    assert w["colours"]["vegetation"] == (66, 128, 62) and w["biomes"][0] == "Tropical rainforest"
+
+
+@pytest.mark.parametrize("name", list(pl.PRESETS))
+def test_presets_make_sense(name):
+    w = pl.world(name)
+    json.dumps(w, allow_nan=False)
+    assert w["warnings"] == []
+    assert w["liquid_present"] == (w["liquid"] != "none")
+    assert len(w["biomes"]) == 13 and w["weather"]
+    assert all(len(c) == 3 and w["because"][k] for k, c in w["colours"].items())
+    assert bool(w["creatures"]) == (w["life"] != "none")
+    assert all(c["needs"] and c["because"] for c in w["creatures"])
+
+
+def test_impossible_worlds_are_built_and_explained():
+    w = pl.world(liquid="lava", life="carbon")
+    assert w["liquid"] == "lava" and not w["liquid_present"] and len(w["warnings"]) >= 2
+    assert any("Too cold" in x["problem"] for x in pl.world("Titan-like", liquid="water")["warnings"])
+    assert pl.world("Earth", distance=3)["seas"][0] == "Pack ice"
+    for bad in ({"liquid": "beer"}, {"life": []}, {"atmosphere": "x"}, {"preset": "Mars"}, {"radus": 1}):
+        with pytest.raises(ValueError):
+            pl.world(**bad)
+
+
+def test_following_the_suggested_fixes_always_works():
+    for liquid in pl.LIQUIDS:
+        for life in pl.LIVES:
+            for atmosphere in pl.ATMOSPHERES:
+                for extra in ({}, {"radius": .3, "density": .5}, {"pressure": 0}, {"pressure": 100},
+                              {"distance": 50}, {"distance": .05}, {"brightness": .001}, {"brightness": 1000}):
+                    chosen = dict(extra, liquid=liquid, life=life, atmosphere=atmosphere)
+                    for _ in range(8):
+                        found = pl.world(**chosen)["warnings"]
+                        if not found:
+                            break
+                        chosen.update(found[0]["change"])
+                    assert not found, (liquid, life, atmosphere, chosen, found)
