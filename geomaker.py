@@ -5363,6 +5363,41 @@ setTool("paint");
 """
 
 
+def page():
+    """The whole user interface, as the browser gets it."""
+    info = json.dumps([{"code": c[0], "name": c[1], "rgb": c[2], "need": c[3]} for c in CLASSES])
+    return PAGE.replace("/*PLANET*/", json.dumps({"inputs": PLANET_INPUTS, "preset": list(PRESETS), "liquid": list(LIQUIDS), "life": list(LIVES), "atmosphere": list(ATMOSPHERES)})).replace("/*CLASSES*/", info).replace("/*KINDS*/", json.dumps(WORLD_KINDS)).replace("/*BIOMEOF*/", json.dumps(BIOME_OF.tolist())).replace("/*BIOMES*/", json.dumps([[b[0], b[1]] for b in BIOMES]))
+
+
+BAD_REQUEST = "The program could not read that request. Reload the page and try again."
+
+
+def answer(app, path, body):
+    """One request from the page: (HTTP status, reply). The local server and the web version both use it."""
+    job = {"/api/map": app.load, "/api/world": app.make_world, "/api/why": app.why, "/api/solve": app.solve, "/api/height": app.height, "/api/wish": app.wish, "/api/satellite": app.satellite, "/api/routes": app.routes, "/api/journey": app.journey, "/api/materials": app.materials, "/api/nature": app.nature, "/api/trace": app.trace, "/api/ground": app.ground, "/api/export": app.export,
+               "/api/suggest": app.suggest, "/api/connect": app.connect, "/api/tectonics": app.tectonics, "/api/drift": app.drift,
+               "/api/drift/climate": app.drift_climate}.get(path)
+    if job is None:
+        return 404, {}
+    try:
+        try:
+            q = json.loads(body)
+        except ValueError:
+            raise ValueError(BAD_REQUEST) from None
+        if not isinstance(q, dict):
+            raise ValueError(BAD_REQUEST)
+        with app.lock:
+            return 200, job(q)
+    except ValueError as e:
+        return 400, {"error": str(e)}
+    except (KeyError, TypeError):
+        traceback.print_exc()
+        return 400, {"error": BAD_REQUEST}
+    except Exception as e:
+        traceback.print_exc()
+        return 500, {"error": f"Something went wrong: {e}"}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -5382,8 +5417,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local():
             return self.reply(b"{}", code=403)
         if self.path == "/":
-            info = json.dumps([{"code": c[0], "name": c[1], "rgb": c[2], "need": c[3]} for c in CLASSES])
-            return self.reply(PAGE.replace("/*PLANET*/", json.dumps({"inputs": PLANET_INPUTS, "preset": list(PRESETS), "liquid": list(LIQUIDS), "life": list(LIVES), "atmosphere": list(ATMOSPHERES)})).replace("/*CLASSES*/", info).replace("/*KINDS*/", json.dumps(WORLD_KINDS)).replace("/*BIOMEOF*/", json.dumps(BIOME_OF.tolist())).replace("/*BIOMES*/", json.dumps([[b[0], b[1]] for b in BIOMES])).encode(), "text/html; charset=utf-8")
+            return self.reply(page().encode(), "text/html; charset=utf-8")
         if self.path.startswith("/static/"):
             # Only plain file names directly inside static/, so nothing else on this computer can be asked for.
             name = self.path[len("/static/"):].split("?")[0]
@@ -5400,32 +5434,15 @@ class Handler(BaseHTTPRequestHandler):
         # The custom header keeps other web pages from talking to this program.
         if not self.local() or self.headers.get("X-Koppen") != "1":
             return self.reply(b"{}", code=403)
-        job = {"/api/map": APP.load, "/api/world": APP.make_world, "/api/why": APP.why, "/api/solve": APP.solve, "/api/height": APP.height, "/api/wish": APP.wish, "/api/satellite": APP.satellite, "/api/routes": APP.routes, "/api/journey": APP.journey, "/api/materials": APP.materials, "/api/nature": APP.nature, "/api/trace": APP.trace, "/api/ground": APP.ground, "/api/export": APP.export,
-               "/api/suggest": APP.suggest, "/api/connect": APP.connect, "/api/tectonics": APP.tectonics, "/api/drift": APP.drift,
-               "/api/drift/climate": APP.drift_climate}.get(self.path)
-        if job is None:
-            return self.reply(b"{}", code=404)
-        bad = "The program could not read that request. Reload the page and try again."
         try:
             try:
-                q = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                length = int(self.headers.get("Content-Length", 0))
             except ValueError:
-                raise ValueError(bad) from None
-            if not isinstance(q, dict):
-                raise ValueError(bad)
-            with APP.lock:
-                out = job(q)
-            self.reply(json.dumps(out).encode())
-        except ValueError as e:
-            self.reply(json.dumps({"error": str(e)}).encode(), code=400)
-        except (KeyError, TypeError):
-            traceback.print_exc()
-            self.reply(json.dumps({"error": bad}).encode(), code=400)
+                length = 0                 # no readable length: answered like any other bad request
+            code, out = answer(APP, self.path, self.rfile.read(length))
+            self.reply(json.dumps(out).encode(), code=code)
         except (BrokenPipeError, ConnectionError):
             pass
-        except Exception as e:
-            traceback.print_exc()
-            self.reply(json.dumps({"error": f"Something went wrong: {e}"}).encode(), code=500)
 
 
 def main():
