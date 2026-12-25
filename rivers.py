@@ -17,9 +17,11 @@ Grids are [row, column] with row 0 in the north. `water_map` returns
 """
 import heapq
 import math
+from functools import lru_cache
 
 import numpy as np
 from PIL import Image
+import kernels
 
 KINDS = {1: "Swamp", 2: "Bog", 3: "Marsh or floodplain", 4: "Mangrove coast", 5: "Lake", 6: "Salt lake"}
 SHARES = (.5, .9, 1.4, 2.2, 3.3, 4.8, 7, 10, 14, 19)     # % of land cells with a river, for each level of detail
@@ -58,6 +60,15 @@ def neighbours(h, w, wrap):
     return out
 
 
+@lru_cache(maxsize=2)
+def neighbour_lists(h, w, wrap):
+    """The table of `neighbours` and the same as lists, which the Python loops below read. Kept: every map of one
+    size uses the same, and making the lists takes longer than using them."""
+    table = neighbours(h, w, wrap)
+    table.flags.writeable = False
+    return table, table.tolist()
+
+
 def open_water(land, wrap):
     """Water that belongs to an ocean: the largest body and any that reaches the map edge or is nearly as large.
     What is left are inland seas and lakes."""
@@ -72,7 +83,7 @@ def open_water(land, wrap):
     return keep[lab].ravel()
 
 
-def flood(e, land, near, sinks=(), jitter=None):
+def flood(e, land, near, sinks=(), jitter=None, rows=None):
     """Raise hollows to the level where they spill. Every land cell then has a way down to the sea."""
     open_sea = np.append(~land, True)
     seeds = np.flatnonzero(land & open_sea[near].any(1))
@@ -84,11 +95,16 @@ def flood(e, land, near, sinks=(), jitter=None):
     if not heap and land.any():                     # land everywhere: drain to the lowest point
         i = int(np.where(land, e, np.inf).argmin())
         heap.append((level[i], i))
+    if kernels.call:
+        level = np.array(e, float, order="C")
+        kernels.call("flood", level, ~land, np.array([i for _, i in heap], np.int32), near.astype(np.int32),
+                     np.full(len(e), 1e-3) if jitter is None else np.ascontiguousarray(jitter, float), len(e), len(heap))
+        return level
     for _, i in heap:
         done[i] = True
     heapq.heapify(heap)
     rise = (np.full(len(e), 1e-3) if jitter is None else jitter).tolist()
-    rows = near.tolist()
+    rows = near.tolist() if rows is None else rows
     push, pop = heapq.heappush, heapq.heappop
     while heap:
         z, i = pop(heap)
@@ -114,10 +130,10 @@ def downhill(level, land, near, dist, rng, sinks=()):
     return to
 
 
-def hollows(level, e, land, near):
+def hollows(level, e, land, near, rows=None):
     """Groups of connected flooded cells."""
     wet = (level - e > .5) & land
-    flags, rows, out = wet.tolist(), near.tolist(), []
+    flags, rows, out = wet.tolist(), near.tolist() if rows is None else rows, []
     for s in np.flatnonzero(wet).tolist():
         if flags[s]:
             flags[s] = False
@@ -157,13 +173,13 @@ def water_map(elev, land, P, T, dx, dy, wrap=False, plain=None, seed=4, size=840
     own = (np.where(ice, 0, runoff(rain, warm)).ravel() * area * 1000 / YEAR) * ground.ravel()     # m3/s
     lack = np.maximum(limit - rain, 0).ravel()          # mm a year that open water loses
     rng = np.random.default_rng(seed)
-    near = neighbours(h, w, wrap)
+    near, rows_ = neighbour_lists(h, w, wrap)
     dist = np.stack([np.repeat(np.hypot(a * km_y, b * km_x), w) for a, b in STEPS], 1)
     flat_e, on = np.maximum(e.ravel(), 1.), ground.ravel()
     jitter = rng.uniform(.2e-3, 3e-3, h * w)
     if plain is not None:
         under = np.maximum(resize(np.where(land, plain, 0), h, w).ravel() / np.maximum(share.ravel(), .05), 1.)
-        flat_e = np.maximum(e.ravel(), 0) + flood(under, on, near, jitter=jitter)
+        flat_e = np.maximum(e.ravel(), 0) + flood(under, on, near, jitter=jitter, rows=rows_)
 
     def gather(to, level):
         order = np.argsort(-np.where(on, level, -1e9), kind="stable")[:on.sum()]
@@ -177,11 +193,11 @@ def water_map(elev, land, P, T, dx, dy, wrap=False, plain=None, seed=4, size=840
                 size[j] += size[i]
         return np.array(q), np.array(size), order
 
-    level = flood(flat_e, on, near, jitter=jitter)
+    level = flood(flat_e, on, near, jitter=jitter, rows=rows_)
     to = downhill(level, on, near, dist, rng)
     q, basin, order = gather(to, level)
     sinks, lakes, salty = [], [], []
-    for g in hollows(level, flat_e, on, near):
+    for g in hollows(level, flat_e, on, near, rows_):
         depth = level[g] - flat_e[g]
         if depth.max() < lake_depth:
             continue
@@ -197,7 +213,7 @@ def water_map(elev, land, P, T, dx, dy, wrap=False, plain=None, seed=4, size=840
             deep = g[np.argsort(-depth)]
             lakes.append(deep[(np.sort(depth)[::-1] > .6 * depth.max()) & (np.cumsum(area[deep]) < 9e4)])
     if sinks:                                            # let the closed basins keep their water
-        level = flood(flat_e, on, near, sinks, jitter)
+        level = flood(flat_e, on, near, sinks, jitter, rows_)
         to = downhill(level, on, near, dist, rng, sinks)
         q, basin, order = gather(to, level)
     kinds = np.zeros(h * w, np.uint8)
@@ -262,7 +278,7 @@ def water_map(elev, land, P, T, dx, dy, wrap=False, plain=None, seed=4, size=840
             D.append(D[-1])
             end = "river"
         elif s not in sinks:                             # carry on to the shore
-            for k, j in enumerate(near[s].tolist()):
+            for k, j in enumerate(rows_[s]):
                 if j < 0 or not on[j]:
                     X.append(X[-1] + STEPS[k][1] * .6)
                     Y.append(Y[-1] + STEPS[k][0] * .6)

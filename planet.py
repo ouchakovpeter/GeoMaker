@@ -17,17 +17,32 @@ import math
 
 import numpy as np
 
-# name: (Earth's value, lowest, highest)
+# name: (Earth's value, lowest, highest). The ends are only there to keep the arithmetic finite, not to be realistic.
 INPUTS = {
-    "radius": (1., .3, 2.5),             # Earth radii
-    "density": (1., .5, 1.6),            # Earth = 1 (5.5 g/cm3)
-    "water_level": (0., -11000., 11000.),  # metres above or below the heightmap's zero
-    "rotation_hours": (24., 4., 10000.),
-    "tilt": (23.4, 0., 90.),             # degrees
-    "brightness": (1., .001, 1000.),     # of the star, Sun = 1
-    "distance": (1., .05, 50.),          # from the star, Earth's = 1
-    "pressure": (1., 0., 100.),          # air at the ground, Earth = 1
+    "radius": (1., .001, 1000.),         # Earth radii
+    "density": (1., .001, 1000.),        # Earth = 1 (5.5 g/cm3)
+    "water_level": (0., -1e6, 1e6),      # metres above or below the heightmap's zero
+    "rotation_hours": (24., .01, 1e9),
+    "tilt": (23.4, 0., 180.),            # degrees; over 90 it spins backwards
+    "brightness": (1., 1e-9, 1e9),       # of the star, Sun = 1
+    "distance": (1., 1e-4, 1e6),         # from the star, Earth's = 1
+    "pressure": (1., 0., 1e6),           # air at the ground, Earth = 1
+    "star_mass": (1., 1e-4, 1e5),        # Sun = 1; left out, it follows from the brightness
 }
+
+
+# Main-sequence stars: (heaviest mass, factor, power) in brightness = factor x mass ^ power, all Sun = 1.
+_STARS = ((.43, .23, 2.3), (2., 1., 4.), (55., 1.4, 3.5), (math.inf, 32000., 1.))
+
+
+def luminosity(mass):
+    factor, power = next((f, p) for top, f, p in _STARS if mass <= top)
+    return factor * mass ** power
+
+
+def star_mass(brightness):
+    """The mass of the star that shines this brightly."""
+    return next(m for top, f, p in _STARS for m in [(brightness / f) ** (1 / p)] if m <= top)
 
 
 def clamp(name, value):
@@ -44,6 +59,19 @@ def clamp(name, value):
     return min(max(value, low), high)
 
 
+def star_tint(colour, mass):
+    """`colour` as it looks under a star of `mass` instead of under the Sun: hotter stars are bluer, cooler ones redder."""
+    def light(m):
+        kelvin = 5772 * (luminosity(m) / m ** 1.6) ** .25          # radius of a star grows about as mass ^ .8
+        kelvin = min(max(kelvin, 2000.), 30000.)
+        # Planck's law at red, green and blue, compared with green
+        c = [(w ** -5) / math.expm1(min(1.4388e7 / (w * kelvin), 500)) for w in (610., 550., 465.)]
+        return [v / c[1] for v in c]
+
+    # The eye gets used to most of the difference, hence the square root.
+    return tuple(int(min(max(round(v * math.sqrt(a / b)), 0), 255)) for v, a, b in zip(colour, light(mass), light(1.)))
+
+
 def _erosion(g, air, wet):
     return math.sqrt(g) * ((1. if wet else .15) * (.5 + .5 * min(math.sqrt(air), 3.)) if air else .02)
 
@@ -56,6 +84,10 @@ def planet(*, greenhouse=1., **given):
     if unknown:
         raise ValueError(f"unknown planet setting: {', '.join(sorted(unknown))}")
     p = {name: clamp(name, given.get(name)) for name in INPUTS}
+    if given.get("star_mass") is None:
+        p["star_mass"] = clamp("star_mass", star_mass(p["brightness"]))
+    elif given.get("brightness") is None:
+        p["brightness"] = clamp("brightness", luminosity(p["star_mass"]))
     R, rho, why = p["radius"], p["density"], {}
 
     g = R * rho
@@ -81,7 +113,7 @@ def planet(*, greenhouse=1., **given):
     mountain = min(9000 / g, 25000.)
     why["max_mountain_m"] = f"Rock can only hold up its own weight, so at {g:.2f} g peaks stop near {mountain:,.0f} m."
 
-    boils = 1 / max(1 / 373.15 - math.log(max(air, 1e-9)) / 4890, 1e-9) - 273.15
+    boils = 1 / max(1 / 373.15 - math.log(max(air, 1e-9)) / 4890, 1e-4) - 273.15
     wet = air >= .006 and -10 <= temp < boils
     erosion = _erosion(g, air, wet)
     why["erosion"] = (f"Rain and rivers wear the land, running faster or slower with {g:.2f} g." if wet else
@@ -91,7 +123,7 @@ def planet(*, greenhouse=1., **given):
     cells = int(min(max(round(3 * math.sqrt(R * 24 / p["rotation_hours"])), 1), 7)) if air else 0
     why["wind_cells"] = (f"A {p['rotation_hours']:g} hour day on a planet this size splits each half into {cells} wind belt(s)."
                          if air else "There is no air, so there is no wind.")
-    seasons = p["tilt"] / 23.4
+    seasons = min(p["tilt"], 180 - p["tilt"]) / 23.4   # past 90° the axis leans less again
     why["seasons"] = f"A {p['tilt']:g}° tilt gives seasons {seasons:.1f} times as strong as Earth's."
     km = 111.2 * R
     why["km_per_degree"] = f"The planet is {R:g} times Earth's size around, so each degree covers {km:.0f} km."
@@ -103,7 +135,25 @@ def planet(*, greenhouse=1., **given):
     why["flight_ease"] = (f"Air {density:.2f} times as thick as Earth's and {g:.2f} g make flying {flight:.2f} times as easy."
                           if air else "Nothing can fly without air to push against.")
 
-    return {"inputs": p, "gravity": g, "gravity_ms2": 9.81 * g, "escape_kms": escape, "holds_atmosphere": holds,
+    mass = p["star_mass"]
+    # Fuel over the rate it burns: the Sun has 10 billion years of it.
+    star_life = min(max(10 * mass / luminosity(mass), .003), 1000.)
+    why["star_life"] = (f"A star of {mass:.3g} Sun masses burns its fuel in about {star_life:.3g} billion years "
+                        "(heavier stars shine far brighter and run out far sooner).")
+    reach = .46 * mass ** (1 / 3)              # inside this, tides stop a planet's spin within a few billion years
+    locked = p["distance"] < reach
+    why["tidally_locked"] = (f"At {p['distance']:.3g} times Earth's distance, inside {reach:.2g}, the star's tides hold one "
+                             "side of the planet towards it for good." if locked else
+                             f"It is farther than {reach:.2g} times Earth's distance, so the star's tides let it keep spinning.")
+    flares = mass < .45
+    why["flares"] = ("Small red stars throw out violent flares that strip air and scorch bare ground." if flares else
+                     "A star this size flares only gently.")
+    heat_life = min(9 * rho * R ** 1.5, 1000.)
+    why["heat_life"] = (f"Inner heat lasts longer in a big, dense planet: here plates, volcanoes and the magnetic field "
+                        f"can run for about {heat_life:.3g} billion years.")
+
+    return {"star_life": star_life, "tidally_locked": locked, "flares": flares, "heat_life": heat_life,
+            "inputs": p, "gravity": g, "gravity_ms2": 9.81 * g, "escape_kms": escape, "holds_atmosphere": holds,
             "pressure": air, "mean_temp": temp, "lapse_rate": lapse, "max_mountain_m": mountain, "erosion": erosion,
             "liquid_water": wet, "wind_cells": cells, "seasons": seasons, "km_per_degree": km,
             "max_body_size": size, "flight_ease": flight, "because": why}
@@ -189,7 +239,7 @@ PRESETS = {
     "Silicon desert": {"liquid": "none", "life": "silicon", "atmosphere": "no oxygen", "distance": .7},
     "Ocean world": {"water_level": 9500},
     "Ice world": {"distance": 1.2},
-    "Anoxic early Earth": {"atmosphere": "no oxygen", "brightness": .75, "rotation_hours": 14},
+    "Anoxic early Earth": {"atmosphere": "no oxygen", "brightness": .75, "star_mass": 1, "rotation_hours": 14},
 }
 
 
@@ -208,24 +258,34 @@ def world(preset=None, **chosen):
             raise ValueError(f"{key} must be one of: {', '.join(table)}")
     liquid, life, atmosphere = kinds["liquid"], kinds["life"], kinds["atmosphere"]
     liq, air_kind = LIQUIDS[liquid], ATMOSPHERES[atmosphere]
+    outgassed = None
     if given.get("pressure") is None:
-        given["pressure"] = air_kind["pressure"]
+        # A heavier planet was built from more rock, so it breathed out more gas: air follows gravity.
+        outgassed = clamp("radius", given.get("radius")) * clamp("density", given.get("density"))
+        given["pressure"] = air_kind["pressure"] * outgassed
 
     def greenhouse(bare):
         # In the cold, methane turns into a haze that blocks sunlight instead of trapping heat.
         return .3 if atmosphere == "no oxygen" and bare < 200 else air_kind["greenhouse"]
 
+    if given.get("brightness") is None and given.get("star_mass") is not None:
+        given["brightness"] = luminosity(clamp("star_mass", given["star_mass"]))
     brightness, distance = clamp("brightness", given.get("brightness")), clamp("distance", given.get("distance"))
     gh = greenhouse(255.15 * (brightness / distance ** 2) ** .25)
     p = planet(greenhouse=gh, **given)
     air, temp, why, warnings = p["pressure"], p["mean_temp"], p["because"], []
+    if outgassed not in (None, 1.) and p["holds_atmosphere"]:
+        why["pressure"] = (f"A planet pulling {outgassed:.2f} times as hard was built from that much more or less rock, "
+                           f"and breathed out {air:.3g} times Earth's air.")
 
     def warn(problem, fix, **change):
         warnings.append({"problem": problem, "fix": fix, "change": change})
 
     if not p["holds_atmosphere"] and atmosphere != "thin":
         warn("This planet is too small or too hot to keep any air.", "Make it Earth-sized, or choose thin/no air.",
-             radius=1., density=1., brightness=1.)
+             radius=1., density=1., brightness=1.,
+             # so close to the star that even an Earth would be stripped
+             **({"distance": 1.} if 5.5 * .943 * p["inputs"]["distance"] ** -.25 > 11.19 else {}))
     elif atmosphere == "thin" and air > .1:
         warn(f"{air:g} times Earth's pressure is not a thin atmosphere.", "Lower the pressure.", pressure=.01)
     elif atmosphere == "thick co2" and air < 1:
@@ -247,7 +307,7 @@ def world(preset=None, **chosen):
     present = False
     if liquid != "none":
         low = liq["melt"]
-        high = 1 / max(1 / (liq["boil"] + 273.15) - math.log(max(air, 1e-9)) / liq["k"], 1e-9) - 273.15
+        high = 1 / max(1 / (liq["boil"] + 273.15) - math.log(max(air, 1e-9)) / liq["k"], 1e-4) - 273.15
         if liquid == "lava":
             high = max(high, liq["boil"])     # rock barely boils away, even with no air
         present = (liquid == "lava" or air >= .006) and low <= temp < high
@@ -275,11 +335,17 @@ def world(preset=None, **chosen):
             warn(problem, f"Move the planet to {d:.3g} times Earth's distance from "
                           f"{'a star like the Sun' if star else 'its star'}.", distance=d, **star)
         else:
-            warn(problem, "The air alone traps too much heat: lower the pressure.", pressure=air / 4)
+            warn(problem, "The air alone traps too much heat: lower the pressure.", pressure=air / 4 if air <= 100 else 1.)
 
     frozen = liquid == "water" and temp < 0
     sea, land, seas, rain = liq["sea"], liq["land"], liq["seas"], liq["rain"]
-    sky, sky_why = air_kind["sky"], air_kind["because"]
+    mass = p["inputs"]["star_mass"]
+    # How much gas is overhead, Earth = 1: with little of it the sky fades to the black of space.
+    overhead = min(math.sqrt(air / p["gravity"]), 1.)
+    black = (14, 12, 22)
+    sky = tuple(round(b + (c - b) * overhead) for c, b in zip(star_tint(air_kind["sky"], mass), black))
+    sky_why = (air_kind["because"] if overhead >= .5 else
+               "Hardly any air is overhead to scatter light, so the sky is nearly black.")
     why["liquid_present"] = ("There is no surface liquid." if liquid == "none" else
                              f"At {temp:.0f} °C and {air:g} times Earth's pressure, {liquid} is "
                              f"{'liquid' if present else 'not liquid'} (it needs {low:.0f} to {high:.0f} °C).")
@@ -287,8 +353,11 @@ def world(preset=None, **chosen):
     if frozen:
         sea, land, seas = (170, 200, 214), (214, 220, 226), ("Pack ice", "Ice sea", "Frozen lake")
         why["sea"] = why["land"] = "Below freezing on average, snow and sea ice cover much of it and reflect white."
-    if atmosphere == "oxygen" and air < .1:
-        sky, sky_why = ATMOSPHERES["thin"]["sky"], ATMOSPHERES["thin"]["because"]
+    sea, land = star_tint(sea, mass), star_tint(land, mass)
+    if abs(mass - 1) > .15:
+        for key in ("sea", "land"):
+            why[key] += f" Its star is {'redder' if mass < 1 else 'bluer'} than the Sun, which shifts the colour."
+        sky_why += f" The light it scatters is {'redder' if mass < 1 else 'bluer'} than the Sun's."
     why["sky"] = sky_why
     why["seas"] = f"The seas are named after what fills them{' (frozen)' if frozen else ''}."
 
@@ -307,6 +376,12 @@ def world(preset=None, **chosen):
         }[atmosphere]
     if life == "carbon" and liquid in ("methane", "ammonia"):
         vegetation, why["vegetation"] = (112, 78, 44), "In dim cold light, dark brown films gather every bit of it."
+    elif life == "carbon" and mass < .7:
+        vegetation, why["vegetation"] = (58, 34, 40), ("A small red star gives little visible light, so plants are nearly "
+                                                       "black and soak up all of it.")
+    elif life == "carbon" and mass > 1.3:
+        vegetation, why["vegetation"] = (172, 128, 40), ("A hot star floods the ground with blue light, so plants reflect "
+                                                         "the harsh part and look golden.")
 
     style = ("lava" if liquid == "lava" else life if life != "carbon" else
              "carbon" if atmosphere in ("oxygen", "thick co2") and liquid == "water" else "microbes")

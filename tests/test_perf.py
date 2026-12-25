@@ -131,3 +131,13 @@ def test_perf_label_land_mask():
     assert (labels[~land] == 0).all()
 
     assert elapsed < 0.5, f"gm.label (180x360) took {elapsed:.3f}s (ceiling 0.5s)"
+
+
+def test_flattened_gather_matches_pull():
+    """The fast lookup table of World.simulate gives what World.pull gives."""
+    w = gm.World(gm.rough_earth(width=360), max_cells=120)
+    a = np.random.default_rng(0).random((w.h, w.w)).astype(np.float32)
+    for _, g, _km in w.season[0]["up"]:
+        table = w.flatten(g, .5)
+        got = w.take(a.ravel(), table) + table[2] * 7.
+        assert np.allclose(got, .5 * w.pull(a, g, 7.).ravel(), atol=1e-5)

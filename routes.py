@@ -60,6 +60,12 @@ def ocean(world):
     Solves r lap(psi) + beta d(psi)/dx = curl(wind stress) for the stream function psi. Drag on land is made very
     large, which holds psi constant over each landmass and lets water stream round islands and through straits.
     The top and bottom of the map let water pass along them; the sides of a map that does not wrap are open."""
+    if getattr(world, "_ocean", None) is None:       # sand, routes and nature all ask for the same currents
+        world._ocean = _ocean(world)
+    return tuple(a.copy() for a in world._ocean)
+
+
+def _ocean(world):
     h, w, land, wrap = world.h, world.w, world.land, world.wrap
     dx, dy = world.dx * 1000, world.dy * 1000
     beta = 2 * 7.292e-5 * np.cos(np.radians(world.lat)) / 6.371e6

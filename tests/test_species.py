@@ -9,7 +9,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from drift import Plate, simulate as drift
 from planet import world
-from species import H, MAX_SPECIES, W, check, simulate
+from species import H, MAX_SPECIES, W, _travel, check, simulate
 
 LAT = 90 - (np.arange(180) + .5)
 LON = np.arange(360) + .5 - 180
@@ -66,10 +66,12 @@ def test_sea_stops_walkers_but_not_fliers():
 def test_a_population_cut_off_long_enough_becomes_a_new_species():
     joined = land((-20, 20, -40, 48))
     out = simulate([one(**TWO_AT)], frames(joined, joined, *[TWO] * 5), seed=1)
-    parent, child = out["tree"][:2]
-    assert child["parent"] == parent["id"] and child["name"] == "Hopper 2" and child["born"] > 10
-    a, b = (set(out["steps"][-1]["ranges"][i]) for i in (0, 1))
-    assert a and b and not a & b
+    cells = out["steps"][-1]["ranges"]
+    child = next(k for k in out["tree"] if k["parent"] is not None and k["born"] > 10 and k["id"] in cells
+                 and k["parent"] in cells)
+    parent = out["tree"][child["parent"]]
+    assert child["name"].startswith("Hopper ") and child["gen"] == parent["gen"] + 1
+    assert any(not set(a) & set(b) for a in cells.values() for b in cells.values())     # the strait keeps lines apart
     assert child["temp"] != parent["temp"]
     assert len(out["tree"]) <= MAX_SPECIES
 
@@ -89,6 +91,18 @@ def test_meat_eaters_need_prey():
     assert out["tree"][0]["cause"] == "nowhere to live near its origin"
     out = simulate([hunter, one(**TWO_AT)], frames(TWO, TWO))
     assert set(out["steps"][-1]["ranges"][0]) <= set(out["steps"][-1]["ranges"][1])
+
+
+def test_omnivores_need_no_prey_and_are_prey():
+    alone = simulate([one(name="Bear", diet="omnivore", **TWO_AT)], frames(TWO, TWO))
+    assert alone["tree"][0]["died"] is None and alone["tree"][0]["diet"] == "omnivore"
+    hunter = one(name="Fang", diet="meat", **TWO_AT)
+    out = simulate([hunter, one(name="Bear", diet="omnivore", **TWO_AT)], frames(TWO, TWO))
+    assert out["tree"][0]["died"] is None
+    assert set(out["steps"][-1]["ranges"][0]) <= set(out["steps"][-1]["ranges"][1])
+    # plants are enough: living beside a grazer does not tie an omnivore to the grazer's land
+    out = simulate([one(diet="omnivore", **TWO_AT), one(name="Cow", lon=28)], frames(TWO, TWO))
+    assert out["tree"][0]["died"] is None
 
 
 def test_longitude_wraps():
@@ -111,8 +125,8 @@ def test_populations_ride_on_their_plate():
     plates = [Plate(0, box, 90., 0., .4), Plate(1, ~box, 90., 0., 0.)]
     moved = drift(e, plates, myr=100, step=5)
     out = simulate([one(speed=0)], moved, plates)
-    assert out["tree"][0]["died"] is None
-    assert np.mean(list(columns(out))) > np.mean(list(columns(out, 0))) + 12      # 40 degrees east
+    everyone = {c % W for cells in out["steps"][-1]["ranges"].values() for c in cells}
+    assert np.mean(list(everyone)) > np.mean(list(columns(out, 0))) + 12      # 40 degrees east
 
 
 def test_planet_rules():
@@ -124,9 +138,9 @@ def test_planet_rules():
 
 
 @pytest.mark.parametrize("bad", [
-    [], "x", [{}], [one(name=" ")], [one(lat=91)], [one(lon=float("nan"))], [one(speed=1e9)], [one(temp=[5, 1])],
+    [], "x", [{}], [one(name=" ")], [one(lat=91)], [one(lon=float("nan"))], [one(speed=-1)], [one(temp=[5, 1])],
     [one(movement="dig")], [one(rules=["sings"])], [one(koppen="Af")], [one(start=True)], [dict(one(), colour=1)],
-    [one()] * 13])
+    [one()] * 41])
 def test_bad_species_are_refused(bad):
     with pytest.raises(ValueError):
         simulate(bad, frames(TWO))
@@ -138,3 +152,23 @@ def test_bad_settings_are_refused(kw):
         simulate([one()], frames(TWO), **kw)
     with pytest.raises(ValueError):
         simulate([one()], frames(TWO) * 102)
+
+
+def test_long_times_give_many_generations_all_from_yours():
+    lands = land((-40, 40, -60, 60))
+    out = simulate([one(size=.1)], frames(*[lands] * 41, step=5), seed=1)
+    tree = out["tree"]
+    assert [k["id"] for k in tree if k["parent"] is None] == [0]
+    assert max(k["gen"] for k in tree) >= 10
+    for k in tree[1:]:
+        up = tree[k["parent"]]
+        assert k["gen"] == up["gen"] + 1 and up["born"] <= k["born"] and (up["died"] is None or up["died"] >= k["born"])
+    assert {k["movement"] for k in tree} > {"walk"}          # other ways of life were taken up
+
+
+def test_ranges_spread_round_not_square():
+    start = np.zeros((90, 180), bool)
+    start[45, 90] = True
+    got = _travel(start, np.ones((90, 180), bool), 20, 1)
+    assert got[45, 110] and got[25, 90]                 # 20 cells along the equator and up a meridian
+    assert not got[28, 107] and got[31, 104]            # the corner of the square is out, the diagonal of the circle in

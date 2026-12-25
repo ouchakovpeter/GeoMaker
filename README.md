@@ -14,15 +14,13 @@ A worldbuilding tool that connects mountains and climate. It works in several di
 
 Climates use the 30 classes of the [Köppen climate classification](https://en.wikipedia.org/wiki/K%C3%B6ppen_climate_classification).
 
-> This program was made with [Claude Code](https://claude.com/claude-code).
-
 ## Web version
 
 GeoMaker also runs as a plain website, with nothing to install. The same Python program runs inside your browser (with [Pyodide](https://pyodide.org), in a background thread called a web worker), so your maps never leave your computer.
 
 - The first visit downloads Python and two libraries, which takes a while. Later visits use the browser's cache.
 - It is slower than the installed program, because the browser runs one job at a time. In a test, a generated world took about 25 seconds and the materials about 50 seconds.
-- It needs an internet connection and a current browser. Save your project often: closing or reloading the page loses unsaved work.
+- It needs an internet connection and a current browser. Save often with **Saved worlds** or **Save project**: closing or reloading the page loses unsaved work.
 
 To build it and try it on your computer:
 
@@ -32,7 +30,16 @@ python build_web.py
 python -m http.server -d dist
 ```
 
-Then open `http://localhost:8000/`. To publish it, connect the repository to [Netlify](https://www.netlify.com): `netlify.toml` already gives the build command and the folder to publish (`dist/`).
+Then open `http://localhost:8000/`.
+
+To publish it to [Cloudflare Pages](https://pages.cloudflare.com), build `dist` with `python build_web.py` and deploy it with Wrangler:
+
+```
+python build_web.py
+npx wrangler pages deploy dist --project-name geomaker-worlds
+```
+
+If you connect the repository directly in the Cloudflare Pages dashboard, set the build command to `python build_web.py` and the publish directory to `dist`.
 
 ## Install and run
 
@@ -79,10 +86,10 @@ Set the latitudes before you start painting or editing. They decide the temperat
 The generator builds a world in the order nature does: moving plates come first, then the mountains they raise, then climates and rivers.
 
 - **Kind:** continents, one big continent, islands, or **Surprise me**.
-- **Planet settings** include size, density, water level, day length, tilt, the star, the distance from it and the air. They have effects: gravity, temperature and how high mountains can stand all follow from them, and the panel on the right says why.
+- **Planet settings** include size, density, water level, day length, tilt, the star's brightness and mass, the distance from it and the air. Leave the star mass empty and it follows from the brightness. They have effects: gravity, temperature and how high mountains can stand all follow from them, and the panel on the right says why.
 - **World types** include Earth, a lava world, a Titan-like world, a silicon desert, an ocean world and an ice world. You can also choose the liquid in the seas, the kind of life and the atmosphere.
 - If settings contradict each other, a warning explains the problem and offers a fix.
-- The climate maps use the planet's temperature (from 15 °C colder to 40 °C warmer than Earth), tilt and size. Day length only affects the written explanations.
+- The climate maps use the planet's temperature (from 220 °C colder to 2,000 °C warmer than Earth), tilt and size. Day length only affects the written explanations.
 - Every world has a number. The same number with the same settings gives the same world.
 - **New map… → Procedural world generator** makes another one, and **Procedural world by number…** asks for the number.
 
@@ -452,6 +459,10 @@ Continents keep about the same total area over long runs: what collisions overla
 
 It is a simplified model: see [Science and sources](#science-and-sources).
 
+## Far-out worlds
+
+The limits are deliberately loose: planets from 0.001 to 1,000 times Earth's size, air up to a million times thicker, world ages up to 1,000 billion years, species that travel or endure far more than anything real. Type a value past the end of a slider into the box beside it. A world that makes no sense (airless, all ocean, all land, too hot for life) is still worked out, with a warning. These are rules of thumb built around Earth, so far from Earth read the results as fiction.
+
 ## Species
 
 The **Species** tab above the map lets you invent living things and watch what happens to them while the continents move for 200 million years.
@@ -459,19 +470,40 @@ The **Species** tab above the map lets you invent living things and watch what h
 1. Press **New species**, give it a name and set the sliders: how warm and wet it likes it, how high it can live, how far it travels in a million years and how quickly it adapts. Choose how it moves (walk, swim, fly), what it eats and any habits (follows the rains, islands only, herds, migrates).
 2. Click the map to set where it starts. It appears at the time shown on the time slider. You can also type the latitude and longitude.
 3. Press **Run the history**, then drag the time slider or press **Play**. Coloured areas are where each species lives. White arrows are its yearly journey, month to month.
-4. The **family tree** on the right shows who split from whom. A cross marks an extinction. Click a row to pick that species out on the map.
+4. The **family tree** on the right draws who descends from whom as branches over time, numbered by generation (yours are 1). A cross marks an extinction. It opens only the first generations: **+N more** opens a branch (or use the left and right arrow keys), and **Open large** shows the tree full screen (Esc closes it). Click a row to pick that species out on the map.
+
+Species also change with time, faster when they are small and live somewhere warm: they take up another food or a new way of moving, split by warmth, or slowly turn into their own successor.
 
 **3D globe** shows the ranges and arrows of the time you are looking at. Species are saved in the project file.
 
 It is a simple worldbuilding model (see `species.py`), not an ecological one.
 
+### Animal classes
+
+Each world invents its own major families of animals. A class is worked out from the planet and the place a species lives: how it moves, its body, covering, breathing, body heat, senses and young. Descendants keep their parent's class until they move to a new medium or have changed enough. The class shows in the species list, the family tree and the food web.
+
+To name one yourself, type a **Class** name when you make a species, and open **Define the class** to describe any of its parts. Parts you leave empty follow the planet. A name the world already has joins that class.
+
+### Food chains
+
+Who eats whom comes from size, speed, diet, armour and whether two ranges meet. Plants grow from light, warmth and water, about a tenth of the energy passes up each step, and a hunter with too little prey dies out.
+
+The **Food web** block (in the Species tab and the Timeline) shows the time on screen, for the **whole world** or **one place** (click the map or type a latitude and longitude; in the Species tab press **Pick on map** first). Species are shown as labelled groups of name boxes, with no lines between species: what is eaten sits below what eats it. Click a species to see only what eats it and what it eats, and why it lives that way. **As a list** gives the same as text, and **Open large** shows it full screen.
+
+**Filters** above the tree (name, land, sea or air, diet, alive or extinct, generation, animal class, food level) apply to the lists, the tree, the food web and the ranges on the map and globe, here and in the Timeline.
+
 ## Timeline
 
 The **Timeline** button shows the world you have open at any time, from the molten ball it starts as to the day its seas are gone. Your map is "today".
 
-- Drag the slider, or press **Play**. Every view (natural and final climate, biomes, satellite, terrain, rivers, travel, materials, resources, rain, temperature) and the **3D globe** show the planet as it was then.
+**Life descends from life.** Larger life arises by itself only once. Every later kind (except ones you invent) grows out of a living one: cut off by sea or mountains, changing over long times, or spreading into ways of life left empty, often after a mass extinction. An Earth-like history runs to more than 30 generations. The **family tree** in the side panel works like the one in the Species tab.
+
+**Dates come from conditions, not from the age you type.** The star's mass sets how long it lasts and how fast it brightens; the distance sets the light received, and close to a small star the planet keeps one face to it and is hit by flares; size and density set how long inner heat, moving plates and the magnetic field last, and without the field the star's wind slowly strips the air. Life, oxygen, bodies with many cells and life on land each wait until light, warmth, liquid and the rocks that soak up oxygen have allowed it for long enough, and never happen if the seas or the star go first. For an Earth: life at about 0.7 billion years, oxygen 2.1, complex life 3.9, land 4.1, seas gone around 6.3, Sun dies at 10. These are calibrated rules of thumb, not a simulation.
+
+- **Play** runs the history as a movie: sharp full-screen pictures of equal steps through time, each fading into the next at a steady pace (nothing slides), on the flat map and on the **3D globe**; **Pause** stops on that exact moment. The movie needs a browser with WebGL 2, has no rivers, and is kept in your browser so that reopening it is quick.
+- Drag the slider, or pause the movie. Every view (natural and final climate, biomes, satellite, terrain, rivers, travel, materials, resources, rain, temperature) and the **3D globe** show the planet as it was then.
 - **Click the map** for the height, climate and residents of a place, and for how its ground came to be.
-- **Click a species** for its traits, range, yearly journey and family tree. Species you made in the Species tab are included.
+- **Click a species** for its traits, range, yearly journey and relatives. Species you made in the Species tab are included. Ranges move with the plates and stop at the coast on screen; with a filter on, every species it keeps is shaded.
 - The **event log** lists ice ages, eruptions, impacts and extinctions. Click one to jump to it.
 
 Writing the history takes about 20 seconds (about 40 in the web version) and is done once per map. Each moment is then worked out when you look at it (a second or two, up to 10 in the web version), and the last few are kept. **Back to my map** returns to your work unchanged. Times other than today come from a coarser, 2 degree model, so their coasts are less detailed than your map, and the past and future are a plausible story, not a prediction.
@@ -485,7 +517,14 @@ Changing any planet or map setting clears the last result, but keeps your painti
 
 ## Saving
 
-- **Save project** stores the map, painting, faults and settings in one file. **Load project** opens it again.
+- **Save project** stores the map, painting, faults, settings, world number, species and bookmarks in one file. **Load project** opens it again. A file is checked before it is used, so a damaged or hand-edited one is refused.
+- **Saved worlds** keeps the same thing under a name inside your browser, on your own computer, in both the local and the web version. Clearing the browser's site data removes them, so keep a file of anything you care about. The local version stores them per address: if GeoMaker had to start on another port than 8765, start it on 8765 again to see them.
+- A saved world's **Timeline** is worked out again when you open it, from the same inputs, so it plays the same.
+
+### Bookmarks
+
+In the Timeline, **Bookmark** names the moment you are looking at, with an optional note. Bookmarks appear as dots on the time slider and in the side panel. Click one to jump there; **Rename** and **Delete** are next to each. They are saved with the world.
+
 - **Export** saves a black and white silhouette, the climate, biome, satellite, terrain, river, travel, material, natural resource, rain and temperature maps and a 16-bit heightmap as PNG images, plus a text report.
 
 `Ctrl+Z` (`Cmd+Z` on a Mac) undoes the last change.
@@ -611,6 +650,19 @@ This is a fast, worldbuilding-grade model rather than a research geodynamics sim
 - **Oil sands** form at the edge of a basin, where the layers are thin and cool and bacteria eat the light part of the oil.
 - **Made up:** which old crust lay low, and in histories after the first, when the planet was warm.
 - **Not included:** anything older than 200 million years, such as the great coal swamps of the Carboniferous, and changes in how the plates moved. On the sample Earth the fields will therefore not match the real ones.
+
+## Rust kernels
+
+The heaviest number loops also exist in Rust (`rust/src/lib.rs`): the noise and continent shapes of the world generator, the climate model's wind sweeps, and a few grid and river steps. The website runs them as WebAssembly (compiled code that browsers can run) from `static/kernels.wasm`. That file is committed, so deploying needs no Rust. `python geomaker.py` needs none either: without a build it uses the NumPy code, which gives the same results.
+
+After changing the Rust, install [Rust](https://rustup.rs) and rebuild:
+
+```
+rustup target add wasm32-unknown-unknown
+python rust/build.py
+```
+
+This writes `static/kernels.wasm` (commit it) and a native library in `rust/target/`, which local runs then use. `tests/test_rust.py` checks that Rust and NumPy agree.
 
 ## Running tests
 
