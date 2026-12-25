@@ -11,9 +11,27 @@ Climates use the 30 classes of the [Köppen climate classification](https://en.w
 
 > This program was made with [Claude Code](https://claude.com/claude-code).
 
+## Web version
+
+GeoMaker also runs as a plain website, with nothing to install. The same Python program runs inside your browser (with [Pyodide](https://pyodide.org), in a background thread called a web worker), so your maps never leave your computer.
+
+- The first visit downloads Python and two libraries, which takes a while. Later visits use the browser's cache.
+- It is slower than the installed program, because the browser runs one job at a time. In a test, a generated world took about 25 seconds and the materials about 50 seconds.
+- It needs an internet connection and a current browser. Save your project often: closing or reloading the page loses unsaved work.
+
+To build it and try it on your computer:
+
+```
+python -m pip install pillow numpy
+python build_web.py
+python -m http.server -d dist
+```
+
+Then open `http://localhost:8000/`. To publish it, connect the repository to [Netlify](https://www.netlify.com): `netlify.toml` already gives the build command and the folder to publish (`dist/`).
+
 ## Install and run
 
-You need Python 3.8 or newer. Download the whole project: the program needs `drift.py`, `rivers.py`, `routes.py`, `minerals.py`, `nature.py`, `fossils.py`, `sand.py` and the `data` folder next to it.
+You need Python 3.8 or newer. Download the whole project: the program needs the other `.py` files and the `data` and `static` folders next to it.
 
 ```
 python -m pip install pillow numpy
@@ -41,10 +59,7 @@ GeoMaker keeps one terrain, and everything works on it:
 
 ## Quick start
 
-**In a hurry?** Click **Make a random world** on the start screen. The program makes up continents, plates, mountains and climates, and you get a finished world in about 10 seconds. Pick a kind first if you like: continents, one big continent or islands. Everything in it can be changed afterwards.
-
-- **New map… → Random world** makes another one, of the same kind.
-- Every random world has a number, shown on the right. **New map… → Random world by number…** makes it again. The warming and axial tilt are not part of the number.
+**In a hurry?** Click **Generate world** on the start screen. You get a finished world, and everything in it can be changed afterwards.
 
 To build one yourself:
 
@@ -53,6 +68,27 @@ To build one yourself:
 3. On the right, under **Map shows**, choose what your map covers: a planet, a continent or an island. For anything else, type the top and bottom latitudes. South is negative.
 
 Set the latitudes before you start painting or editing. They decide the temperature, the winds and how wide mountains look on your map.
+
+## Procedural world generator
+
+The generator builds a world in the order nature does: moving plates come first, then the mountains they raise, then climates and rivers.
+
+- **Kind:** continents, one big continent, islands, or **Surprise me**.
+- **Planet settings** include size, density, water level, day length, tilt, the star, the distance from it and the air. They have effects: gravity, temperature and how high mountains can stand all follow from them, and the panel on the right says why.
+- **World types** include Earth, a lava world, a Titan-like world, a silicon desert, an ocean world and an ice world. You can also choose the liquid in the seas, the kind of life and the atmosphere.
+- If settings contradict each other, a warning explains the problem and offers a fix.
+- The climate maps use the planet's temperature (from 15 °C colder to 40 °C warmer than Earth), tilt and size. Day length only affects the written explanations.
+- Every world has a number. The same number with the same settings gives the same world.
+- **New map… → Procedural world generator** makes another one, and **Procedural world by number…** asks for the number.
+
+## 3D globe
+
+Click **3D globe** at the top to see your map wrapped around a planet, with mountains standing up, a glowing atmosphere and stars. It shows the satellite picture if the world is built, and your map if not.
+
+- Drag to turn it, right-drag or `Shift`-drag to tilt, scroll or pinch to zoom, and press `Esc` to close.
+- The corner shows the latitude and longitude under the pointer and your height above the ground.
+- **Relief** sets how tall mountains look, **Sun** moves the light, and there are buttons for spinning, a latitude and longitude grid, and resetting the view.
+- It downloads the Three.js 3D library the first time, so it needs an internet connection.
 
 ## Moving around the map
 
@@ -407,7 +443,33 @@ Open a map, then click **Simulate drift** to watch the plates move up to 200 mil
 - Switch to the sea-floor age view to see where new ocean has formed.
 - Click **Climate then** or **Satellite then** to see the climate, or the view from space, at the time shown.
 
+Continents keep about the same total area over long runs: what collisions overlap grows back along their edges, mostly beside trenches. New ocean that has just opened is not filled in. Plates also carry on correctly across the poles.
+
 It is a simplified model: see [Science and sources](#science-and-sources).
+
+## Species
+
+The **Species** tab above the map lets you invent living things and watch what happens to them while the continents move for 200 million years.
+
+1. Press **New species**, give it a name and set the sliders: how warm and wet it likes it, how high it can live, how far it travels in a million years and how quickly it adapts. Choose how it moves (walk, swim, fly), what it eats and any habits (follows the rains, islands only, herds, migrates).
+2. Click the map to set where it starts. It appears at the time shown on the time slider. You can also type the latitude and longitude.
+3. Press **Run the history**, then drag the time slider or press **Play**. Coloured areas are where each species lives. White arrows are its yearly journey, month to month.
+4. The **family tree** on the right shows who split from whom. A cross marks an extinction. Click a row to pick that species out on the map.
+
+**3D globe** shows the ranges and arrows of the time you are looking at. Species are saved in the project file.
+
+It is a simple worldbuilding model (see `species.py`), not an ecological one.
+
+## Timeline
+
+The **Timeline** button shows the world you have open at any time, from the molten ball it starts as to the day its seas are gone. Your map is "today".
+
+- Drag the slider, or press **Play**. Every view (natural and final climate, biomes, satellite, terrain, rivers, travel, materials, resources, rain, temperature) and the **3D globe** show the planet as it was then.
+- **Click the map** for the height, climate and residents of a place, and for how its ground came to be.
+- **Click a species** for its traits, range, yearly journey and family tree. Species you made in the Species tab are included.
+- The **event log** lists ice ages, eruptions, impacts and extinctions. Click one to jump to it.
+
+Writing the history takes about 20 seconds (about 40 in the web version) and is done once per map. Each moment is then worked out when you look at it (a second or two, up to 10 in the web version), and the last few are kept. **Back to my map** returns to your work unchanged. Times other than today come from a coarser, 2 degree model, so their coasts are less detailed than your map, and the past and future are a plausible story, not a prediction.
 
 ## Planet settings
 
@@ -476,6 +538,8 @@ When you simulate the untouched sample Earth (or call `make_plates(elevation, ea
   `elevation_m = 400 + (thickness_km - 35) * 1000 * (1 - 2800 / 3300)`
 
   When continents collide, crust thickens toward a `80 km` maximum (about `7,200 m`, Tibet-like) with initial uplift at `1,000 m/Myr` (`1 mm/yr`). Subduction beneath a continent builds a lower volcanic arc (up to `60 km` thick at one-quarter the uplift rate). All terrain is capped at `8,800 m` and wears down through exponential erosion of relief above `1,000 m` with a `100 Myr` e-folding time.
+
+- **Continental area:** on Earth, new crust at volcanic arcs roughly balances what is recycled into the mantle ([Cawood and others, 2018](https://research-repository.st-andrews.ac.uk/bitstream/10023/18867/1/Cawood_2018_GR_Continentalcrustal_AAM.pdf)). The model therefore holds the area steady: land lost to overlap or erosion grows back on continent edges, at trenches and collisions first, but never onto sea floor younger than 30 million years.
 
 ### What is simplified
 

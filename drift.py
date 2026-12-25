@@ -14,7 +14,10 @@ but there is no mantle convection, no slab pull or other forces, and poles never
   spreading boundary, not taken from a measured age map;
 * continental crust is 35 km thick at 400 m; thicker crust floats higher (Airy isostasy,
   see `isostatic_elevation`), so elevation and thickness are one and the same state;
-* mountains wear down slowly.
+* mountains wear down slowly;
+* continental area holds: what collisions overlap (and erosion and rounding remove) grows back along
+  continent edges, at trenches first (arc magmatism and accretion roughly balance crustal recycling on
+  Earth). It never grows onto sea floor younger than `YOUNG`, so new rifts stay open.
 
 Where the plates come from:
 * `plates_from_faults`: drawn faults become plate borders, and the plates move the way those faults say;
@@ -25,7 +28,17 @@ Continental collisions slow down all plates but the measured ones.
 Each frame has t (Myr), elevation (m), plate_id, seafloor_age (Myr, NaN on land),
 speed_cm_yr ({plate id: mean speed of that plate}) and angle ({plate id: degrees turned since t = 0}).
 
-Grids are [row, column]: row 0 is the north edge, column 0 is longitude -180.
+Grids are [row, column]: row 0 is the north edge, column 0 is longitude -180. Columns wrap at the date
+line, and beyond a pole lies the same edge row half way around.
+
+Sources for the ideas (the model itself is far simpler than any of them):
+* Euler-pole rotation, v = omega x r: https://cires1.colorado.edu/people/jones.craig/Teaching/GEOL5690/PlateReconstructionHandout.pdf
+* sea floor depth against age (half-space and plate cooling):
+  https://topex.ucsd.edu/geodynamics/parsons_sclater77.pdf and https://en.wikipedia.org/wiki/Seafloor_depth_versus_age
+* Airy isostasy and collision roots up to 80 km: https://en.wikipedia.org/wiki/Isostasy
+* continental area roughly steady (growth balances recycling):
+  https://research-repository.st-andrews.ac.uk/bitstream/10023/18867/1/Cawood_2018_GR_Continentalcrustal_AAM.pdf and
+  https://flore.unifi.it/bitstream/2158/375652/1/2009_Clift_Vann_JPM_Rev.pdf
 
     plates = make_plates(elevation, seed=1)
     frames = simulate(elevation, plates, myr=200, step=5)
@@ -49,6 +62,9 @@ CM_YR = EARTH_RADIUS * np.pi / 180 / 10   # cm/yr at 90 degrees from the pole, p
 CRUST, MAX_CRUST = 35.0, 80.0      # km, normal and thickest (Tibet-like) continental crust
 UPLIFT = 1000.0                    # m/Myr (1 mm/yr) at the start of a continental collision
 EROSION = 100.0                    # Myr, e-folding time of relief above 1000 m
+COAST = 200.0                      # m, height of newly grown continent
+YOUNG = 30.0                       # Myr, continents do not grow onto sea floor younger than this
+MAX_FRAMES = 2001                  # every frame stays in memory
 # numpy releases the GIL, so plates, images and climate tables run side by side.
 # Never submit to it from inside one of its own tasks (deadlock), and keep BLAS (@) out of them.
 POOL = ThreadPoolExecutor(min(8, os.cpu_count() or 1))
@@ -96,6 +112,12 @@ def _unit(lat, lon):
     return np.array([np.cos(a) * np.cos(o), np.cos(a) * np.sin(o), np.sin(a)])
 
 
+def _speed(f):
+    """A fault's speed in cm/yr, 0.5 to 20; 5 when it is missing or not a number."""
+    v = float(f.get("speed") or 5)
+    return float(np.clip(v, .5, 20)) if np.isfinite(v) else 5.
+
+
 def _sources(V, xyz, plate, angle, H, W, exact=True):
     """For each cell, the flat index of the t = 0 cell that has turned onto it (rotated by -angle).
 
@@ -132,9 +154,9 @@ def _sources(V, xyz, plate, angle, H, W, exact=True):
 
 @lru_cache(maxsize=4)
 def _neighbours(H, W):
-    """Flat indices of the 8 neighbours of every cell, (8, H * W): wraps east-west, repeats the edge row."""
+    """Flat indices of the 8 neighbours of every cell, (8, H * W): wraps east-west and over the poles."""
     y, x = np.divmod(np.arange(H * W), W)
-    nb = np.stack([np.clip(y + dy, 0, H - 1) * W + (x + dx) % W
+    nb = np.stack([np.clip(y + dy, 0, H - 1) * W + (x + dx + np.where((y + dy < 0) | (y + dy >= H), W // 2, 0)) % W
                    for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx])
     nb.flags.writeable = False
     return nb
@@ -166,11 +188,13 @@ def _fill(owner):
 
 
 def _smooth(a, n=1, wrap=True):
-    """A soft average of a grid with its neighbours, n times. Wraps east-west."""
+    """A soft average of a grid with its neighbours, n times. Wraps east-west and over the poles."""
     a = np.asarray(a, np.float32)
+    half = a.shape[1] // 2
     for _ in range(n):
         a = (np.roll(a, 1, 1) + 2 * a + np.roll(a, -1, 1)) / 4
-        a = (np.concatenate([a[:1], a[:-1]]) + 2 * a + np.concatenate([a[1:], a[-1:]])) / 4
+        north, south = np.roll(a[:1], half, 1), np.roll(a[-1:], half, 1)
+        a = (np.concatenate([north, a[:-1]]) + 2 * a + np.concatenate([a[1:], south])) / 4
     return a
 
 
@@ -182,7 +206,7 @@ def _texture(H, W, rng, cells=30):
         g = np.concatenate([g, g[:, :1]], 1)            # meets itself at the date line
         out += np.asarray(Image.fromarray(g).resize((W + W // (cells * k), H), Image.Resampling.BICUBIC))[:, :W] / k
     lo, hi = np.percentile(out, (1, 99))
-    return np.clip((out - lo) / (hi - lo), 0, 1)
+    return np.clip((out - lo) / max(hi - lo, 1e-9), 0, 1)
 
 
 def _whole(owner, area, keep=.4):
@@ -249,6 +273,10 @@ def make_plates(elevation, seed=0, n=8, earth=None):
     with earth=True) these are the 14 real plates, and `seed` and `n` are ignored.
     Otherwise: `n` ragged plates, about half centred on land, at 1-10 cm/yr.
     """
+    elevation = _elevation_of(elevation)
+    if n != int(n) or n < 1:
+        raise ValueError("The number of plates must be a whole number, 1 or more.")
+    n = int(n)
     if earth or (earth is None and _is_builtin_earth(elevation)):
         return _earth_plates(*elevation.shape)
     rng = np.random.default_rng(seed)
@@ -291,7 +319,11 @@ def make_plates(elevation, seed=0, n=8, earth=None):
 
 def _fault_samples(line, step=.5):
     """Points every `step` degrees along a (lon, lat) line, with the directions along it and to its right."""
-    lon, lat = np.radians(np.asarray(line["pts"], float)).T
+    pts = np.asarray(line["pts"], float).reshape(-1, 2)
+    pts = pts[np.isfinite(pts).all(1)]
+    if len(pts) < 2:
+        return None
+    lon, lat = np.radians(pts[:, 0]), np.radians(np.clip(pts[:, 1], -90, 90))
     p = np.stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)], 1)
     s = np.concatenate([[0], np.cumsum(np.degrees(np.linalg.norm(np.diff(p, axis=0), axis=1)))])
     p, s = p[np.append(True, np.diff(s) > 1e-6)], np.unique(s)
@@ -431,7 +463,7 @@ def plates_from_faults(elevation, faults, most=12):
         b[j] += v
         c += len(rows) * value ** 2 * weight
     for k, (f, (p, t, nr, length)) in enumerate(lines):
-        speed = float(np.clip(f.get("speed") or 5, .5, 20))
+        speed = _speed(f)
         side = 1 if f.get("side", 1) >= 0 else -1
         across, along = {"converge": (-speed, 0.), "diverge": (speed, 0.)}.get(f["type"], (0., -side * speed))
         w = float(np.clip(length / 20, .5, 2)) / len(p)
@@ -476,7 +508,7 @@ def plates_from_faults(elevation, faults, most=12):
             M = np.moveaxis(np.delete(M, j, 0), 0, a)
         return M
     empty = [i for i in range(n) if not size[i]]
-    mean = np.mean([float(np.clip(f.get("speed") or 5, .5, 20)) for f, _ in lines])
+    mean = np.mean([_speed(f) for f, _ in lines])
     now = fit(A, b)[1]
     while len(groups) > 2:
         apart = np.zeros((len(groups),) * 2, bool)
@@ -519,7 +551,7 @@ def plates_from_faults(elevation, faults, most=12):
                 votes[[i, j]] += np.array([-1, 1]) * length * on.mean() * (1 if f.get("side", 1) >= 0 else -1)
             v[on] = np.cross(x[j] - x[i], p[on])
         got = (v * (t if f["type"] == "transform" else nr)).sum(1).mean()
-        speed = float(np.clip(f.get("speed") or 5, .5, 20))
+        speed = _speed(f)
         aim = {"converge": -speed, "diverge": speed}.get(f["type"], -speed * (1 if f.get("side", 1) >= 0 else -1))
         if got * np.sign(aim) < .5 * abs(aim):
             off.append(k)
@@ -616,21 +648,27 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
     `plate_id` holds Plate.id values. Plate masks must have the elevation grid's shape
     (180 x 360 for a World).
     """
-    if step <= 0 or myr < 0:
+    if not (np.isfinite(myr) and np.isfinite(step) and step > 0 and myr >= 0):
         raise ValueError("step must be above 0 and myr must not be negative.")
+    if myr / step > MAX_FRAMES - 1:
+        raise ValueError(f"That is more than {MAX_FRAMES} frames. Use a larger step or a shorter time.")
     start = _elevation_of(world_or_elevation_grid)
     H, W = start.shape
     if plates is None:
         plates = make_plates(start, seed)
     if not plates or any(p.mask.shape != (H, W) for p in plates):
         raise ValueError("Need at least one plate, each with a mask shaped like the elevation grid.")
+    if not np.isfinite([(p.pole_lat, p.pole_lon, p.speed) for p in plates]).all():
+        raise ValueError("Plate poles and speeds must be finite numbers.")
+    if len({p.id for p in plates}) < len(plates):
+        raise ValueError("Every plate needs its own id.")
 
     from geomaker import label
     rng = np.random.default_rng(seed)
     V = _vectors(H, W)
     n, cells = len(plates), np.arange(H * W)
     area = np.repeat(np.cos(np.radians(90 - (np.arange(H) + .5) * 180 / H)), W)
-    have = np.stack([p.mask.ravel() for p in plates])      # each plate's crust, in its t = 0 frame
+    have = np.stack([p.mask.ravel() != 0 for p in plates])  # each plate's crust, in its t = 0 frame
     crust = np.tile(start.ravel(), (n, 1))
     ids = np.array([p.id for p in plates])
     angle = np.zeros(n)
@@ -657,7 +695,7 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
     sea_rank = np.argsort(np.argsort(-mean_age, kind="stable"))
     if all(p.lift is not None for p in plates):            # the faults say who rides on top
         rank = sea_rank = np.array([p.lift for p in plates])
-    native = np.stack([p.mask.ravel() & (start.ravel() > 0) for p in plates])    # land from the start
+    native = have & (start.ravel() > 0)                    # land from the start
     bumps = np.stack([_texture(H, W, rng).ravel() for _ in range(2)])     # uneven mountains, island spacing
 
     xyz = [V[:, i].astype(np.float32) for i in range(3)]
@@ -685,6 +723,7 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
         age[i] = np.where(fresh, a[at], age[i])
         have[i] = mine
 
+    continent = (area * (start.ravel() > 0)).sum()        # this much continent is kept
     frames = []
     for k in range(int(round(myr / step)) + 1):
         dt = step if k else 0
@@ -724,6 +763,8 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
         closing = (ring > 0).sum(0) >= 6
         e[holes[closing]] = np.where(ring > 0, ring, 0).sum(0)[closing] / (ring > 0).sum(0)[closing]
 
+        margin = np.zeros(H * W, bool)                     # beside a trench or a collision
+
         # Plates pushed together.
         if k and under.any():
             top_land = e > 0
@@ -732,6 +773,7 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
             crash = (top_land & sunk_land).reshape(H, W)
             trench = (top_land & sunk_sea & ~sunk_land).reshape(H, W)
             ocean_trench = (~top_land & sunk_sea).reshape(H, W)
+            margin = _grow(crash | trench, 3).ravel()
             # Thickening crust floats higher, fast at first, levelling off at the thickest crust.
             # The push fades with distance, and some stretches of a range grow higher than others.
             # Plates that only slide past each other hardly raise anything.
@@ -772,6 +814,20 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
                     # A small island running aground barely slows anything.
                     slow = np.array([i, j])[free[[i, j]]]
                     drag[slow] = np.maximum(.2, drag[slow] * (1 - min(.6, 4 * lost / max(size, .02 * area.sum()))))
+
+        # Continent lost to overlap grows back ring by ring on its edges, by trenches first.
+        if k:
+            for _ in range(3):
+                land = e > 0
+                short = continent - (area * land).sum()
+                beside = land[nb].sum(0)
+                at = np.flatnonzero(~land & (beside > 0) & (a >= YOUNG))
+                if short <= 0 or not len(at):
+                    break
+                first = beside[at] + 8 * margin[at] + 3 * bumps[1].take(src[top[at], at])
+                at = at[np.argsort(-first, kind="stable")]
+                at = at[:np.searchsorted(np.cumsum(area[at]), short) + 1]
+                e[at], swapped[at] = COAST, True
 
         if k:                                             # t = 0 stays exactly as given
             e = np.where(e > 0, e, -ocean_depth(a))
