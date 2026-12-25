@@ -1,5 +1,7 @@
 # GeoMaker
 
+<img width="1020" height="1020" alt="logo" src="https://github.com/user-attachments/assets/12a97d83-6a7e-47bc-87f5-210f46ea411d" />
+
 A worldbuilding tool that connects mountains and climate. It works in several directions, and you can move your work back and forth between them:
 
 - **Climates → mountains:** paint the climates you want, and it finds the mountains, high ground or ocean currents that would cause them. If nothing could, it refuses and tells you why.
