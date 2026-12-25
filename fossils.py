@@ -19,8 +19,8 @@ The old seas leave limestone, salt and phosphate as well (`sea_beds`), which `mi
 The layers ride along with their plates to where they lie today. Nothing younger than 10 million years counts, because
 that is about the least time it takes.
 
-What is made up: which parts of the old crust lay low. History 1 has roughly the temperatures of the real Earth, the others
-have their own. The past itself is today's motion run backwards, so it is one possible past. On a map of the real Earth
+What is made up: which parts of the old crust lay low. History 0 has roughly the temperatures of the real Earth, the others
+get theirs from how much land the plates had carried near the poles. The past itself is today's motion run backwards, so it is one possible past. On a map of the real Earth
 the fields will not be where they really are.
 """
 import math
@@ -111,6 +111,22 @@ def on_globe(g, world, a, outside):
     return np.where(there, a[j][:, np.clip(x.astype(int), 0, g.w - 1)], outside)
 
 
+def _from_land(frames, luck):
+    """Warmth of each age from where the plates had carried the land: land near the poles holds ice, which reflects
+    sunlight and cools the world. `luck`, a fifth of it, stands for the volcanoes nobody can reconstruct."""
+    def polar(e):
+        lat = 90 - (np.arange(len(e)) + .5) * 180 / len(e)
+        area = np.cos(np.radians(lat))
+        return float(((e > 0).mean(1) * area * (np.abs(lat) > 60)).sum() / area.sum())
+
+    share = {f["t"] // EVERY: polar(f["elevation"]) for f in frames if not f["t"] % EVERY}
+    at = sorted(share)
+    cooled = np.interp(np.arange(len(luck)), at, [share[n] for n in at])
+    hot = np.clip(100 * (cooled[0] - cooled) + .2 * luck, -6, 15)
+    hot[0] = 0
+    return np.round(hot, 1)
+
+
 def past_climates(frames, plates, warming=0., tilt=23.4, say=lambda s: None, ground=None, seed=0):
     """What the crust went through, one entry per climate from now into the past. `frames` were simulated backwards.
 
@@ -122,6 +138,8 @@ def past_climates(frames, plates, warming=0., tilt=23.4, say=lambda s: None, gro
     km_x = np.maximum(111.2 * 360 / W * np.cos(np.radians(lat)), 1.)
     poles = {p.id: (p.pole_lat, p.pole_lon) for p in plates}
     out, hot = [], warmer(seed)
+    if seed:                                                # history 0 keeps the real Earth's reconstruction
+        hot = _from_land(frames, hot)
     level = sea_level(hot, warming)
     la, lo = np.radians(lat)[:, None], np.radians((np.arange(W) + .5) * 360 / W - 180)[None]
     here = np.stack(np.broadcast_arrays(np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)), -1)

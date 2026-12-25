@@ -52,6 +52,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
+import kernels
 from PIL import Image, ImageDraw
 
 LAND, SEA_FLOOR = 400.0, -4000.0   # m, used when all we are given is a land mask
@@ -164,6 +165,10 @@ def _neighbours(H, W):
 
 def _grow(mask, n):
     """Spread a mask by n cells in all 8 directions (a row pass then a column pass)."""
+    if kernels.call:
+        mask = np.array(mask, bool, order="C")
+        kernels.call("grow", mask, *mask.shape, n)
+        return mask
     for _ in range(n):
         tall = mask.copy()
         tall[1:] |= mask[:-1]
@@ -189,12 +194,28 @@ def _fill(owner):
 
 def _smooth(a, n=1, wrap=True):
     """A soft average of a grid with its neighbours, n times. Wraps east-west and over the poles."""
-    a = np.asarray(a, np.float32)
-    half = a.shape[1] // 2
+    a = np.array(a, np.float32)
+    H, W = a.shape
+    if kernels.call:
+        a = np.ascontiguousarray(a)
+        kernels.call("smooth", a, H, W, n)
+        return a
+    half = W // 2
+    # Scratch grids with a margin, instead of four rolled copies per pass.
+    side, over = np.empty((H, W + 2), np.float32), np.empty((H + 2, W), np.float32)
     for _ in range(n):
-        a = (np.roll(a, 1, 1) + 2 * a + np.roll(a, -1, 1)) / 4
-        north, south = np.roll(a[:1], half, 1), np.roll(a[-1:], half, 1)
-        a = (np.concatenate([north, a[:-1]]) + 2 * a + np.concatenate([a[1:], south])) / 4
+        side[:, 1:-1], side[:, 0], side[:, -1] = a, a[:, -1], a[:, 0]
+        a *= 2
+        a += side[:, :-2]
+        a += side[:, 2:]
+        a *= .25
+        over[1:-1] = a
+        over[0, half:], over[0, :half] = a[0, :W - half], a[0, W - half:]
+        over[-1, half:], over[-1, :half] = a[-1, :W - half], a[-1, W - half:]
+        a *= 2
+        a += over[:-2]
+        a += over[2:]
+        a *= .25
     return a
 
 
@@ -642,7 +663,7 @@ def _closing(owner, below, V, omega):
     return out
 
 
-def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
+def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0, gravity=1.):
     """Move the plates and return frames, starting with t = 0 (keys: see the module docstring).
 
     `plate_id` holds Plate.id values. Plate masks must have the elevation grid's shape
@@ -650,8 +671,7 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
     """
     if not (np.isfinite(myr) and np.isfinite(step) and step > 0 and myr >= 0):
         raise ValueError("step must be above 0 and myr must not be negative.")
-    if myr / step > MAX_FRAMES - 1:
-        raise ValueError(f"That is more than {MAX_FRAMES} frames. Use a larger step or a shorter time.")
+    step = max(step, myr / (MAX_FRAMES - 1))     # a very long run takes longer steps
     start = _elevation_of(world_or_elevation_grid)
     H, W = start.shape
     if plates is None:
@@ -831,7 +851,7 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0):
 
         if k:                                             # t = 0 stays exactly as given
             e = np.where(e > 0, e, -ocean_depth(a))
-        e = np.minimum(e, PEAK).astype(np.float32)
+        e = np.minimum(e, PEAK / max(gravity, .36)).astype(np.float32)     # rock sags under its own weight
 
         list(POOL.map(keep, range(n)))
         frames.append({"t": k * step, "elevation": e.reshape(H, W), "plate_id": ids[top].reshape(H, W),

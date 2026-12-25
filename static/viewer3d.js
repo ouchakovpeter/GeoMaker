@@ -847,6 +847,7 @@
         "&deg;</span>",
       "  </label>",
       '  <span class="gv3d-divider" aria-hidden="true"></span>',
+      '  <button type="button" class="gv3d-btn" data-action="play" hidden>Play / pause history</button>',
       '  <button type="button" class="gv3d-btn" data-action="spin" aria-pressed="false">Auto-spin</button>',
       '  <button type="button" class="gv3d-btn" data-action="grid" aria-pressed="false">Lat/Lon grid</button>',
       '  <button type="button" class="gv3d-btn" data-action="north">Reset north</button>',
@@ -1575,7 +1576,8 @@
     }
   }
 
-  async function open(colorImage, heightImage) {
+  // onPlay: given by the timeline, to start and pause its movie from here.
+  async function open(colorImage, heightImage, onPlay) {
     if (typeof document === "undefined") {
       throw new Error("GeoViewer3D.open requires a browser DOM.");
     }
@@ -1627,6 +1629,9 @@
     }
 
     const s = state;
+    const play = s.dom.overlay.querySelector('[data-action="play"]');
+    play.hidden = !onPlay;
+    play.onclick = onPlay || null;
     if (!s.renderer) {
       showStatus(s.dom, "Loading 3D globe...", false);
     }
@@ -1671,5 +1676,19 @@
   global.GeoViewer3D = {
     open: open,
     close: close,
+    isOpen: function () {
+      return state !== null;
+    },
+    // The canvases given to open() have been drawn on again. Mipmaps of a picture that changes
+    // every frame cost more than they are worth.
+    refresh: function () {
+      if (!state) return;
+      [state.colorTex, state.heightTex].forEach(function (tex) {
+        if (!tex) return;
+        tex.generateMipmaps = false;
+        tex.minFilter = 1006; // THREE.LinearFilter
+        tex.needsUpdate = true;
+      });
+    },
   };
 })(typeof window !== "undefined" ? window : globalThis);

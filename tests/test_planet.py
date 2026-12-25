@@ -42,8 +42,8 @@ def test_small_hot_world_loses_its_air():
 
 
 def test_inputs_are_clamped_and_validated():
-    p = pl.planet(radius=99, pressure=-1, tilt="45", density=None)
-    assert p["inputs"]["radius"] == 2.5 and p["inputs"]["pressure"] == 0 and p["inputs"]["tilt"] == 45
+    p = pl.planet(radius=1e9, pressure=-1, tilt="45", density=None)
+    assert p["inputs"]["radius"] == 1000 and p["inputs"]["pressure"] == 0 and p["inputs"]["tilt"] == 45
     for bad in ("big", float("nan"), float("inf"), [1], 10 ** 400):
         with pytest.raises(ValueError):
             pl.planet(radius=bad)
@@ -109,3 +109,14 @@ def test_following_the_suggested_fixes_always_works():
                             break
                         chosen.update(found[0]["change"])
                     assert not found, (liquid, life, atmosphere, chosen, found)
+
+
+def test_stars_and_what_they_do():
+    assert pl.planet()["star_life"] == pytest.approx(10) and pl.planet()["inputs"]["star_mass"] == 1
+    for brightness in (1e-9, .01, .5, 1, 5, 100, 1e9):
+        assert pl.luminosity(pl.star_mass(brightness)) == pytest.approx(brightness, rel=.1)
+    assert pl.planet(brightness=5)["star_life"] < 10 < pl.planet(brightness=.2)["star_life"]
+    assert pl.planet(star_mass=2)["inputs"]["brightness"] == pytest.approx(16)
+    red = pl.world(star_mass=.2, distance=.072)
+    assert red["tidally_locked"] and red["flares"] and not pl.planet()["tidally_locked"]
+    assert pl.planet(radius=2)["heat_life"] > pl.planet()["heat_life"] > pl.planet(radius=.5)["heat_life"]

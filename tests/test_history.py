@@ -108,7 +108,7 @@ def test_your_own_map_plates_and_a_plain_planet():
     from geomaker import World
     from planet import planet
     fine = two_lands().repeat(2, 0).repeat(2, 1)
-    h = build(World(fine > 0, 90, -90), planet=planet(), age=.5, species=[dict(MINE[0], start=9000)])
+    h = build(World(fine > 0, 90, -90), planet=planet(), species=[dict(MINE[0], start=9000)])
     assert h.t_ocean < h.t_life < h.t_oxygen < h.t_complex and "Hopper" in " ".join(h.notes)
     assert h.state(h.age)["land"].any()
     mine = build(fine, plates=make_plates(fine, seed=2, n=4), age=.5)
@@ -116,7 +116,7 @@ def test_your_own_map_plates_and_a_plain_planet():
 
 
 @pytest.mark.parametrize("bad", [dict(elevation=np.zeros((10, 10))), dict(elevation=np.full((90, 180), np.nan)),
-                                 dict(age=100), dict(age="old"), dict(seed=-1), dict(seed=1.5), dict(planet={}),
+                                 dict(age=-1), dict(age="old"), dict(seed=-1), dict(seed=1.5), dict(planet={}),
                                  dict(species=[{"name": "x"}])])
 def test_bad_input(bad):
     with pytest.raises(ValueError):
@@ -127,3 +127,49 @@ def test_bad_input(bad):
 def test_bad_time(earth, t):
     with pytest.raises(ValueError):
         earth.state(t)
+
+
+def test_every_kind_descends_and_generations_add_up(earth):
+    by_id = earth.species
+    assert [sp["id"] for sp in by_id if sp["parent"] is None and not sp["yours"]] == [0]
+    for sp in by_id:
+        if sp["parent"] is not None:
+            parent = by_id[sp["parent"]]
+            assert sp["gen"] == parent["gen"] + 1 and parent["born"] <= sp["born"]
+            assert parent["died"] is None or parent["died"] >= sp["born"]
+    assert max(sp["gen"] for sp in by_id) >= 10
+    assert max(by_id[s["id"]]["gen"] for s in earth.state(earth.age)["species"]) >= 10
+    assert all(row["gen"] >= 1 for row in earth.tree())
+
+
+def test_earth_dates_come_from_conditions(earth):
+    assert earth.t_life == pytest.approx(.7, abs=.15) and earth.t_oxygen == pytest.approx(2.1, abs=.25)
+    assert earth.t_complex == pytest.approx(3.9, abs=.3) and earth.t_land == pytest.approx(4.1, abs=.3)
+    assert 5.5 <= earth.t_dry <= 6.5 and earth.star_end == pytest.approx(10)
+    # The age typed in is only "today": the dates move with the light that implies, not as shares of the age.
+    old = build(two_lands(), planet=world("Earth"), seed=3, age=5)
+    assert old.t_oxygen == pytest.approx(earth.t_oxygen, abs=.2) and old.t_complex == pytest.approx(earth.t_complex, abs=.3)
+    assert all("Because" in e["text"] for e in earth.events if e["kind"] in ("life", "oxygen", "complex", "land"))
+
+
+def test_star_mass_and_planet_size_change_the_lifespan(earth):
+    heavy = build(two_lands(), planet=world(star_mass=1.3, distance=1.69), seed=1)
+    light = build(two_lands(), planet=world(star_mass=.7, distance=.49), seed=1)
+    assert heavy.star_end < earth.star_end < light.star_end and heavy.end < earth.end < light.end
+    assert heavy.t_complex is None and any("not long enough" in n for n in heavy.notes)
+    small = build(two_lands(), planet=world(radius=.6, density=.8), seed=1)
+    assert small.t_still < earth.t_still and small.air_gone and small.end < earth.end
+    assert small.state(small.end)["atmosphere"]["pressure"] == 0
+
+
+def test_ranges_between_moments_stay_on_their_own_ground(earth):
+    times = [t for t, _ in earth.moments]
+    seen = {"walk": 0, "swim": 0}
+    for t in [(a + b) / 2 for a, b in zip(times, times[1:])] + [earth.age - .013]:
+        now = earth.state(t)
+        land = now["land"].ravel()
+        for s in now["species"]:
+            swims = s["movement"] == "swim"
+            assert all(land[c] != swims for c in s["range"]), (t, s["name"])
+            seen["swim" if swims else "walk"] += len(s["range"])
+    assert min(seen.values()) > 0
