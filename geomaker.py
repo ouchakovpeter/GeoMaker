@@ -22,6 +22,8 @@ This is a simplified climate model for worldbuilding, not a scientific one.
 """
 
 import math
+import os
+import re
 from functools import lru_cache
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
@@ -33,6 +35,9 @@ from minerals import ROCKS, fault_belts, material_map
 from fossils import low_ground, on_globe, past_climates
 from nature import COVER, resource_map
 from sand import ROCK as SAND_ROCKS, SHADES, sands
+from planet import ATMOSPHERES, INPUTS as PLANET_INPUTS, LIQUIDS, LIVES, PRESETS, world as planet_world
+
+STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 # ===========================================================================
 # 1. KÖPPEN CLASSES
@@ -211,7 +216,8 @@ class World:
     """A land mask plus planet settings. `simulate` turns terrain into climate."""
 
     def __init__(self, land, top=85., bottom=-85., projection="equirectangular",
-                 warming=0., tilt=23.4, max_cells=170, wrap=None, mild=0.):
+                 warming=0., tilt=23.4, max_cells=170, wrap=None, mild=0., size=1.):
+        self.size = float(size)                # the planet's radius, Earth = 1
         self.top, self.bottom = float(top), float(bottom)
         self.projection, self.warming, self.tilt, self.mild = projection, float(warming), float(tilt), float(mild)
         if not -90 <= self.bottom < self.top <= 90:
@@ -254,6 +260,7 @@ class World:
         self.wrap = self.lon_span > 340
         self.dy = np.maximum(deg * 111.2, .05)
         self.dx = np.maximum(self.lon_span / w * 111.2 * np.cos(np.radians(self.lat)), .05)
+        self.dy, self.dx = self.dy * self.size, self.dx * self.size
         self.north = np.broadcast_to((self.lat >= 0)[:, None], (h, w))
         self.geography()
         self.winds()
@@ -1789,13 +1796,16 @@ def ball_noise(v, cells, rng, octaves=5, fade=.5):
 WORLD_KINDS = ["Continents", "One big continent", "Islands"]       # kind of random world n: WORLD_KINDS[n % 3]
 
 
-def random_land(n, H=700, W=1400):
-    """The land of random world number n, on a 2:1 map of the whole planet. The same number always gives the same land."""
-    rng, kind = np.random.default_rng([4711, n]), n % 3
+def random_land(n, H=700, W=1400, kind=None, share=None, water=0.):
+    """The land of random world number n, on a 2:1 map of the whole planet. The same number always gives the same land.
+    `kind` (a place in WORLD_KINDS) and `share` of land (0 to 1) replace what the number would pick;
+    `water` is the sea level in metres above or below the usual one."""
+    rng, kind = np.random.default_rng([4711, n]), n % 3 if kind is None else kind
     lat, lon = np.radians(90 - (np.arange(H) + .5) * 180 / H)[:, None], np.radians((np.arange(W) + .5) * 360 / W - 180)[None]
     v = np.stack(np.broadcast_arrays(np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)), -1).astype(np.float32)
     count = int([rng.integers(4, 8), rng.integers(3, 6), rng.integers(13, 23)][kind])
-    share = [rng.uniform(.24, .35), rng.uniform(.22, .31), rng.uniform(.08, .16)][kind]            # of the planet
+    own = [rng.uniform(.24, .35), rng.uniform(.22, .31), rng.uniform(.08, .16)][kind]            # of the planet
+    share = float(np.clip((own if share is None else share) - water / 20000, .02, .95))
     # The middles of the continents, kept apart from each other and mostly away from the poles.
     mids, tries = [], 0
     while len(mids) < count:
@@ -1841,6 +1851,125 @@ def random_land(n, H=700, W=1400):
         size = np.bincount(lab.ravel(), area * (40000 / W) * (20000 / H), k + 1)
         land[(lab > 0) & (size[lab] < least)] = not want
     return land
+
+
+def world_settings(given):
+    """The settings of the procedural world generator, checked. What is left out stays out."""
+    if not isinstance(given, dict):
+        raise ValueError("The world settings are missing.")
+    seed = given.get("seed")
+    if not isinstance(seed, int) or isinstance(seed, bool) or not 1 <= seed <= 999999:
+        raise ValueError("A world number is a whole number from 1 to 999999.")
+    out = {"seed": seed}
+    if given.get("kind") not in (None, ""):
+        if given["kind"] not in range(len(WORLD_KINDS)):
+            raise ValueError("Pick a kind of world from the list.")
+        out["kind"] = int(given["kind"])
+    for name, (low, high) in {"plates": (3, 20), "land": (5, 70), "age": (.5, 10), "mountains": (.2, 2)}.items():
+        if given.get(name) not in (None, ""):
+            try:
+                v = float(given[name])
+            except (TypeError, ValueError, OverflowError):
+                v = math.nan
+            if not math.isfinite(v):
+                raise ValueError(f"{name} must be a number")
+            out[name] = min(max(v, low), high)
+    out.update((k, given[k]) for k in ("preset", "liquid", "life", "atmosphere", *PLANET_INPUTS) if given.get(k) not in (None, ""))
+    return out
+
+
+def plate_count(gen):
+    return int(round(gen.get("plates", 6 + gen["seed"] % 7)))
+
+
+def plate_faults(world, gen, planet):
+    """Tectonics first: plates that move (drift.py), and a fault on every border saying what their motion does there.
+
+    A young world has faster plates, an old one carries more worn-down collision belts. Weak gravity and
+    little erosion let mountains stand taller."""
+    from drift import EARTH_RADIUS, _elevation_of, _unit, make_plates
+    seed, age = gen["seed"], gen.get("age", 4.5)
+    haste = float(np.clip((4.5 / age) ** .4, .6, 2))
+    boost = float(np.clip(gen.get("mountains", 1) / planet["gravity"] / max(planet["erosion"], .3) ** .3, .2, 2.5))
+    start = _elevation_of(world)
+    h, W = world.h, world.w
+
+    def borders(plates):
+        owner = np.zeros(start.shape, int)
+        for p in plates:
+            owner[p.mask != 0] = p.id
+        own = owner[np.arange(h) * start.shape[0] // h][:, np.arange(W) * start.shape[1] // W]
+        spin_ = [math.radians(p.speed) * _unit(p.pole_lat, p.pole_lon) for p in plates]
+        for path in _trace(own, world.wrap):
+            def length(q):
+                return sum(math.hypot((b[1] - a[1]) * world.dx[min(a[0], h - 1)], (b[0] - a[0]) * world.dy[min(a[0], h - 1)])
+                           for a, b in zip(q, q[1:]))
+            cut = max(1, round(length(path) / 6500))
+            for c in range(cut):
+                seg = path[c * (len(path) - 1) // cut:(c + 1) * (len(path) - 1) // cut + 1]
+                km = length(seg)
+                if len(seg) < 3 or km < 120:
+                    continue
+                sides, landed = ([], []), [0., 0.]                  # plate and land to the right and to the left
+                for (ay, ax), (by, bx) in zip(seg, seg[1:]):
+                    for k, way in enumerate((.5, -.5)):
+                        y = min(max(int(math.floor((ay + by) / 2 + way * (bx - ax))), 0), h - 1)
+                        x = int(math.floor((ax + bx) / 2 - way * (by - ay))) % W
+                        sides[k].append(own[y, x])
+                        landed[k] += world.land[y, x] / (len(seg) - 1)
+                right, left = (max(set(q), key=q.count) for q in sides)
+                y, x = seg[len(seg) // 2]
+                la, lo = math.radians(float(world.row_lat(y / h))), math.radians((x / W - .5) * world.lon_span)
+                v = np.cross(spin_[right] - spin_[left], _unit(math.degrees(la), math.degrees(lo))) * EARTH_RADIUS / 10 * haste
+                east = np.array([-math.sin(lo), math.cos(lo), 0])
+                north = np.array([-math.sin(la) * math.cos(lo), -math.sin(la) * math.sin(lo), math.cos(la)])
+                rel = np.array([v @ east, -v @ north])              # cm/yr, x to the east and y to the south
+                t = np.array([(seg[-1][1] - seg[0][1]) * world.dx[min(y, h - 1)], (seg[-1][0] - seg[0][0]) * world.dy[min(y, h - 1)]])
+                t = t / max(np.hypot(*t), 1e-6)
+                yield seg, km, rel, t, landed[0], landed[1], int(right), int(left)
+
+    def line(seg, km, kind, side, speed, age_, note):
+        a = np.array(seg, float)
+        f = _fault(kind, side, speed, age_, *_simplify(a[:, 1] / W, a[:, 0] / h, km, 1500), note)
+        if kind != "connect" and round(boost, 2) != 1:
+            f["boost"] = round(boost, 2)
+        return f
+
+    rng = np.random.default_rng(seed)
+    out = []
+    for seg, km, rel, t, R, L, a, b in borders(make_plates(start, seed, plate_count(gen), earth=False)):
+        opening, along = float(rel @ (-t[1], t[0])), float(rel @ t)
+        speed = float(np.hypot(*rel))
+        kind = ("connect" if km < 900 or speed < 1 or a == b else "transform" if abs(opening) < .45 * abs(along)
+                else "diverge" if opening > 0 else "converge")
+        side = 1 if R > L + .12 else -1 if L > R + .12 else (1 if rng.random() < .5 else -1)
+        if kind == "transform":
+            side = -1 if along > 0 else 1
+        verb = {"converge": "push together", "diverge": "pull apart", "transform": "slide past each other"}.get(kind)
+        note = f"Plates {a + 1} and {b + 1} {verb} at {speed:.1f} cm a year." if verb else ""
+        out.append(line(seg, km, kind, side, 5 if kind == "connect" else min(max(speed, 1.5), 10), "active", note))
+    # Borders of an earlier set of plates, where they cross land, are what is left of old collisions.
+    old = [q for q in borders(make_plates(start, seed + 1, plate_count(gen), earth=False)) if min(q[4], q[5]) > .6 and q[1] > 900]
+    for seg, km, *_ in sorted(old, key=lambda q: -q[1])[:int(round(age / 2))]:
+        out.append(line(seg, km, "converge", 1 if rng.random() < .5 else -1, 3, "ancient", "What is left of an old collision."))
+    return out
+
+
+def alien(planet):
+    """True when the ground and seas do not look like Earth's, so the satellite picture needs its own colours."""
+    return bool(planet) and (planet["liquid"], planet["life"], planet["atmosphere"]) != ("water", "carbon", "oxygen")
+
+
+def alien_picture(world, sim, elev, planet):
+    """What another kind of planet looks like from space, in its own colours."""
+    W, H = world.W, world.H
+    sea, land, veg = (np.array(planet["colours"][k], float) for k in ("sea", "land", "vegetation"))
+    big = lambda a: upscale(a, W, H, Image.Resampling.BILINEAR, world.wrap)
+    wet = np.clip(big(sim["P"].sum(0)) / 1200, 0, 1)[..., None] if planet["liquid_present"] else 0
+    ground = land * (1 - wet) + veg * wet
+    ground = ground * shade(elev, float(np.median(world.dy)) * world.h / H, world.wrap)[..., None] + (elev / 9000 * 60)[..., None]
+    rgb = np.where(world.land_hi[..., None], ground, sea)
+    return Image.fromarray(np.uint8(np.clip(rgb, 0, 255)))
 
 
 def upscale(a, W, H, how=Image.Resampling.BICUBIC, wrap=False):
@@ -2427,6 +2556,7 @@ class Tectonics:
             v, age = float(np.clip(f["speed"], 1, 12)), AGES.get(f["age"], 1.)
             worn = 1 + .9 * (1 - age)
             d, j, past = fields[i]
+            tall = age * float(np.clip(f.get("boost", 1), .2, 2.5))            # how high this fault's ground gets
             if f.get("hand"):
                 knots = np.arange(len(f["pts"]))
                 get = lambda k, lo, hi: np.interp(L["knot"], knots, [min(hi, max(lo, float(q.get(k) or 0))) for q in f["pts"]])
@@ -2459,14 +2589,14 @@ class Tectonics:
             peaks = {}
             if f["type"] == "converge":
                 # Continent against continent: a high range with a plateau behind it.
-                pk = min(8200, 2900 + 560 * v) * age
+                pk = min(8200, 2900 + 560 * v) * tall
                 span = 260 + 95 * v
                 body = np.exp(-((d - 70) / (125 * worn)) ** 2)
                 table = .60 * step((d - 20) / 45) * step((span - d) / 80) * np.clip((v - 1.5) / 3, 0, 1) * (age > .5)
                 up = np.maximum(up, np.minimum(pk * A * np.maximum(body, table), pk * 1.08) * o * u)
                 peaks["collision"] = (pk, float((L["over"] * L["under"]).mean()))
                 # Ocean floor under a continent: a volcanic range set back from the trench.
-                pk2 = min(6600, 2100 + 480 * v) * age
+                pk2 = min(6600, 2100 + 480 * v) * tall
                 for s, on, off in ((d, o, 1 - u), (-d, u, 1 - o)):
                     rng = np.exp(-((s - ARC_OFFSET) / (88 * worn * wide ** .4)) ** 2)
                     back = .62 * np.exp(-((s - ARC_OFFSET - 210) / 130) ** 2) * np.clip((v - 5) / 4, 0, 1)
@@ -2490,7 +2620,7 @@ class Tectonics:
                 rough = np.maximum(rough, A * age * (np.abs(d) < 700))
             elif f["type"] == "diverge":
                 on = np.minimum(1, o + u)
-                sh = (850 + 210 * v) * age
+                sh = (850 + 210 * v) * tall
                 a = np.abs(d)
                 # One shoulder of a rift is higher than the other, on the side the fault says.
                 shoulders = np.exp(-((a - 95 * wide ** .5) / (62 * wide ** .5)) ** 2) * (1 + .3 * np.tanh(d / 45))
@@ -2503,7 +2633,7 @@ class Tectonics:
                 rough = np.maximum(rough, .6 * A * age * (a < 350))
             else:
                 on = np.maximum(o, u)
-                hgt = (700 + 130 * v) * age
+                hgt = (700 + 130 * v) * tall
                 # Bends push the ground up when the plates slide into them, and let it sink when they slide out.
                 turn = np.degrees(np.unwrap(np.arctan2(L["ty"], L["tx"])))
                 wide_ = max(1, int(round(250 / max(L["s"][1] - L["s"][0], 1))))
@@ -3459,8 +3589,13 @@ class App:
         self.scenes, self.count = {}, 0
         self.shapes, self.parts = {}, {}
         self.worlds = {}               # whole worlds already built, keyed by map and settings
+        self.gen = self.planet = None  # the settings and planet of a generated world
 
     def load(self, q):
+        gen = planet = None
+        if "generate" in q or q.get("gen"):
+            gen = world_settings(q.get("generate", q.get("gen")))
+            planet = planet_world(gen.get("preset"), **{k: v for k, v in gen.items() if k in ("liquid", "life", "atmosphere", *PLANET_INPUTS)})
         empty = q.get("blank")             # a new map, all sea: "equirectangular" or "mercator"
         if empty:
             # Both show the whole planet. A Mercator map up to 85 degrees is almost square.
@@ -3468,6 +3603,10 @@ class App:
             if shape is None:
                 raise ValueError("Pick an equirectangular or a Mercator map.")
             land = np.zeros(shape, bool)
+        elif "generate" in q:
+            self.step = "Making up continents"
+            land = random_land(gen["seed"], kind=gen.get("kind"), share=gen["land"] / 100 if "land" in gen else None,
+                               water=planet["inputs"]["water_level"])
         elif "random" in q:
             n = q["random"]
             if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= 999999:
@@ -3503,8 +3642,14 @@ class App:
         # Only a good map replaces the old one.
         self.land, self.world, self.solver, self.moved = land, None, None, None
         self.memo = {}
+        self.gen, self.planet = gen, planet
         H, W = land.shape
-        return {"w": W, "h": H, "land": b64(land.astype(np.uint8).tobytes())}
+        out = {"w": W, "h": H, "land": b64(land.astype(np.uint8).tobytes())}
+        if gen:
+            # The climate model knows a planet by how much warmer it is than Earth, and by its tilt.
+            out.update(gen=gen, warming=round(min(max(planet["mean_temp"] - 15, -15), 40)), tilt=round(planet["inputs"]["tilt"], 1),
+                       planet={k: planet[k] for k in ("gravity", "mean_temp", "liquid", "seas", "biomes", "warnings", "because", "weather", "creatures")})
+        return out
 
     def height(self, q):
         """Read a heightmap picture and fit it to the open map. Black = 0, white = 65535."""
@@ -3560,8 +3705,8 @@ class App:
         w = self.world
         if np.array_equal(land, w.land_hi):
             return w
-        key = hashlib.sha1(land.tobytes() + repr((w.top, w.bottom, w.projection, w.warming, w.tilt, w.wrap)).encode()).digest()
-        return self.recall(self.shapes, key, lambda: World(land, w.top, w.bottom, w.projection, w.warming, w.tilt, wrap=w.wrap), 4)
+        key = hashlib.sha1(land.tobytes() + repr((w.top, w.bottom, w.projection, w.warming, w.tilt, w.wrap, w.size, self.gen)).encode()).digest()
+        return self.recall(self.shapes, key, lambda: World(land, w.top, w.bottom, w.projection, w.warming, w.tilt, wrap=w.wrap, size=w.size), 4)
 
     def grid(self, sim):
         w = self.world
@@ -3586,7 +3731,7 @@ class App:
         self.land = land
         q = {k: v for k, v in q.items() if k != "land"}
         key = hashlib.sha1(repr(self.land.shape).encode() + self.land.tobytes()
-                           + json.dumps(q, sort_keys=True).encode()).digest()
+                           + json.dumps([q, self.gen], sort_keys=True).encode()).digest()
         out, self.world, self.solver, self.moved, self.memo = self.recall(self.worlds, key, lambda: self.build_world(q), 4)
         return out
 
@@ -3660,7 +3805,8 @@ class App:
         if not self.land.any():
             return self.empty_world(q)
         self.step = "Simulating the climate of your map"
-        w = World(self.land, q["top"], q["bottom"], q["projection"], q["warming"], q["tilt"], wrap=q.get("wrap"))
+        w = World(self.land, q["top"], q["bottom"], q["projection"], q["warming"], q["tilt"], wrap=q.get("wrap"),
+                  size=self.planet["inputs"]["radius"] if self.planet else 1.)
         relief, high, ridge, strokes, full = self.read_cells(w, q)
         zones, cap = self.read_zones(q), None
         climate_first = q.get("priority") == "climate"
@@ -3696,6 +3842,12 @@ class App:
 
     def _suggest(self, q):
         n = int(q.get("seed", 0))
+        if self.gen and (self.world.top, self.world.bottom, self.world.projection) == (90, -90, "equirectangular"):   # plates cover the whole planet
+            if n == 0:
+                self.step = "Setting the plates in motion"
+                faults = plate_faults(self.world, self.gen, self.planet)
+                return {"faults": faults + connect_faults(self.world, faults), "title": f"This world's {plate_count(self.gen)} plates"}
+            n -= 1
         if q.get("earth"):
             if n == 0:
                 faults = earth_faults()
@@ -3781,11 +3933,11 @@ class App:
         tot = np.bincount(np.maximum(sim["K"], 0)[n.land], cells[n.land], len(CLASSES))
         share = tot / tot.sum()
         world = [{"code": CODES[i], "name": CLASSES[i][1], "colour": "#%02x%02x%02x" % CLASSES[i][2],
-                  "biome": BIOMES[BIOME_OF[i]][0], "share": round(float(share[i]) * 100, 1)}
+                  "biome": self.planet["biomes"][BIOME_OF[i]] if self.planet else BIOMES[BIOME_OF[i]][0], "share": round(float(share[i]) * 100, 1)}
                  for i in np.argsort(-share) if share[i] > .001]
         kept = [i for i, f in enumerate((q["faults"] or [])[:200]) if f["type"] in FAULTS and len(f["pts"]) > 1]
         self.step = "Following the water downhill"
-        water, flows = waters(n, sim, elev if full else ground, not full)
+        water, flows = waters(n, self.rain_for_rivers(sim), elev if full else ground, not full)
         return {"water": water, "scene": self.remember(n, sim, elev, flows),
                 "land": b64(n.land_hi.astype(np.uint8).tobytes()), "images": dict(zip(imgs, POOL.map(png, imgs.values()))),
                 "height16": height_png(h16), "top": round(top), "grid": self.grid(sim), "final": b64(sim["K"].astype("<i2").tobytes()),
@@ -3840,6 +3992,10 @@ class App:
                 text.append(f"{say}: {CODES[pair // 100]} becomes {CODES[pair % 100]}.")
         return {"title": title, "text": text, "km": round(info["len"], -1)}
 
+    def rain_for_rivers(self, sim):
+        """A world without a liquid on it has no rivers."""
+        return dict(sim, P=sim["P"] * 0) if self.planet and not self.planet["liquid_present"] else sim
+
     def need_map(self):
         if self.land is None:
             raise ValueError("Open a map first.")
@@ -3862,6 +4018,7 @@ class App:
     # -- satellite pictures and faults on request ----------------------------------
     def remember(self, *scene):
         """Keep a finished world, so that its satellite pictures can be drawn when someone asks."""
+        scene[0].planet = self.planet
         self.count += 1
         self.scenes[self.count] = scene
         while len(self.scenes) > 20:
@@ -3890,7 +4047,8 @@ class App:
         parts, told = self.recall(self.parts, key, ground, 2)
         self.step = "Taking the satellite picture"
         return self.recall(self.memo, ("satellite", *key, when, clouds, ice),
-                           lambda: {"image": png(satellite(*scene, when, clouds, ice, parts)), "sand": told}, 30)
+                           lambda: {"image": png(alien_picture(*scene[:3], scene[0].planet) if alien(getattr(scene[0], "planet", None))
+                                                 else satellite(*scene, when, clouds, ice, parts)), "sand": told}, 30)
 
     def routes(self, q):
         """Likely travel routes and ocean currents of a finished world, worked out when someone asks.
@@ -4089,7 +4247,7 @@ class App:
             if space:
                 from drift import enlarge, _smooth
                 e = np.where(enlarge(_smooth(e > 0, 1), 3) > .5, np.maximum(enlarge(np.maximum(e, 0), 3), 30), -1)
-            n = World(e > 0, 90, -90, "equirectangular", self.world.warming, self.world.tilt)
+            n = World(e > 0, 90, -90, "equirectangular", self.world.warming, self.world.tilt, size=self.world.size)
             e = np.where(n.land_hi, e, 0)
             sim = n.simulate(*terrain_cells(n, e))
             k = natural_look(n, np.where(n.land, sim["K"], -1))
@@ -4126,7 +4284,7 @@ class App:
         made = hold_down(w, made, self.solver.zones, res["over"])
         if full:
             made = np.where(w.land_hi, np.maximum(made, 5), 0)
-        water, flows = waters(w, sim, made, not full)
+        water, flows = waters(w, self.rain_for_rivers(sim), made, not full)
         self.step = "Tracing the mountains as fault lines"
         shown = np.asarray(h16).astype(float) / 65535 * 9000
         return {"water": water, "scene": self.remember(w, sim, shown, flows), "faults": main_faults(faults_from_terrain(w, *one_body(w, sim["high"], sim["ridge"], self.solver.brushed)), w), "lowered": res["lowered"],
@@ -4191,6 +4349,10 @@ label.r select,label.r input[type=number]{flex:1;min-width:0;padding:4px 6px;bor
 @keyframes s{to{transform:rotate(1turn)}}@media(prefers-reduced-motion:reduce){#busy::before{animation-duration:6s}}
 #start{position:absolute;inset:0;overflow:auto;display:grid;place-content:safe center;justify-items:center;gap:12px;color:#fff;text-align:center;padding:20px}
 #start .rand{display:grid;gap:9px;justify-items:center;margin-bottom:8px}#start .rand b{font-size:23px}#start select{padding:7px 8px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink);font-size:14px}
+#start input[type=number]{width:130px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink)}
+#start.over{background:#1c344af5}#start summary{cursor:pointer}#start summary:hover,#pInfo summary:hover,#view3d:hover:not(:disabled),#rGo:hover{color:#e5484d}
+#gMore{display:grid;grid-template-columns:1fr 1fr;gap:0 16px;max-width:560px;text-align:left}#gMore label.r span{width:120px}#gMore select,#gMore input{color:var(--ink);min-width:0;flex:1}
+#pInfo p{margin:5px 0}#pInfo .warn{color:var(--warn)}#pInfo button:hover{color:#e5484d;border-color:#e5484d}
 #start p{max-width:430px;margin:0;color:#d4dfe6}#start h1{font-size:23px;margin:0}
 #map{visibility:hidden}#driftImg{position:absolute;inset:0;background:var(--sea) repeat-x center;touch-action:none;cursor:grab}
 #stage:has(#driftImg:not([hidden])) :is(#map,#over,#zoom){visibility:hidden}
@@ -4215,7 +4377,7 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 </style></head><body>
 <header><b>GeoMaker</b>
 <div class="seg" role="group" aria-label="Mode"><button data-mode="paint" aria-pressed="true">Climates → mountains</button><button data-mode="fault" aria-pressed="false">Faults → climates</button><button data-mode="wish" aria-pressed="false" title="Sketch climates on an empty map. The program works out the land, the latitudes and the mountains.">Climates → whole world</button><button data-mode="shape" aria-pressed="false" title="Draw the land itself, in black and white">Draw land</button><button id="goTravel" aria-pressed="false" title="Plot where people would likely travel in this world">Travel routes</button><button id="goMat" aria-pressed="false" title="Show where metals, stone, fuel and salt would be found">Material distribution</button><button id="goNat" aria-pressed="false" title="Show forests, fertile land, fresh water and where crops such as rubber would grow">Natural resources</button></div>
-<select id="new" aria-label="New map"><option value="">New map…</option><option value="random">Random world</option><option value="number">Random world by number…</option><option value="equirectangular">Empty, equirectangular (2:1)</option><option value="mercator">Empty, Mercator (square)</option></select><button id="open">Open map</button><button id="addH" disabled title="Start from the terrain in a black and white heightmap">Add heightmap</button><button id="earth">Sample Earth</button><button id="swap" disabled title="Use this if your land is black and your sea is white">Swap land/sea</button>
+<select id="new" aria-label="New map"><option value="">New map…</option><option value="random">Procedural world generator…</option><option value="number">Procedural world by number…</option><option value="equirectangular">Empty, equirectangular (2:1)</option><option value="mercator">Empty, Mercator (square)</option></select><button id="open">Open map</button><button id="addH" disabled title="Start from the terrain in a black and white heightmap">Add heightmap</button><button id="earth">Sample Earth</button><button id="view3d" disabled title="Look at this map wrapped around a globe">3D globe</button><button id="swap" disabled title="Use this if your land is black and your sea is white">Swap land/sea</button>
 <span class="gap"></span>
 <button id="saveP" disabled>Save project</button><button id="loadP">Load project</button>
 <select id="exp" disabled aria-label="Export"><option value="">Export…</option><option value="bw">Black and white silhouette (PNG)</option><option value="height">Heightmap, 16-bit (PNG)</option><option value="climate">Climate map (PNG)</option><option value="biomes">Biome map (PNG)</option><option value="sat">Satellite picture (PNG)</option><option value="terrain">Terrain map (PNG)</option><option value="water">River map (PNG)</option><option value="travel">Travel map (PNG)</option><option value="mat">Material map (PNG)</option><option value="nat">Natural resource map (PNG)</option><option value="rain">Rain map (PNG)</option><option value="temp">Temperature map (PNG)</option><option value="report">Report (TXT)</option></select>
@@ -4331,18 +4493,18 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 <div id="mid"><div id="tabs" role="tablist"></div>
 <div id="stage"><canvas id="map"></canvas><canvas id="over"></canvas>
 <div id="driftImg" role="img" aria-label="Continents after drifting" hidden></div>
-<div id="start"><div class="rand"><b>Get a finished world right away</b><div><select id="rKind" aria-label="Kind of random world"><option value="">Surprise me</option><option value="0">Continents</option><option value="1">One big continent</option><option value="2">Islands</option></select> <button id="rGo" class="main">Make a random world</button></div></div><h1>Or how do you want to build it?</h1><div class="pick"><button data-mode="paint" aria-pressed="true"><b>Start from climates</b>Paint the climates you want. The program finds mountains that cause them, or refuses.</button><button data-mode="fault" aria-pressed="false"><b>Start from faults</b>Draw tectonic faults. The program raises mountains and islands and shows the climates that follow.</button><button data-mode="wish" aria-pressed="false"><b>Start from nothing but climates</b>Sketch climates on an empty map. The program makes the land and finds the latitudes and mountains they need.</button><button data-mode="shape" aria-pressed="false"><b>Draw the land yourself</b>Shape coasts in black and white, on an empty map or on a picture, and save the silhouette.</button></div><p>Then start with an empty map of the whole planet:</p><div><button data-new="equirectangular" class="main">Equirectangular (2:1)</button> <button data-new="mercator" class="main">Mercator (square)</button></div><p>Or open a map with white land and black sea, or try the sample.</p><div><button id="open2" style="color:var(--ink)">Open map</button> <button id="earth2" style="color:var(--ink)">Use rough Earth</button></div></div>
+<div id="start"><div class="rand"><b>Procedural world generator</b><p>Plates and their motion come first; mountains, climates and rivers follow from them. The same world number and settings always give the same world.</p><div><input id="gSeed" type="number" min="1" max="999999" placeholder="Any number" aria-label="World number (seed)"> <select id="rKind" aria-label="Kind of world"><option value="">Surprise me</option><option value="0">Continents</option><option value="1">One big continent</option><option value="2">Islands</option></select> <button id="rGo" class="main">Generate world</button></div><details><summary>More settings (empty means automatic)</summary><div id="gMore"></div></details><button id="gClose" hidden style="color:var(--ink)">Back to the map</button></div><h1>Or how do you want to build it?</h1><div class="pick"><button data-mode="paint" aria-pressed="true"><b>Start from climates</b>Paint the climates you want. The program finds mountains that cause them, or refuses.</button><button data-mode="fault" aria-pressed="false"><b>Start from faults</b>Draw tectonic faults. The program raises mountains and islands and shows the climates that follow.</button><button data-mode="wish" aria-pressed="false"><b>Start from nothing but climates</b>Sketch climates on an empty map. The program makes the land and finds the latitudes and mountains they need.</button><button data-mode="shape" aria-pressed="false"><b>Draw the land yourself</b>Shape coasts in black and white, on an empty map or on a picture, and save the silhouette.</button></div><p>Then start with an empty map of the whole planet:</p><div><button data-new="equirectangular" class="main">Equirectangular (2:1)</button> <button data-new="mercator" class="main">Mercator (square)</button></div><p>Or open a map with white land and black sea, or try the sample.</p><div><button id="open2" style="color:var(--ink)">Open map</button> <button id="earth2" style="color:var(--ink)">Use rough Earth</button></div></div>
 <div id="zoom" role="group" aria-label="Zoom" hidden><button id="zOut" title="Zoom out (-)" aria-label="Zoom out">−</button><button id="zFit" title="Show the whole map (0)">100%</button><button id="zIn" title="Zoom in (+)" aria-label="Zoom in">+</button></div>
 <div id="msg" role="alert" hidden></div><div id="busy" hidden><span></span></div></div>
 <div id="strip"><div id="key" hidden></div></div><div id="info"></div></div>
-<aside id="right"><h2>Planet and map</h2>
+<aside id="right"><div id="pInfo" hidden></div><h2>Planet and map</h2>
 <label class="r"><span>Map shows</span><select id="preset"><option value="90,-90,equirectangular">Whole planet, 2:1 map</option><option value="85,-85,mercator">Whole planet, Mercator</option><option value="65,5,equirectangular">A continent, north</option><option value="-5,-65,equirectangular">A continent, south</option><option value="50,38,equirectangular">Large island, temperate</option><option value="20,8,equirectangular">Large island, tropical</option><option value="custom">Custom latitudes</option></select></label>
 <label class="mut"><input type="checkbox" id="globe" checked> Whole globe: the left and right edges join</label>
 <label class="r"><span>Top latitude</span><input type="number" id="top" min="-90" max="90" value="90"></label>
 <label class="r"><span>Bottom</span><input type="number" id="bottom" min="-90" max="90" value="-90"></label>
 <label class="r"><span>Projection</span><select id="projection"><option value="equirectangular">Equirectangular</option><option value="mercator">Mercator</option></select></label>
 <label class="r"><span>Warming</span><input type="range" id="warming" min="-15" max="40" value="0"><output></output></label>
-<label class="r"><span>Axial tilt</span><input type="range" id="tilt" min="0" max="60" step="0.1" value="23.4"><output></output></label>
+<label class="r"><span>Axial tilt</span><input type="range" id="tilt" min="0" max="90" step="0.1" value="23.4"><output></output></label>
 <p class="mut" id="rNo" hidden></p>
 <p class="mut" id="scale">South latitudes are negative. Earth has 0 °C warming and 23.4° tilt.</p>
 <h2>Move land</h2>
@@ -4421,7 +4583,7 @@ function cell(i){const y=i/W|0,x=i%W;return Math.min(y*world.gh/H|0,world.gh-1)*
 let cellOf=null;
 function tierAt(c,i){return world?world.tier[c*world.gw*world.gh+cellOf[i]]:1}
 function refresh(){
- const ready=!!W&&!!world;$("#rNo").hidden=!rndNo;$("#rNo").textContent=`This started as random world ${rndNo} (${RKINDS[rndNo%3].toLowerCase()}). “Random world by number…” under “New map…” makes it again.`;$("#start").hidden=!!W;$("#zoom").hidden=!W;
+ const ready=!!W&&!!world;$("#rNo").hidden=!rndNo;$("#rNo").textContent=`This started as procedural world ${rndNo} (${RKINDS[gen?.kind??rndNo%3].toLowerCase()}). The same number and settings make it again.`;$("#start").hidden=!!W&&!genOpen;$("#start").classList.toggle("over",!!W);$("#gClose").hidden=!W;$("#view3d").disabled=!W;$("#zoom").hidden=!W;
  $("#swap").disabled=!W;$("#addH").disabled=!world;$("#hPane").hidden=mode!=="paint"||!himp||(base||terrain()).mount!==himp.ref;$$("[data-move]").forEach(b=>{b.disabled=!ready;b.classList.toggle("on2",b.dataset.move===moveMode);b.setAttribute("aria-pressed",b.dataset.move===moveMode)});$("#sPane").hidden=view!=="sat"||!result;waterUI();travelUI();$("#saveP").disabled=!W;$("#solve").disabled=!ready;$("#dRun").disabled=!ready;$("#exp").disabled=!ready;[...$("#exp").options].forEach(o=>o.disabled=!!o.value&&o.value!=="height"&&o.value!=="bw"&&!result);$("#undo").disabled=!undo.length;$("#clear").disabled=!W;
  $$("#tabs button").forEach(b=>{b.setAttribute("aria-selected",b.dataset.v===view);b.disabled=b.dataset.v==="paint"?!W:b.dataset.v==="natural"?!world:!result;
   if(b.dataset.v==="paint")b.textContent=mode==="fault"?"My faults":mode==="wish"?"My sketch":mode==="shape"?"Black and white":"My painting";if(b.dataset.v==="natural")b.textContent=mode==="fault"?"Without mountains":"Natural climate"});
@@ -4570,7 +4732,7 @@ function info(){const el=$("#info");if(!mouse||!world){return}
  el.innerHTML=s}
 
 // loading
-function setMap(j){driftClear();mSeed=0;mSpot=null;stops=[];tUndo=[];tOn=-1;tAdding=false;$("#tAuto").checked=true;clearTimeout(gT);gT=0;W=j.w;H=j.h;land=dec(j.land);paint=new Uint8Array(W*H).fill(255);mount=new Uint16Array(W*H);zone=new Uint8Array(W*H);stale=false;built=null;traceDue=false;handed=false;full=false;base=null;himp=null;auto=natal=lasso=push=pic=null;fland=fs=null;synced=false;fCur=null;moveMode=mv=null;wet=null;wSel=-1;undo=[];result=null;world=null;imgs={};mark=null;view="paint";tect=null;faults=[];fUndo=[];fEdited=false;fSel=-1;pSel=-1;draft=null;seed=0;isEarth=false;rndNo=0;$("#info").textContent="";mouse=null;z=1;ox=NaN;emptyReport();layout()}
+function setMap(j){driftClear();mSeed=0;mSpot=null;stops=[];tUndo=[];tOn=-1;tAdding=false;$("#tAuto").checked=true;clearTimeout(gT);gT=0;W=j.w;H=j.h;land=dec(j.land);paint=new Uint8Array(W*H).fill(255);mount=new Uint16Array(W*H);zone=new Uint8Array(W*H);stale=false;built=null;traceDue=false;handed=false;full=false;base=null;himp=null;auto=natal=lasso=push=pic=null;fland=fs=null;synced=false;fCur=null;moveMode=mv=null;wet=null;wSel=-1;undo=[];result=null;world=null;imgs={};mark=null;view="paint";tect=null;faults=[];fUndo=[];fEdited=false;fSel=-1;pSel=-1;draft=null;seed=0;isEarth=false;rndNo=0;$("#info").textContent="";mouse=null;z=1;ox=NaN;genOpen=false;if(gen&&!j.gen){$("#warming").value=0;$("#tilt").value=23.4}gen=j.gen||null;showPlanet(j.planet);emptyReport();layout()}
 const grid=g=>Object.fromEntries(Object.entries(g).map(([k,v])=>[k,dec16(v)]));
 const keptCells=t=>t?{high:t.high,ridge:t.ridge,m0:enc16(t.m0)}:null;
 async function newWorld(){const t=base||{land,mount,tect,full},q={land:enc(t.land),terrain:t.mount.some(v=>v)?enc16(t.mount):null,full:t.full,kept:keptCells(t.tect),zones:zone.some(v=>v)?enc(zone):null,priority,wrap:$("#globe").checked};for(const k of["top","bottom","warming","tilt"]){if($("#"+k).value==="")throw Error("Fill in both latitudes.");q[k]=+$("#"+k).value}q.projection=$("#projection").value;
@@ -4821,16 +4983,44 @@ $$("[data-w]").forEach(b=>b.onclick=()=>{wTool=b.dataset.w;setView("paint")});$$
 $("#wMargin").oninput=$("#sCut").oninput=refresh;
 // On an empty map the land is made up, so it may grow. A map that somebody opened keeps its coasts unless they say otherwise.
 function wishDefaults(empty){$("#wMargin").value=empty?200:0;$("#wGrow").checked=$("#wSplit").checked=empty}
-// A whole world by chance: coasts, then plates, then mountains and climates. The number decides everything, and its remainder by 3 the kind.
-const RKINDS=/*KINDS*/;
-async function randomWorld(n){if(busy||!sure())return;let ok=false;await work("Making up a world",async()=>{setMap(await api("map",{random:n}));rndNo=n;wishDefaults(false);dirty=false;preset("90,-90,equirectangular");mode="fault";undo=[];fTouched=false;await newWorld();await loadSuggestion();ok=true});
- if(!ok||rndNo!==n)return;await raise();if(result){dirty=false;say(`Random world ${n}. Look around in the tabs above the map, or change its faults, land and climates in the modes at the top.`,9000)}}
-const anyWorld=k=>{const n=1+Math.floor(Math.random()*999990);return k===""?n:n-n%3+3+ +k};
-$("#rGo").onclick=()=>randomWorld(anyWorld($("#rKind").value));
-function askNumber(){const t=prompt("Which world? Type a number from 1 to 999999.",rndNo||"");if(t===null)return;const n=Number(t.trim());if(!t.trim()||!Number.isInteger(n)||n<1||n>999999){say("A world number is a whole number from 1 to 999999.",5000);return}randomWorld(n)}
+// The procedural world generator: coasts, then moving plates, then mountains, climates and rivers. The same settings give the same world.
+const RKINDS=/*KINDS*/,PL=/*PLANET*/,BNAMES=B.map(b=>b[0]);
+let gen=null,genOpen=false;
+{const row=(label,el)=>`<label class="r"><span>${label}</span>${el}</label>`,num=(k,label,ph,min,max)=>row(label,`<input type="number" step="any" data-g="${k}" placeholder="${ph}" min="${min}" max="${max}">`),
+  list=(k,label,none)=>row(label,`<select data-g="${k}"><option value="">${none}</option>${PL[k].map(v=>`<option>${v}</option>`).join("")}</select>`),
+  names={radius:"Size (Earth = 1)",density:"Density (Earth = 1)",water_level:"Water level (m)",rotation_hours:"Day length (hours)",tilt:"Axial tilt (°)",brightness:"Star brightness (Sun = 1)",distance:"Distance from star",pressure:"Air pressure"};
+ $("#gMore").innerHTML=num("plates","Number of plates","6 to 12",3,20)+num("land","Land share (%)","by kind",5,70)+num("age","World age (billion years)",4.5,.5,10)+num("mountains","Mountain strength",1,.2,2)
+  +list("preset","World type","Earth-like")+list("liquid","Seas of","by world type")+list("life","Life","by world type")+list("atmosphere","Air","by world type")
+  +Object.entries(PL.inputs).map(([k,[d,lo,hi]])=>num(k,names[k]||k.replaceAll("_"," "),d,lo,hi)).join("")}
+function genSettings(seed){const g={seed};$$("[data-g]").forEach(e=>{if(e.value!=="")g[e.dataset.g]=e.type==="number"?+e.value:e.value});if($("#rKind").value!=="")g.kind=+$("#rKind").value;return g}
+// What follows from the planet's numbers, and what does not add up.
+function showPlanet(p){const box=$("#pInfo");box.hidden=!p;B.forEach((b,i)=>b[0]=p?p.biomes[i]:BNAMES[i]);if(!p){box.innerHTML="";return}
+ box.innerHTML=`<h2>This planet</h2><p>Gravity ${p.gravity.toFixed(2)} g · about ${Math.round(p.mean_temp)} °C · ${p.seas[0].toLowerCase()}</p>`
+  +p.warnings.map((w,i)=>`<p class="warn">${w.problem} ${w.fix}</p><button data-fix="${i}">Apply this fix</button>`).join("")
+  +`<details><summary>Weather and life</summary>${[...p.weather,...p.creatures].map(w=>`<p><b>${w.name}.</b> ${w.because}</p>`).join("")}</details><details><summary>Why it is like this</summary>${Object.values(p.because).map(t=>`<p>${t}</p>`).join("")}<p>The climate maps follow its temperature (only from 15 °C colder to 40 °C warmer than Earth), tilt and size. Its day length only counts in the lines above.</p></details>`;
+ $$("[data-fix]").forEach(b=>b.onclick=()=>generate({...gen,...p.warnings[b.dataset.fix].change}))}
+async function generate(g){if(busy||!sure())return;let ok=false;await work("Making up a world",async()=>{const j=await api("map",{generate:g});g=j.gen;setMap(j);rndNo=g.seed;wishDefaults(false);dirty=false;preset("90,-90,equirectangular");
+  $("#warming").value=j.warming;$("#tilt").value=j.tilt;$("#isl").checked=true;mode="fault";undo=[];fTouched=false;await newWorld();await loadSuggestion();ok=true});
+ if(!ok||rndNo!==g.seed)return;await raise();if(result){dirty=false;say(`World ${g.seed}. Look around in the tabs above the map, or change its faults, land and climates in the modes at the top.`,9000)}}
+const anySeed=()=>1+Math.floor(Math.random()*999999);
+function seeded(t){const n=Number(t.trim());if(!t.trim()||!Number.isInteger(n)||n<1||n>999999){say("A world number is a whole number from 1 to 999999.",5000);return}generate(genSettings(n))}
+$("#rGo").onclick=()=>$("#gSeed").value===""?generate(genSettings(anySeed())):seeded($("#gSeed").value);
+function askNumber(){const t=prompt("Which world? Type a number from 1 to 999999. It is made with the settings of the generator.",rndNo||"");if(t!==null)seeded(t)}
+$("#gClose").onclick=()=>{genOpen=false;refresh()};
+
+// The globe wants pictures of the whole planet with even latitudes, so each row takes the map's row at the same latitude.
+function toGlobe(src,fill){const c=document.createElement("canvas");c.width=2048;c.height=1024;const g=c.getContext("2d"),L=world.lat,span=world.lonspan>340?360:world.lonspan,sw=src.naturalWidth||src.width,sh=(src.naturalHeight||src.height)/L.length;
+ g.fillStyle=fill;g.fillRect(0,0,2048,1024);
+ for(let y=0,r=0;y<1024;y++){const lat=90-(y+.5)*180/1024;if(lat>L[0]+.5||lat<L[L.length-1]-.5)continue;while(r<L.length-1&&Math.abs(L[r+1]-lat)<=Math.abs(L[r]-lat))r++;g.drawImage(src,0,r*sh,sw,sh,(360-span)/720*2048,y,span/360*2048,1)}
+ return c}
+const loadViewer=()=>window.GeoViewer3D?Promise.resolve():new Promise((ok,no)=>{const s=document.createElement("script");s.src="static/viewer3d.js";s.onload=ok;s.onerror=()=>{s.remove();no(Error("The 3D globe could not be loaded."))};document.head.append(s)});
+function groundPicture(){const c=document.createElement("canvas");c.width=W;c.height=H;const g=c.getContext("2d"),im=g.createImageData(W,H),d=im.data;for(let i=0,p=0;i<W*H;i++,p+=4){d[p]=d[p+1]=d[p+2]=land[i]?Math.max(1,mount[i]/9000*255):0;d[p+3]=255}g.putImageData(im,0,0);return c}
+$("#view3d").onclick=()=>work("Preparing the globe",async()=>{await follow(true);if(stale||!world)await newWorld();await loadViewer();let colour=map,high;
+ if(result){colour=await satPicture({when:"year",clouds:false,ice:0,seed:mSeed});high=new Image;high.src="data:image/png;base64,"+result.height16;await high.decode()}else{drawNow();high=groundPicture()}
+ await window.GeoViewer3D.open(toGlobe(colour,"#1c344a"),toGlobe(high,"#000"))});
 function newMap(p){if(sure())work("Making an empty map",async()=>{setMap(await api("map",{blank:p}));wishDefaults(true);dirty=false;preset(p==="mercator"?"85,-85,mercator":"90,-90,equirectangular");if(mode==="paint")setTool("dry");await newWorld();
  say({paint:"An empty map. Draw some land first, then paint climates on it.",fault:"An empty map. Faults need land to work on, so draw some in “Draw land” first.",wish:"Pick a climate on the left and draw it anywhere.",shape:"Draw your land in white."}[mode],6000)})}
-$("#new").onchange=e=>{const v=e.target.value;e.target.value="";if(!v||busy)return;v==="random"?randomWorld(anyWorld($("#rKind").value)):v==="number"?askNumber():newMap(v)};$$("[data-new]").forEach(b=>b.onclick=()=>newMap(b.dataset.new));
+$("#new").onchange=e=>{const v=e.target.value;e.target.value="";if(!v||busy)return;v==="random"?(genOpen=true,refresh()):v==="number"?askNumber():newMap(v)};$$("[data-new]").forEach(b=>b.onclick=()=>newMap(b.dataset.new));
 function sketchDown(e){over.setPointerCapture(e.pointerId);snap();makeGrain();land=land.slice();if(fland)fland=fland.slice();if(auto)auto=auto.slice();if(natal)natal=natal.slice();down=true;last=pos(e);clearInterval(holdT);
  if(mode==="shape"){if(sTool==="outline"||sTool==="cut"){lasso=[last];return}if(sTool==="fill"){fillAt(last);draw();return}
   if(sTool==="push"){const u=undo.at(-1);push={U:new Float32Array(W*H),V:new Float32Array(W*H),land:u.land,mount:u.mount,paint:u.paint,zone:u.zone};return}
@@ -5158,10 +5348,10 @@ $("#exp").onchange=e=>{const v=e.target.value;e.target.value="";if(!v||!world||b
  else if(v==="travel")work("Finding the easiest ways between the places",async()=>{await getTravel();dl("travel map.png",travelPicture())});
  else if(v==="water")riverPicture().then(u=>dl("river map.png",u));
  else dl({climate:"climate map",biomes:"biome map",terrain:"terrain map",rain:"rain map",temp:"temperature map"}[v]+".png","data:image/png;base64,"+result.images[v])};
-$("#saveP").onclick=async()=>{await follow(true);const s={};for(const k of["top","bottom","projection","warming","tilt","preset","wMargin"])s[k]=$("#"+k).value;s.globe=$("#globe").checked;text("geomaker project.json",JSON.stringify({app:"koppen",w:W,h:H,land:enc(land),paint:enc(paint),terrain:enc16(mount),full,auto:auto?enc(auto):null,natal:natal?enc16(natal):null,fland:fland?enc(fland):null,fs:fs?{done:fs.done,sync:enc16(fs.sync)}:null,synced,traceDue,fEdited,zone:enc(zone),priority,handed,faults,stops,likely:$("#tAuto").checked,mSeed,picks:{mat:[...picks.mat.on],nat:[...picks.nat.on]},tect:tect?{...tect,m0:enc16(tect.m0)}:null,isEarth,rndNo,seed,mode,s}),"application/json");dirty=false};
+$("#saveP").onclick=async()=>{await follow(true);const s={};for(const k of["top","bottom","projection","warming","tilt","preset","wMargin"])s[k]=$("#"+k).value;s.globe=$("#globe").checked;text("geomaker project.json",JSON.stringify({app:"koppen",w:W,h:H,land:enc(land),paint:enc(paint),terrain:enc16(mount),full,auto:auto?enc(auto):null,natal:natal?enc16(natal):null,fland:fland?enc(fland):null,fs:fs?{done:fs.done,sync:enc16(fs.sync)}:null,synced,traceDue,fEdited,zone:enc(zone),priority,handed,faults,stops,gen,likely:$("#tAuto").checked,mSeed,picks:{mat:[...picks.mat.on],nat:[...picks.nat.on]},tect:tect?{...tect,m0:enc16(tect.m0)}:null,isEarth,rndNo,seed,mode,s}),"application/json");dirty=false};
 $("#loadP").onclick=()=>$("#fPro").click();
 $("#fPro").onchange=e=>{const f=e.target.files[0];e.target.value="";if(f&&sure())work("Loading project",async()=>{let p;try{p=JSON.parse(await f.text())}catch{}if(p?.app!=="koppen")throw Error("That is not a GeoMaker project.");
- setMap(await api("map",{land:p.land,w:p.w,h:p.h}));paint=dec(p.paint);faults=p.faults||[];if(p.zone)zone=dec(p.zone);
+ setMap(await api("map",{land:p.land,w:p.w,h:p.h,gen:p.gen}));paint=dec(p.paint);faults=p.faults||[];if(p.zone)zone=dec(p.zone);
  stops=(Array.isArray(p.stops)?p.stops:[]).filter(q=>q&&isFinite(q.x)&&isFinite(q.y)).slice(0,40).map(q=>({x:+q.x,y:+q.y,size:+q.size||.6,name:String(q.name||"").slice(0,60)}));$("#tAuto").checked=p.likely!==false;for(const v of["mat","nat"])if(Array.isArray(p.picks?.[v]))picks[v].on=new Set(p.picks[v].map(String));mSeed=Number.isInteger(p.mSeed)&&p.mSeed>=0&&p.mSeed<9999?p.mSeed:0;
  if(p.terrain){mount=decU16(p.terrain);full=!!p.full;tect=p.tect?{...p.tect,m0:decU16(p.tect.m0)}:null;fland=p.fland?dec(p.fland):null;auto=p.auto?dec(p.auto):null;natal=p.natal?decU16(p.natal):null;synced=!!p.synced;traceDue=!!p.traceDue;fEdited=!!p.fEdited;
   if(p.fs)fs={...inStep([]),done:p.fs.done,sync:decU16(p.fs.sync)};else if(!("fs"in p)&&fEdited&&faults.length)fs=inStep(faults)}
@@ -5193,7 +5383,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(b"{}", code=403)
         if self.path == "/":
             info = json.dumps([{"code": c[0], "name": c[1], "rgb": c[2], "need": c[3]} for c in CLASSES])
-            return self.reply(PAGE.replace("/*CLASSES*/", info).replace("/*KINDS*/", json.dumps(WORLD_KINDS)).replace("/*BIOMEOF*/", json.dumps(BIOME_OF.tolist())).replace("/*BIOMES*/", json.dumps([[b[0], b[1]] for b in BIOMES])).encode(), "text/html; charset=utf-8")
+            return self.reply(PAGE.replace("/*PLANET*/", json.dumps({"inputs": PLANET_INPUTS, "preset": list(PRESETS), "liquid": list(LIQUIDS), "life": list(LIVES), "atmosphere": list(ATMOSPHERES)})).replace("/*CLASSES*/", info).replace("/*KINDS*/", json.dumps(WORLD_KINDS)).replace("/*BIOMEOF*/", json.dumps(BIOME_OF.tolist())).replace("/*BIOMES*/", json.dumps([[b[0], b[1]] for b in BIOMES])).encode(), "text/html; charset=utf-8")
+        if self.path.startswith("/static/"):
+            # Only plain file names directly inside static/, so nothing else on this computer can be asked for.
+            name = self.path[len("/static/"):].split("?")[0]
+            file = os.path.join(STATIC, name)
+            kind = {".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".jpg": "image/jpeg"}.get(os.path.splitext(name)[1])
+            if kind and re.fullmatch(r"\w[\w.-]*", name) and os.path.isfile(file):
+                with open(file, "rb") as f:
+                    return self.reply(f.read(), kind + "; charset=utf-8" if kind.startswith("text") else kind)
         if self.path == "/api/progress":
             return self.reply(json.dumps({"step": APP.step}).encode())
         self.reply(b"{}", code=404)
