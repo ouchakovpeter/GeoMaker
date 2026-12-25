@@ -1,6 +1,6 @@
 # GeoMaker
 
-<img width="1020" height="1020" alt="logo" src="https://github.com/user-attachments/assets/12a97d83-6a7e-47bc-87f5-210f46ea411d" />
+<img width="510" height="510" alt="logo" src="https://github.com/user-attachments/assets/12a97d83-6a7e-47bc-87f5-210f46ea411d" />
 
 A worldbuilding tool that connects mountains and climate. It works in several directions, and you can move your work back and forth between them:
 
