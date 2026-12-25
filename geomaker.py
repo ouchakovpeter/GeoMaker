@@ -4254,6 +4254,23 @@ class App:
             done[key] = png(satellite(n, sim, np.maximum(e, 0), None, "year", True) if space else draw_maps(n, sim, k, e)[0]["climate"])
         return {"image": done[key]}
 
+    def species(self, q):
+        """Invented species living through the forward drift of this world (see species.py)."""
+        import species
+        specs = species.check(q.get("species"))        # before the slow part
+        moved = self.drift_run({"faults": q.get("faults"), "terrain": q.get("terrain")})
+        seed = q.get("seed", 0)
+        def say(s):
+            self.step = s
+        def run():
+            out = species.simulate(specs, moved["frames"], moved["plates"], seed=seed, warming=self.world.warming,
+                                   tilt=self.world.tilt, planet=self.planet, say=say)
+            # Heights of every step, black 0 m to white 9,000 m, for the 3D globe.
+            out["heights"] = [png(Image.fromarray(np.where(f["elevation"] > 0, np.clip(f["elevation"] * (255 / 9000), 1, 255), 0)
+                                                  .astype(np.uint8))) for f in moved["frames"]]
+            return out
+        return self.recall(moved.setdefault("life", {}), json.dumps([specs, seed]), run, 4)
+
     def solve(self, q):
         self.need_world()
         return self.recall(self.memo, ("solve", json.dumps(q, sort_keys=True)), lambda: self._solve(q), 8)
@@ -4356,6 +4373,13 @@ label.r select,label.r input[type=number]{flex:1;min-width:0;padding:4px 6px;bor
 #start p{max-width:430px;margin:0;color:#d4dfe6}#start h1{font-size:23px;margin:0}
 #map{visibility:hidden}#driftImg{position:absolute;inset:0;background:var(--sea) repeat-x center;touch-action:none;cursor:grab}
 #stage:has(#driftImg:not([hidden])) :is(#map,#over,#zoom){visibility:hidden}
+#life{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair}
+#stage:has(#life:not([hidden])) :is(#map,#over,#zoom){visibility:hidden}
+#lForm input:not([type=range],[type=checkbox]),#lForm select{flex:1;min-width:0;padding:4px 6px;border:1px solid var(--line);border-radius:5px;background:#fff}
+#lForm select[multiple]{width:100%}
+#lList button{display:flex;gap:8px;align-items:center;width:100%;margin:3px 0;text-align:left}#lList i{width:14px;height:14px;border-radius:3px;flex:none}
+#lTree{width:100%;display:block;font-size:11px}#lTree g{cursor:pointer}#lTree g:hover text,#lTree g:focus-visible text{fill:#e5484d}#lTree g.on rect{fill:#e2efed}
+#lPane .main:hover:not(:disabled){background:#e5484d;color:#fff}#lPane button:hover:not(:disabled):not(.main),#lList button:hover,#lPane summary:hover,#lPane label.mut:hover,#life:focus-visible{color:#e5484d;border-color:#e5484d}
 [hidden]{display:none!important}
 .seg{display:flex;border:1px solid var(--line);border-radius:7px;overflow:hidden}.seg button{border:0;border-radius:0;padding:7px 12px}
 .seg button[aria-pressed=true]{background:var(--ink);color:#fff}
@@ -4418,6 +4442,23 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 <label class="r"><span style="width:44px">To</span><select id="tTo"></select></label>
 <div id="tPlan"></div>
 <h2>Main journeys</h2><p class="mut" id="tT"></p><div id="tList"></div></div>
+<div id="lPane" hidden><h2>Species</h2>
+<p class="mut">Invent living things and watch them spread, split and die out while the continents move for 200 million years.</p>
+<div id="lList"></div>
+<div class="tools"><button id="lAdd">New species</button><button id="lDel">Delete</button></div>
+<div id="lForm" hidden>
+<p class="mut">Click the map to set where it starts. It appears at the time shown on the time slider.</p>
+<label class="r"><span>Name</span><input data-l="name" maxlength="40"></label>
+<label class="r"><span>Latitude</span><input data-l="lat" type="number" min="-90" max="90" step="1"></label>
+<label class="r"><span>Longitude</span><input data-l="lon" type="number" min="-180" max="180" step="1"></label>
+<label class="r"><span>Moves by</span><select data-l="movement"><option value="walk">Walking</option><option value="swim">Swimming</option><option value="fly">Flying</option></select></label>
+<label class="r"><span>Eats</span><select data-l="diet"><option value="plant">Plants</option><option value="meat">Meat</option></select></label>
+<div id="lNums"></div>
+<div id="lRules"></div>
+<details><summary>Only these climates (optional)</summary><select data-l="koppen" multiple size="6" aria-label="Climates it needs, instead of warmth and rain"></select><p class="mut">On land, chosen climates replace the warmth and rain sliders. Ctrl-click for more than one.</p></details></div>
+<div class="tools" style="margin-top:10px"><button id="lRun" class="main">Run the history</button></div>
+<label class="r"><span>Time (Myr)</span><input type="range" id="lt" min="0" max="200" step="5" value="0"><output></output></label>
+<div class="tools"><button id="lPlay">Play</button></div></div>
 <div id="paintPane"><h2>If they disagree</h2>
 <div class="tools" role="group" aria-label="Priority"><button data-pri="climate">Climate first</button><button data-pri="elevation">Elevation first</button></div>
 <p class="mut" id="priT"></p>
@@ -4493,11 +4534,12 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 <div id="mid"><div id="tabs" role="tablist"></div>
 <div id="stage"><canvas id="map"></canvas><canvas id="over"></canvas>
 <div id="driftImg" role="img" aria-label="Continents after drifting" hidden></div>
+<canvas id="life" role="img" aria-label="Where the species live. Click to set where the chosen species starts." hidden></canvas>
 <div id="start"><div class="rand"><b>Procedural world generator</b><p>Plates and their motion come first; mountains, climates and rivers follow from them. The same world number and settings always give the same world.</p><div><input id="gSeed" type="number" min="1" max="999999" placeholder="Any number" aria-label="World number (seed)"> <select id="rKind" aria-label="Kind of world"><option value="">Surprise me</option><option value="0">Continents</option><option value="1">One big continent</option><option value="2">Islands</option></select> <button id="rGo" class="main">Generate world</button></div><details><summary>More settings (empty means automatic)</summary><div id="gMore"></div></details><button id="gClose" hidden style="color:var(--ink)">Back to the map</button></div><h1>Or how do you want to build it?</h1><div class="pick"><button data-mode="paint" aria-pressed="true"><b>Start from climates</b>Paint the climates you want. The program finds mountains that cause them, or refuses.</button><button data-mode="fault" aria-pressed="false"><b>Start from faults</b>Draw tectonic faults. The program raises mountains and islands and shows the climates that follow.</button><button data-mode="wish" aria-pressed="false"><b>Start from nothing but climates</b>Sketch climates on an empty map. The program makes the land and finds the latitudes and mountains they need.</button><button data-mode="shape" aria-pressed="false"><b>Draw the land yourself</b>Shape coasts in black and white, on an empty map or on a picture, and save the silhouette.</button></div><p>Then start with an empty map of the whole planet:</p><div><button data-new="equirectangular" class="main">Equirectangular (2:1)</button> <button data-new="mercator" class="main">Mercator (square)</button></div><p>Or open a map with white land and black sea, or try the sample.</p><div><button id="open2" style="color:var(--ink)">Open map</button> <button id="earth2" style="color:var(--ink)">Use rough Earth</button></div></div>
 <div id="zoom" role="group" aria-label="Zoom" hidden><button id="zOut" title="Zoom out (-)" aria-label="Zoom out">−</button><button id="zFit" title="Show the whole map (0)">100%</button><button id="zIn" title="Zoom in (+)" aria-label="Zoom in">+</button></div>
 <div id="msg" role="alert" hidden></div><div id="busy" hidden><span></span></div></div>
 <div id="strip"><div id="key" hidden></div></div><div id="info"></div></div>
-<aside id="right"><div id="pInfo" hidden></div><h2>Planet and map</h2>
+<aside id="right"><div id="lTreeBox" hidden><h2>Family tree</h2><svg id="lTree" role="group" aria-label="Family tree"></svg><p class="mut" id="lInfo">Press “Run the history” to see it.</p></div><div id="pInfo" hidden></div><h2>Planet and map</h2>
 <label class="r"><span>Map shows</span><select id="preset"><option value="90,-90,equirectangular">Whole planet, 2:1 map</option><option value="85,-85,mercator">Whole planet, Mercator</option><option value="65,5,equirectangular">A continent, north</option><option value="-5,-65,equirectangular">A continent, south</option><option value="50,38,equirectangular">Large island, temperate</option><option value="20,8,equirectangular">Large island, tropical</option><option value="custom">Custom latitudes</option></select></label>
 <label class="mut"><input type="checkbox" id="globe" checked> Whole globe: the left and right edges join</label>
 <label class="r"><span>Top latitude</span><input type="number" id="top" min="-90" max="90" value="90"></label>
@@ -4547,7 +4589,7 @@ let zone,priority="climate",stale=false,built=null,traceDue=false,handed=false,f
 let spike=null,auto=null,natal=null,wTool="climate",sTool="land",lasso=null,push=null,pic=null; // auto: land the program added. natal: the terrain before it raised mountains
 let W=0,H=0,land,paint,mount,world=null,result=null,view="paint",tool="paint",sel=0,undo=[],scale=1,imgs={},mark=null,mouse=null,busy=0,dirty=false;
 const map=$("#map"),over=$("#over"),mc=map.getContext("2d");let oc=over.getContext("2d");
-const VIEWS=[["paint","My painting"],["natural","Natural climate"],["climate","Final climate"],["biomes","Biomes"],["sat","Satellite"],["terrain","Terrain"],["water","Rivers"],["travel","Travel"],["mat","Materials"],["nat","Resources"],["rain","Rain"],["temp","Temperature"]];
+const VIEWS=[["paint","My painting"],["natural","Natural climate"],["climate","Final climate"],["biomes","Biomes"],["sat","Satellite"],["terrain","Terrain"],["water","Rivers"],["travel","Travel"],["mat","Materials"],["nat","Resources"],["rain","Rain"],["temp","Temperature"],["species","Species"]];
 const enc=u=>{let s="";for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode.apply(null,u.subarray(i,i+32768));return btoa(s)};
 const enc16=a=>enc(new Uint8Array(a.buffer,a.byteOffset,a.byteLength)),decU16=s=>new Uint16Array(dec(s).buffer);
 const dec=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0)), dec16=s=>new Int16Array(dec(s).buffer);
@@ -4566,7 +4608,7 @@ VIEWS.forEach(([k,n])=>{const b=document.createElement("button");b.textContent=n
 const TIP={paint:"",sea:"Turns land into water. Any size works: a lake, an inland sea or a new coast. Large water makes the land around it milder and wetter.",dry:"Turns water into flat land.",unpaint:"Removes painted climates only.",mount:"Builds up natural ridges. Hold still or go over a spot again to make it higher, up to the peak height.",lower:"Wears land down, all the way to sea level if you keep going.",unmount:"Flattens the terrain. Climates and marked areas stay.",avoid:"Marks land where nothing may rise above about 1,000 m.",low:"Marks land that should stay below about 200 m.",unzone:"Removes “No mountains” and “Keep low” marks only.",erase:"Removes climates, mountains and marks."};
 function setTool(t){tool=t;$$("[data-tool]").forEach(b=>b.classList.toggle("on2",b.dataset.tool===t));$("#hRow").hidden=t!=="mount";$("#sRow").hidden=t!=="mount"&&t!=="lower";$("#toolT").textContent=TIP[t];$("#toolT").hidden=!TIP[t];moveMode=null;
  refresh();if(t==="paint")fresh()}
-function setView(v){view=v;if(!mouse)$("#info").textContent="";tAdding=false;driftHide();refresh();if(v==="sat")loadSat();if(v==="travel")loadTravel();if(picking())loadPick();if(v==="natural")fresh()}
+function setView(v){view=v;if(!mouse)$("#info").textContent="";tAdding=false;driftHide();refresh();if(v==="sat")loadSat();if(v==="travel")loadTravel();if(picking())loadPick();if(v==="natural"||v==="species")fresh()}
 // Terrain strokes only mark the climate as out of date. It is worked out again when it is needed.
 async function fresh(){if(stale&&W&&!busy)await makeWorld()}
 function setPriority(p){if(busy)return;priority=p;if(W&&(zone.some(v=>v)||hasTerrain())){stale=true;dirty=true;dropResult()}refresh();if(tool==="paint"&&mode==="paint")fresh()}
@@ -4585,9 +4627,9 @@ function tierAt(c,i){return world?world.tier[c*world.gw*world.gh+cellOf[i]]:1}
 function refresh(){
  const ready=!!W&&!!world;$("#rNo").hidden=!rndNo;$("#rNo").textContent=`This started as procedural world ${rndNo} (${RKINDS[gen?.kind??rndNo%3].toLowerCase()}). The same number and settings make it again.`;$("#start").hidden=!!W&&!genOpen;$("#start").classList.toggle("over",!!W);$("#gClose").hidden=!W;$("#view3d").disabled=!W;$("#zoom").hidden=!W;
  $("#swap").disabled=!W;$("#addH").disabled=!world;$("#hPane").hidden=mode!=="paint"||!himp||(base||terrain()).mount!==himp.ref;$$("[data-move]").forEach(b=>{b.disabled=!ready;b.classList.toggle("on2",b.dataset.move===moveMode);b.setAttribute("aria-pressed",b.dataset.move===moveMode)});$("#sPane").hidden=view!=="sat"||!result;waterUI();travelUI();$("#saveP").disabled=!W;$("#solve").disabled=!ready;$("#dRun").disabled=!ready;$("#exp").disabled=!ready;[...$("#exp").options].forEach(o=>o.disabled=!!o.value&&o.value!=="height"&&o.value!=="bw"&&!result);$("#undo").disabled=!undo.length;$("#clear").disabled=!W;
- $$("#tabs button").forEach(b=>{b.setAttribute("aria-selected",b.dataset.v===view);b.disabled=b.dataset.v==="paint"?!W:b.dataset.v==="natural"?!world:!result;
+ $$("#tabs button").forEach(b=>{b.setAttribute("aria-selected",b.dataset.v===view);b.disabled=b.dataset.v==="paint"?!W:/natural|species/.test(b.dataset.v)?!world:!result;
   if(b.dataset.v==="paint")b.textContent=mode==="fault"?"My faults":mode==="wish"?"My sketch":mode==="shape"?"Black and white":"My painting";if(b.dataset.v==="natural")b.textContent=mode==="fault"?"Without mountains":"Natural climate"});
- $$("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.mode===mode&&!extra()));$("#goMat").setAttribute("aria-pressed",view==="mat");$("#goNat").setAttribute("aria-pressed",view==="nat");$("#goMat").disabled=$("#goNat").disabled=!ready;$("#goTravel").setAttribute("aria-pressed",view==="travel");$("#goTravel").disabled=!ready;const trek=extra()&&!!result;pickUI();$("#paintPane").hidden=mode!=="paint"||trek;$("#faultPane").hidden=mode!=="fault"||trek;$("#wishPane").hidden=mode!=="wish"||trek;$("#shapePane").hidden=mode!=="shape"||trek;
+ $$("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.mode===mode&&!extra()));$("#goMat").setAttribute("aria-pressed",view==="mat");$("#goNat").setAttribute("aria-pressed",view==="nat");$("#goMat").disabled=$("#goNat").disabled=!ready;$("#goTravel").setAttribute("aria-pressed",view==="travel");$("#goTravel").disabled=!ready;const trek=extra()&&!!result||view==="species";pickUI();lifeUI();$("#paintPane").hidden=mode!=="paint"||trek;$("#faultPane").hidden=mode!=="fault"||trek;$("#wishPane").hidden=mode!=="wish"||trek;$("#shapePane").hidden=mode!=="shape"||trek;
  $("#solve").textContent=mode==="fault"?"Raise mountains":mode==="wish"?"Find my world":mode==="shape"?"Save silhouette":"Build my world";faultUI();sketchUI();
  $$("[data-pri]").forEach(b=>{b.classList.toggle("on2",b.dataset.pri===priority);b.setAttribute("aria-pressed",b.dataset.pri===priority)});
  $("#priT").textContent=priority==="climate"?"Your climates win. The terrain changes to fit them: ground is raised, lowered or carved away where needed.":"Your terrain and marked areas win. The program may add mountains, but never lowers yours.";
@@ -4732,13 +4774,13 @@ function info(){const el=$("#info");if(!mouse||!world){return}
  el.innerHTML=s}
 
 // loading
-function setMap(j){driftClear();mSeed=0;mSpot=null;stops=[];tUndo=[];tOn=-1;tAdding=false;$("#tAuto").checked=true;clearTimeout(gT);gT=0;W=j.w;H=j.h;land=dec(j.land);paint=new Uint8Array(W*H).fill(255);mount=new Uint16Array(W*H);zone=new Uint8Array(W*H);stale=false;built=null;traceDue=false;handed=false;full=false;base=null;himp=null;auto=natal=lasso=push=pic=null;fland=fs=null;synced=false;fCur=null;moveMode=mv=null;wet=null;wSel=-1;undo=[];result=null;world=null;imgs={};mark=null;view="paint";tect=null;faults=[];fUndo=[];fEdited=false;fSel=-1;pSel=-1;draft=null;seed=0;isEarth=false;rndNo=0;$("#info").textContent="";mouse=null;z=1;ox=NaN;genOpen=false;if(gen&&!j.gen){$("#warming").value=0;$("#tilt").value=23.4}gen=j.gen||null;showPlanet(j.planet);emptyReport();layout()}
+function setMap(j){driftClear();specs=[];lSel=-1;mSeed=0;mSpot=null;stops=[];tUndo=[];tOn=-1;tAdding=false;$("#tAuto").checked=true;clearTimeout(gT);gT=0;W=j.w;H=j.h;land=dec(j.land);paint=new Uint8Array(W*H).fill(255);mount=new Uint16Array(W*H);zone=new Uint8Array(W*H);stale=false;built=null;traceDue=false;handed=false;full=false;base=null;himp=null;auto=natal=lasso=push=pic=null;fland=fs=null;synced=false;fCur=null;moveMode=mv=null;wet=null;wSel=-1;undo=[];result=null;world=null;imgs={};mark=null;view="paint";tect=null;faults=[];fUndo=[];fEdited=false;fSel=-1;pSel=-1;draft=null;seed=0;isEarth=false;rndNo=0;$("#info").textContent="";mouse=null;z=1;ox=NaN;genOpen=false;if(gen&&!j.gen){$("#warming").value=0;$("#tilt").value=23.4}gen=j.gen||null;showPlanet(j.planet);emptyReport();layout()}
 const grid=g=>Object.fromEntries(Object.entries(g).map(([k,v])=>[k,dec16(v)]));
 const keptCells=t=>t?{high:t.high,ridge:t.ridge,m0:enc16(t.m0)}:null;
 async function newWorld(){const t=base||{land,mount,tect,full},q={land:enc(t.land),terrain:t.mount.some(v=>v)?enc16(t.mount):null,full:t.full,kept:keptCells(t.tect),zones:zone.some(v=>v)?enc(zone):null,priority,wrap:$("#globe").checked};for(const k of["top","bottom","warming","tilt"]){if($("#"+k).value==="")throw Error("Fill in both latitudes.");q[k]=+$("#"+k).value}q.projection=$("#projection").value;
  const j=await api("world",q);driftClear();j.tier=dec(j.tier);j.g=grid(j.grid);j.bare=grid(j.bare);world=j;stale=false;cellOf=new Uint32Array(W*H);for(let i=0;i<W*H;i++)cellOf[i]=cell(i);
  const n=j.gw*j.gh;j.never=C.map((_,c)=>{for(let i=0;i<n;i++)if(j.tier[c*n+i]<2)return false;return true});
- if(!result&&!["paint","natural"].includes(view))view="paint";place();
+ if(!result&&!["paint","natural","species"].includes(view))view="paint";place();
  $("#scale").textContent=`This map is about ${j.km.toLocaleString()} km wide. South latitudes are negative.`;
  if(mode==="fault"&&!fEdited&&!hasTerrain()&&!j.empty)await loadSuggestion()}
 const makeWorld=()=>work("Simulating the climate of your map",newWorld);
@@ -4757,7 +4799,8 @@ $("#earth").onclick=$("#earth2").onclick=()=>{if(sure())work("Loading",async()=>
 $("#swap").onclick=()=>{if(sure())work("Swapping",async()=>{setMap(await api("map",{land:enc(land),w:W,h:H,invert:true}));dirty=false;await newWorld()})};
 $("#undo").onclick=async()=>{const u=undo.pop();if(!u)return;if(u.zone.some((v,i)=>v!==zone[i])){stale=true;dropResult()}unsnap(u);setView("paint");if(tool==="paint")await fresh()};
 $("#clear").onclick=async()=>{snap();if(sketching()){land=new Uint8Array(W*H);isEarth=false}paint.fill(255);handed=false;mount.fill(0);zone.fill(0);tect=null;full=false;faults=[];fEdited=false;fSel=pSel=-1;fs=fland=null;terrainChanged();traceDue=false;setView("paint");if(tool==="paint")await fresh()};
-addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key==="z"&&!busy&&!/number/.test(e.target.type)){e.preventDefault();$(view==="travel"?"#tUndo":mode==="fault"?"#fUndo":"#undo").click();return}
+addEventListener("keydown",e=>{if(view==="species")return;
+ if((e.ctrlKey||e.metaKey)&&e.key==="z"&&!busy&&!/number/.test(e.target.type)){e.preventDefault();$(view==="travel"?"#tUndo":mode==="fault"?"#fUndo":"#undo").click();return}
  if(picking())return;
  if(view==="travel"){if(busy||/INPUT|SELECT|BUTTON/.test(e.target.tagName))return;if(e.key==="Escape"){if(tAdding)tDone();else{tOn=-1;refresh()}}else if(/Delete|Backspace/.test(e.key)&&stops[tOn]){e.preventDefault();$("#tDel").click()}return}
  if(mode==="fault"&&!busy&&!/INPUT|SELECT|BUTTON/.test(e.target.tagName)||mode==="fault"&&draft&&!busy){if(e.key==="Enter"&&draft){e.preventDefault();finish()}else if(e.key==="Escape"){draft=null;pSel=fSel=-1;refresh()}else if(/Delete|Backspace/.test(e.key)&&!draft){e.preventDefault();removeSel()}}});
@@ -4790,7 +4833,7 @@ async function build(show="climate"){if(stale)await newWorld();if(paint.some(v=>
 let dAsk=null,dOwn=false,drifted={},dTimer=0,dBack=false,dAge=false;
 function driftStop(){clearInterval(dTimer);dTimer=0;$("#dPlay").textContent="Play"}
 function driftHide(){driftStop();if(!$("#driftImg").hidden)$("#info").textContent="";$("#driftImg").hidden=true;$("#dPane").hidden=true}
-function driftClear(){driftHide();drifted={};dAsk=null;dBack=false;$("#dt").value=0}
+function driftClear(){driftHide();lifeClear();drifted={};dAsk=null;dBack=false;$("#dt").value=0}
 function driftShow(){const d=drifted[+dBack],n=$("#dt").value/d.step;
  driftPic((dAge?d.ages:d.images)[n]);$("#driftImg").hidden=false;driftPic();$("#dPane").hidden=false;
  for(const[id,on]of[["dFwd",!dBack],["dBwd",dBack],["dElev",!dAge],["dAge",dAge]]){$("#"+id).classList.toggle("on2",on);$("#"+id).setAttribute("aria-pressed",on)}
@@ -4807,8 +4850,9 @@ const driftFaults=async()=>joined(await plateFaults());
 async function plateFaults(){if(faults.length&&(fEdited||!isEarth))return faults;if(isEarth&&!fEdited&&!hasTerrain())return null;
  if(hasTerrain()){const t=(built||await api("trace",{})).faults;if(t.length)return t}if(isEarth&&!fEdited)return null;
  if(fEdited)throw Error("Draw at least one fault line first. The plates follow your faults.");return(await api("suggest",{seed,earth:false})).faults}
-const driftTo=back=>{if(draft)finish();driftStop();work("Moving the plates",async()=>{await follow(true);if(stale)await newWorld();const own=faults.length&&fEdited,f=await driftFaults(),ask={faults:f,terrain:hasTerrain()?enc16(mount):null};
- if(JSON.stringify(ask)!==JSON.stringify(dAsk)){drifted={};dAsk=ask}dOwn=own;drifted[+back]=drifted[+back]||await api("drift",{...ask,back});dBack=back;driftShow()})};
+async function driftData(back){await follow(true);if(stale)await newWorld();const own=faults.length&&fEdited,f=await driftFaults(),ask={faults:f,terrain:hasTerrain()?enc16(mount):null};
+ if(JSON.stringify(ask)!==JSON.stringify(dAsk)){drifted={};dAsk=ask}dOwn=own;return drifted[+back]=drifted[+back]||await api("drift",{...ask,back})}
+const driftTo=back=>{if(view==="species")setView("paint");if(draft)finish();driftStop();work("Moving the plates",async()=>{await driftData(back);dBack=back;driftShow()})};
 $("#dRun").onclick=()=>driftTo(dBack);$("#dFwd").onclick=()=>driftTo(false);$("#dBwd").onclick=()=>driftTo(true);
 $("#dElev").onclick=()=>{dAge=false;driftShow()};$("#dAge").onclick=()=>{dAge=true;driftShow()};
 $("#dBar").style.background="linear-gradient(90deg,#e5484d,#f0b45a,#d6e2aa,#5cb2a8,#283e8c)";
@@ -4823,6 +4867,82 @@ $("#driftImg").onpointermove=e=>{const d=drifted[+dBack],{r,k}=dSize();if(dGrab)
  if(x<0||y<0||x>=360||y>=180){$("#info").textContent="";return}
  const i=dec(d.owners[n])[y*360+x];$("#info").innerHTML=`<b>${d.names[i]}</b> plate · ${d.speeds[n][i].toFixed(1)} cm/yr`};
 $("#driftImg").onpointerleave=()=>$("#info").textContent="";
+
+// ---- species ----
+// specs are what the user invented (saved with the project). life is their history, gone as soon as they or the world change.
+let specs=[],lSel=-1,life=null,lBase=null,lPick=null,lTimer=0;
+const LNUM=[["start",null,"Appears (Myr)",0,200,5],["temp",0,"Coldest °C",-30,45,1],["temp",1,"Warmest °C",-30,45,1],["rain",0,"Rain from (mm)",0,6000,50],["rain",1,"Rain to (mm)",0,6000,50],["max_altitude",null,"Highest (m)",0,9000,100],["speed",null,"Km per Myr",0,2000,10],["adaptability",null,"Adaptability",0,1,.05]];
+const LRULES={follows_rains:"Follows the rains",islands_only:"Lives on islands only",herds:"Moves in herds",migrates:"Migrates with the seasons"};
+$("#lNums").innerHTML=LNUM.map(([k,i,n,a,b,s])=>`<label class="r"><span>${n}</span><input type="range" data-l="${k}" ${i===null?"":`data-i="${i}"`} min="${a}" max="${b}" step="${s}"><output></output></label>`).join("");
+$("#lRules").innerHTML=Object.entries(LRULES).map(([k,n])=>`<label class="mut"><input type="checkbox" data-rule="${k}"> ${n}</label><br>`).join("");
+$("[data-l=koppen]").innerHTML=C.map(c=>`<option value="${c.code}">${c.code} ${c.name}</option>`).join("");
+const newSpec=()=>({name:"Species "+[..."ABCDEFGHIJKLM"].find(c=>!specs.some(s=>s.name==="Species "+c)),lat:0,lon:0,start:0,temp:[5,30],rain:[200,4000],koppen:[],max_altitude:3000,movement:"walk",speed:200,adaptability:.3,diet:"plant",rules:[]});
+// A species from a project file: only the known settings, each of the right kind. The program checks the ranges.
+function readSpec(q){const s=newSpec(),num=(v,d)=>Number.isFinite(v)?v:d;q=q||{};for(const k of["lat","lon","start","max_altitude","speed","adaptability"])s[k]=num(q[k],s[k]);for(const k of["temp","rain"])if(Array.isArray(q[k]))s[k]=[0,1].map(i=>num(q[k][i],s[k][i]));
+ s.name=String(q.name||s.name).slice(0,40);if(["walk","swim","fly"].includes(q.movement))s.movement=q.movement;if(q.diet==="meat")s.diet="meat";if(Array.isArray(q.rules))s.rules=Object.keys(LRULES).filter(k=>q.rules.includes(k));if(Array.isArray(q.koppen))s.koppen=C.map(c=>c.code).filter(k=>q.koppen.includes(k));return s}
+const hue=i=>Math.round(i*137.5+20)%360;
+// Your species each have a colour. What branches off keeps it, lighter or darker.
+function lifeColour(id){const t=life.out.tree;let r=t[id];while(r.parent!==null)r=t[r.parent];const n=specs.findIndex(s=>s.name.trim()===r.name);return`hsl(${hue(Math.max(0,n))} 80% ${r.id===+id?50:[68,34,58,42][id%4]}%)`}
+function lifeStop(){clearInterval(lTimer);lTimer=0;$("#lPlay").textContent="Play"}
+function lifeClear(){lifeStop();life=lBase=lPick=null;$("#lTree").innerHTML="";$("#lTree").setAttribute("height",0);$("#lInfo").textContent="Press “Run the history” to see it."}
+function lifeForm(){$("#lList").replaceChildren(...specs.map((s,i)=>{const b=document.createElement("button"),c=document.createElement("i");c.style.background=`hsl(${hue(i)} 80% 50%)`;b.append(c,s.name);b.className=i===lSel?"on2":"";b.setAttribute("aria-pressed",i===lSel);b.onclick=()=>{lSel=i;lifeForm()};return b}));
+ const s=specs[lSel];$("#lForm").hidden=!s;if(s){$$("[data-l]").forEach(e=>{const v=s[e.dataset.l];if(e.multiple)[...e.options].forEach(o=>o.selected=v.includes(o.value));else e.value=e.dataset.i?v[e.dataset.i]:v});$$("[data-rule]").forEach(e=>e.checked=s.rules.includes(e.dataset.rule))}refresh()}
+// Any change to what was invented makes the old history untrue.
+function lifeEdited(){lifeClear();dirty=true}
+$("#lForm").oninput=e=>{const s=specs[lSel],t=e.target,k=t.dataset.l;if(!s)return;
+ if(t.dataset.rule)s.rules=$$("[data-rule]:checked").map(x=>x.dataset.rule);else if(t.multiple)s[k]=[...t.selectedOptions].map(o=>o.value);
+ else if(t.dataset.i){const i=+t.dataset.i;s[k][i]=+t.value;s[k][1-i]=i?Math.min(s[k][0],s[k][1]):Math.max(s[k][0],s[k][1]);$$(`[data-l="${k}"]`).forEach(x=>x.value=s[k][x.dataset.i])}
+ else if(k==="name"){s.name=t.value;$("#lList").children[lSel].lastChild.textContent=t.value}
+ else if(t.tagName==="SELECT")s[k]=t.value;else if(t.value!=="")s[k]=+t.value;
+ lifeEdited();refresh()};
+$("#lAdd").onclick=()=>{if(specs.length>=12){say("12 species is the most you can invent.",5000);return}specs.push(newSpec());lSel=specs.length-1;lifeEdited();lifeForm()};
+$("#lDel").onclick=()=>{if(!specs[lSel])return;specs.splice(lSel,1);lSel=Math.min(lSel,specs.length-1);lifeEdited();lifeForm()};
+$("#lRun").onclick=()=>work("Following the species",async()=>{const d=await driftData(false),out=await api("species",{...dAsk,species:specs,seed:rndNo||1});
+ const bg=await Promise.all(d.images.map(async b=>{const i=new Image;i.src="data:image/png;base64,"+b;await i.decode();return i}));lifeClear();life={out,bg};lifeTree()});
+$("#lt").oninput=()=>{lifeStop();lifeTree();refresh()};
+$("#lPlay").onclick=()=>{if(lTimer)return lifeStop();if(!life){say("Press “Run the history” first.",4000);return}const s=$("#lt");if(+s.value>=+s.max)s.value=0;$("#lPlay").textContent="Pause";lifeTree();refresh();
+ lTimer=setInterval(()=>{s.value=+s.value+5;lifeTree();refresh();if(+s.value>=+s.max)lifeStop()},300)};
+// The whole globe at the chosen time, w by h pixels: ground, ranges, yearly journeys and where your species starts.
+function lifePicture(w,h){const c=document.createElement("canvas");c.width=w;c.height=h;const g=c.getContext("2d"),n=$("#lt").value/5,u=w/360,X=lon=>(lon+180)*u,Y=lat=>(90-lat)*u;
+ if(!life&&!lBase){drawNow();lBase=toGlobe(imgs.terrain||map,"#1c344a")}
+ g.drawImage(life?life.bg[n]:lBase,0,0,w,h);
+ if(life){const step=life.out.steps[n],layer=document.createElement("canvas");layer.width=180;layer.height=90;const l=layer.getContext("2d");
+  for(const[id,cells]of Object.entries(step.ranges)){l.globalAlpha=lPick===null?.65:+id===lPick?.95:.15;l.fillStyle=lifeColour(id);for(const q of cells)l.fillRect(q%180,q/180|0,1,1)}
+  g.imageSmoothingEnabled=false;g.drawImage(layer,0,0,w,h);g.lineCap=g.lineJoin="round";
+  for(const[id,route]of Object.entries(step.migrations)){g.globalAlpha=lPick===null||+id===lPick?1:.2;
+   route.forEach((a,m)=>{const b=route[(m+1)%12],dy=b[0]-a[0],dx=((b[1]-a[1]+540)%360)-180;if(Math.hypot(dx,dy)<3)return;
+    for(const o of[-w,0,w]){const x=X(a[1])+o,y=Y(a[0]),ex=x+dx*u,ey=y-dy*u,t=Math.atan2(ey-y,ex-x),r=3*u;
+     for(const[colour,width]of[["#111",1.8*u],["#fff",.8*u]]){g.strokeStyle=colour;g.lineWidth=width;g.beginPath();g.moveTo(x,y);g.lineTo(ex,ey);for(const side of[2.6,-2.6]){g.moveTo(ex,ey);g.lineTo(ex+r*Math.cos(t+side),ey+r*Math.sin(t+side))}g.stroke()}}})}
+  g.globalAlpha=1}
+ const s=specs[lSel];if(s&&Math.abs($("#lt").value-s.start)<3){const x=X(((s.lon+180)%360+360)%360-180),y=Y(s.lat);for(const[colour,width]of[["#111",3*u],["#fff",1.4*u]]){g.strokeStyle=colour;g.lineWidth=width;g.beginPath();g.arc(x,y,4*u,0,7);g.moveTo(x-7*u,y);g.lineTo(x+7*u,y);g.moveTo(x,y-7*u);g.lineTo(x,y+7*u);g.stroke()}}
+ return c}
+const lifeBox=()=>{const r=$("#life").getBoundingClientRect(),k=Math.max(.01,Math.min((r.width-16)/360,(r.height-16)/180));return{r,k,x:(r.width-360*k)/2,y:(r.height-180*k)/2}};
+function lifeUI(){const on=view==="species"&&!!world;$("#life").hidden=$("#lPane").hidden=$("#lTreeBox").hidden=!on;if(!on){lifeStop();return}
+ $("#lDel").disabled=!specs[lSel];$("#lRun").disabled=!specs.length;$("#lPlay").disabled=!life;
+ const c=$("#life"),{r,k,x,y}=lifeBox(),d=Math.max(1,devicePixelRatio||1);c.width=Math.round(r.width*d);c.height=Math.round(r.height*d);const g=c.getContext("2d");g.setTransform(d,0,0,d,0,0);g.drawImage(lifePicture(1440,720),x,y,360*k,180*k)}
+new ResizeObserver(()=>{if(!$("#life").hidden)lifeUI()}).observe($("#stage"));
+function lifeAt(e){const{r,k,x,y}=lifeBox(),lon=(e.clientX-r.left-x)/k-180,lat=90-(e.clientY-r.top-y)/k;return Math.abs(lon)<180&&Math.abs(lat)<90?[lat,lon]:null}
+$("#life").onclick=e=>{const at=lifeAt(e),s=specs[lSel];if(!at)return;if(!s){say("Make a species first: press “New species”.",4000);return}s.lat=Math.round(at[0]*10)/10;s.lon=Math.round(at[1]*10)/10;s.start=+$("#lt").value;
+ // Keep showing this time's ground, so the next click lands on what is on screen.
+ lBase=life?life.bg[$("#lt").value/5]:lBase;const base=lBase;lifeEdited();lBase=base;lifeForm()};
+$("#life").onpointermove=e=>{const at=lifeAt(e);if(!at){$("#info").textContent="";return}const cell=Math.floor((90-at[0])/2)*180+Math.floor((at[1]+180)/2),here=life?Object.entries(life.out.steps[$("#lt").value/5].ranges).filter(([,q])=>q.includes(cell)).map(([id])=>life.out.tree[id].name):[];
+ $("#info").textContent=`${Math.abs(at[0]).toFixed(0)}°${at[0]<0?"S":"N"} ${Math.abs(at[1]).toFixed(0)}°${at[1]<0?"W":"E"}${here.length?" · "+here.join(", "):""}`};
+$("#life").onpointerleave=()=>$("#info").textContent="";
+// One row per species, time from left to right. A line down from the parent marks a split, a cross an extinction.
+function lifeTree(){if(!life)return;const t=life.out.tree,now=+$("#lt").value,order=[],walk=p=>t.filter(q=>q.parent===p).forEach(q=>{order.push(q);walk(q.id)});walk(null);
+ const svg=$("#lTree"),W0=312,x=a=>6+Math.min(200,Math.max(0,a))/200*200,row=new Map(order.map((q,i)=>[q.id,i*18+10])),had=document.activeElement?.closest("#lTree g")?.dataset.id;
+ svg.setAttribute("viewBox",`0 0 ${W0} ${order.length*18+4}`);svg.setAttribute("height",order.length*18+4);
+ const t0=life.out.steps[0].t,at=a=>x(Math.abs(a-t0));
+ svg.innerHTML=order.map(q=>{const y=row.get(q.id),from=at(q.born),to=q.died===null?x(200):at(q.died),c=lifeColour(q.id);
+  return`<g data-id="${q.id}" tabindex="0" role="button" aria-pressed="${q.id===lPick}" class="${q.id===lPick?"on":""}" opacity="${now<at(q.born)-6?.35:1}"><rect x="0" y="${y-9}" width="${W0}" height="18" fill="transparent"/>`
+  +(q.parent===null?"":`<path d="M${from} ${row.get(q.parent)}V${y}" stroke="${lifeColour(q.parent)}" fill="none"/>`)+`<path d="M${from} ${y}H${Math.max(to,from+2)}" stroke="${c}" stroke-width="4"/>`
+  +(q.died===null?`<circle cx="${to}" cy="${y}" r="3.5" fill="${c}"/>`:`<path d="M${to-4} ${y-4}l8 8m0-8l-8 8" stroke="#111" stroke-width="1.6"/>`)+`<text x="214" y="${y+4}"></text></g>`}).join("")+`<path d="M${x(now)} 0V${order.length*18+4}" stroke="#0006" stroke-dasharray="3 3" pointer-events="none"/>`;
+ svg.querySelectorAll("g").forEach(e=>{const id=+e.dataset.id,name=t[id].name,pick=()=>{lPick=lPick===id?null:id;lifeTree();refresh()};e.querySelector("text").textContent=name.length>16?name.slice(0,15)+"…":name;e.onclick=pick;e.onkeydown=k=>{if(k.key==="Enter"||k.key===" "){k.preventDefault();pick()}}});
+ if(had!==undefined)svg.querySelector(`g[data-id="${had}"]`)?.focus();
+ const q=lPick===null?null:t[lPick],since=a=>Math.round(Math.abs(a-t0));
+ $("#lInfo").textContent=q?`${q.name}: ${q.parent===null?"your species":"split from "+t[q.parent].name}, appeared at ${since(q.born)} Myr, ${q.died===null?"still alive at 200 Myr":`died out at ${since(q.died)} Myr (${q.cause})`}. Lives at ${q.koppen.length?q.koppen.join(", "):`${Math.round(q.temp[0])} to ${Math.round(q.temp[1])} °C, ${Math.round(q.rain[0])} to ${Math.round(q.rain[1])} mm of rain`}.`
+  :[`${t.length} species in all, ${t.filter(q=>q.died!==null).length} extinct. Click a row to pick it out.`,...life.out.notes].join(" ")}
+
 
 // ---- faults ----
 const K={converge:["Pushing together","#ff5a55"],diverge:["Pulling apart","#ffb224"],transform:["Sliding past","#cf8bff"],connect:["Connecting fault","#63d3f5"]};
@@ -4851,7 +4971,7 @@ async function retrace(){if(!traceDue)return;fUndo=[];if(fEdited&&faults.length)
 const traceAll=()=>work("Turning your terrain into fault lines",async()=>{let f=traceDue&&built;if(!f){if(stale)await newWorld();f=await api("trace",{})}takeFaults(f.faults);fCur=f.currents||null;traceDue=false;fland=land;fs=inStep(faults);view="paint";
    if(faults.length)say(`${faults.length} fault ${faults.length===1?"line":"lines"} traced from your terrain. Change a line and the terrain changes with it.`,8000);else say("This terrain is too flat to need any faults.",5000)});
 $("#fTrace").onclick=()=>{if(world&&hasTerrain()&&!busy&&(!fEdited||!faults.length||confirm("This replaces all your fault lines with new ones traced from the terrain. Undo brings them back. Continue?")))follow(true).then(traceAll)};
-$$("[data-mode]").forEach(b=>b.onclick=()=>{if(busy)return;if(extra())setView("paint");setMode(b.dataset.mode)});
+$$("[data-mode]").forEach(b=>b.onclick=()=>{if(busy)return;if(extra()||view==="species")setView("paint");setMode(b.dataset.mode)});
 async function loadSuggestion(){const j=await api("suggest",{seed,earth:isEarth});faults=j.faults;fSel=pSel=-1;draft=null;fEdited=false;synced=false;fCur=null;$("#sugT").textContent=`${j.title}: ${faults.length} fault ${faults.length===1?"line":"lines"}.`;view="paint"}
 const sug=d=>{if(!world)return;work("Reading the coastlines for likely faults",async()=>{fSnap();seed=Math.max(0,seed+d);const had=hasTerrain();await loadSuggestion();fEdited=fTouched=true;if(had)await raiseGround()})};
 $("#sNext").onclick=()=>sug(1);$("#sPrev").onclick=()=>sug(-1);
@@ -5016,6 +5136,7 @@ function toGlobe(src,fill){const c=document.createElement("canvas");c.width=2048
 const loadViewer=()=>window.GeoViewer3D?Promise.resolve():new Promise((ok,no)=>{const s=document.createElement("script");s.src="static/viewer3d.js";s.onload=ok;s.onerror=()=>{s.remove();no(Error("The 3D globe could not be loaded."))};document.head.append(s)});
 function groundPicture(){const c=document.createElement("canvas");c.width=W;c.height=H;const g=c.getContext("2d"),im=g.createImageData(W,H),d=im.data;for(let i=0,p=0;i<W*H;i++,p+=4){d[p]=d[p+1]=d[p+2]=land[i]?Math.max(1,mount[i]/9000*255):0;d[p+3]=255}g.putImageData(im,0,0);return c}
 $("#view3d").onclick=()=>work("Preparing the globe",async()=>{await follow(true);if(stale||!world)await newWorld();await loadViewer();let colour=map,high;
+ if(view==="species"){const n=$("#lt").value/5;high=new Image;if(life){high.src="data:image/png;base64,"+life.out.heights[n];await high.decode()}else high=toGlobe(groundPicture(),"#000");await window.GeoViewer3D.open(lifePicture(2048,1024),high);return}
  if(result){colour=await satPicture({when:"year",clouds:false,ice:0,seed:mSeed});high=new Image;high.src="data:image/png;base64,"+result.height16;await high.decode()}else{drawNow();high=groundPicture()}
  await window.GeoViewer3D.open(toGlobe(colour,"#1c344a"),toGlobe(high,"#000"))});
 function newMap(p){if(sure())work("Making an empty map",async()=>{setMap(await api("map",{blank:p}));wishDefaults(true);dirty=false;preset(p==="mercator"?"85,-85,mercator":"90,-90,equirectangular");if(mode==="paint")setTool("dry");await newWorld();
@@ -5348,10 +5469,10 @@ $("#exp").onchange=e=>{const v=e.target.value;e.target.value="";if(!v||!world||b
  else if(v==="travel")work("Finding the easiest ways between the places",async()=>{await getTravel();dl("travel map.png",travelPicture())});
  else if(v==="water")riverPicture().then(u=>dl("river map.png",u));
  else dl({climate:"climate map",biomes:"biome map",terrain:"terrain map",rain:"rain map",temp:"temperature map"}[v]+".png","data:image/png;base64,"+result.images[v])};
-$("#saveP").onclick=async()=>{await follow(true);const s={};for(const k of["top","bottom","projection","warming","tilt","preset","wMargin"])s[k]=$("#"+k).value;s.globe=$("#globe").checked;text("geomaker project.json",JSON.stringify({app:"koppen",w:W,h:H,land:enc(land),paint:enc(paint),terrain:enc16(mount),full,auto:auto?enc(auto):null,natal:natal?enc16(natal):null,fland:fland?enc(fland):null,fs:fs?{done:fs.done,sync:enc16(fs.sync)}:null,synced,traceDue,fEdited,zone:enc(zone),priority,handed,faults,stops,gen,likely:$("#tAuto").checked,mSeed,picks:{mat:[...picks.mat.on],nat:[...picks.nat.on]},tect:tect?{...tect,m0:enc16(tect.m0)}:null,isEarth,rndNo,seed,mode,s}),"application/json");dirty=false};
+$("#saveP").onclick=async()=>{await follow(true);const s={};for(const k of["top","bottom","projection","warming","tilt","preset","wMargin"])s[k]=$("#"+k).value;s.globe=$("#globe").checked;text("geomaker project.json",JSON.stringify({app:"koppen",w:W,h:H,land:enc(land),paint:enc(paint),terrain:enc16(mount),full,auto:auto?enc(auto):null,natal:natal?enc16(natal):null,fland:fland?enc(fland):null,fs:fs?{done:fs.done,sync:enc16(fs.sync)}:null,synced,traceDue,fEdited,zone:enc(zone),priority,handed,faults,stops,species:specs,gen,likely:$("#tAuto").checked,mSeed,picks:{mat:[...picks.mat.on],nat:[...picks.nat.on]},tect:tect?{...tect,m0:enc16(tect.m0)}:null,isEarth,rndNo,seed,mode,s}),"application/json");dirty=false};
 $("#loadP").onclick=()=>$("#fPro").click();
 $("#fPro").onchange=e=>{const f=e.target.files[0];e.target.value="";if(f&&sure())work("Loading project",async()=>{let p;try{p=JSON.parse(await f.text())}catch{}if(p?.app!=="koppen")throw Error("That is not a GeoMaker project.");
- setMap(await api("map",{land:p.land,w:p.w,h:p.h,gen:p.gen}));paint=dec(p.paint);faults=p.faults||[];if(p.zone)zone=dec(p.zone);
+ setMap(await api("map",{land:p.land,w:p.w,h:p.h,gen:p.gen}));paint=dec(p.paint);faults=p.faults||[];if(p.zone)zone=dec(p.zone);specs=(Array.isArray(p.species)?p.species:[]).slice(0,12).map(readSpec);lSel=specs.length?0:-1;
  stops=(Array.isArray(p.stops)?p.stops:[]).filter(q=>q&&isFinite(q.x)&&isFinite(q.y)).slice(0,40).map(q=>({x:+q.x,y:+q.y,size:+q.size||.6,name:String(q.name||"").slice(0,60)}));$("#tAuto").checked=p.likely!==false;for(const v of["mat","nat"])if(Array.isArray(p.picks?.[v]))picks[v].on=new Set(p.picks[v].map(String));mSeed=Number.isInteger(p.mSeed)&&p.mSeed>=0&&p.mSeed<9999?p.mSeed:0;
  if(p.terrain){mount=decU16(p.terrain);full=!!p.full;tect=p.tect?{...p.tect,m0:decU16(p.tect.m0)}:null;fland=p.fland?dec(p.fland):null;auto=p.auto?dec(p.auto):null;natal=p.natal?decU16(p.natal):null;synced=!!p.synced;traceDue=!!p.traceDue;fEdited=!!p.fEdited;
   if(p.fs)fs={...inStep([]),done:p.fs.done,sync:decU16(p.fs.sync)};else if(!("fs"in p)&&fEdited&&faults.length)fs=inStep(faults)}
@@ -5376,7 +5497,7 @@ def answer(app, path, body):
     """One request from the page: (HTTP status, reply). The local server and the web version both use it."""
     job = {"/api/map": app.load, "/api/world": app.make_world, "/api/why": app.why, "/api/solve": app.solve, "/api/height": app.height, "/api/wish": app.wish, "/api/satellite": app.satellite, "/api/routes": app.routes, "/api/journey": app.journey, "/api/materials": app.materials, "/api/nature": app.nature, "/api/trace": app.trace, "/api/ground": app.ground, "/api/export": app.export,
                "/api/suggest": app.suggest, "/api/connect": app.connect, "/api/tectonics": app.tectonics, "/api/drift": app.drift,
-               "/api/drift/climate": app.drift_climate}.get(path)
+               "/api/drift/climate": app.drift_climate, "/api/species": app.species}.get(path)
     if job is None:
         return 404, {}
     try:

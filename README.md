@@ -447,6 +447,19 @@ Continents keep about the same total area over long runs: what collisions overla
 
 It is a simplified model: see [Science and sources](#science-and-sources).
 
+## Species
+
+The **Species** tab above the map lets you invent living things and watch what happens to them while the continents move for 200 million years.
+
+1. Press **New species**, give it a name and set the sliders: how warm and wet it likes it, how high it can live, how far it travels in a million years and how quickly it adapts. Choose how it moves (walk, swim, fly), what it eats and any habits (follows the rains, islands only, herds, migrates).
+2. Click the map to set where it starts. It appears at the time shown on the time slider. You can also type the latitude and longitude.
+3. Press **Run the history**, then drag the time slider or press **Play**. Coloured areas are where each species lives. White arrows are its yearly journey, month to month.
+4. The **family tree** on the right shows who split from whom. A cross marks an extinction. Click a row to pick that species out on the map.
+
+**3D globe** shows the ranges and arrows of the time you are looking at. Species are saved in the project file.
+
+It is a simple worldbuilding model (see `species.py`), not an ecological one.
+
 ## Planet settings
 
 - **Warming** makes the whole planet hotter or colder than Earth.
