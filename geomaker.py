@@ -1777,18 +1777,29 @@ def noise(H, W, cells, seed, octaves=4):
 def ball_noise(v, cells, rng, octaves=5, fade=.5):
     """Smooth noise from -1 to 1 for directions v (..., 3), without a seam or squeezed poles. `cells`: bumps along the planet's radius."""
     out, amp, tot = np.zeros(v.shape[:-1], np.float32), 1., 0.
+    flat, pts = out.reshape(-1), v.reshape(-1, 3)
     for _ in range(octaves):
         size = int(np.ceil(2 * cells)) + 3
-        g = rng.random((size,) * 3).astype(np.float32) * 2 - 1
-        at = (v + 1) * cells + .5
+        at = (pts + 1) * cells + .5
         i = at.astype(int)
         f = at - i
         f = (f * f * (3 - 2 * f)).astype(np.float32)
-        for a in (0, 1):
-            for b in (0, 1):
-                line = [g[i[..., 0] + a, i[..., 1] + b, i[..., 2] + c] for c in (0, 1)]
-                side = (f[..., 0] if a else 1 - f[..., 0]) * (f[..., 1] if b else 1 - f[..., 1])
-                out += amp * side * (line[0] + (line[1] - line[0]) * f[..., 2])
+        # The grid of random values is drawn one slice at a time: the whole cube is over 2 GB for the finest
+        # octave, more than the 32-bit Python in the browser can hold. The numbers and their order are the same.
+        order = np.argsort(i[:, 0], kind="stable")
+        ends = np.searchsorted(i[order, 0], np.arange(size + 1))
+        draw = lambda: rng.random((size, size)).astype(np.float32) * 2 - 1
+        near = draw()
+        for x in range(size - 1):
+            far = draw()
+            p = order[ends[x]:ends[x + 1]]
+            y, z, g = i[p, 1], i[p, 2], f[p]
+            for a, plane in enumerate((near, far)):
+                for b in (0, 1):
+                    line = [plane[y + b, z + c] for c in (0, 1)]
+                    side = (g[:, 0] if a else 1 - g[:, 0]) * (g[:, 1] if b else 1 - g[:, 1])
+                    flat[p] += amp * side * (line[0] + (line[1] - line[0]) * g[:, 2])
+            near = far
         tot, amp, cells = tot + amp, amp * fade, cells * 2.03
     return out / tot
 
@@ -4314,7 +4325,7 @@ class App:
 
 APP = App()
 PAGE = r"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>GeoMaker</title>
+<html lang="en"><head><meta charset="utf-8"><title>GeoMaker</title><link rel="icon" href="data:,">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 :root{--ink:#1d2a33;--mut:#5d6b74;--line:#d5dadb;--bg:#eef0ee;--card:#fff;--sea:#1c344a;--acc:#0b6b62;--bad:#b3261e;--warn:#8a5a00;--ok:#1b6e3c}

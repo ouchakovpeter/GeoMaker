@@ -98,3 +98,14 @@ def test_static_files_and_nothing_else_are_served():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_island_worlds_fit_in_the_browser():
+    # The browser's Python is 32-bit: one array over 2 GB fails there. Kind 2 (islands) needs the finest noise.
+    import tracemalloc
+    tracemalloc.start()
+    try:
+        gm.random_land(2)
+        assert tracemalloc.get_traced_memory()[1] < 500e6
+    finally:
+        tracemalloc.stop()
