@@ -1,4 +1,5 @@
 """Random worlds: the same number gives the same land, and each becomes a whole world."""
+import json
 import os
 import sys
 
@@ -48,3 +49,59 @@ def test_it_becomes_a_whole_world(n):
 def test_bad_numbers_are_refused(n):
     with pytest.raises(ValueError):
         gm.App().load({"random": n})
+
+
+# -- "Surprise me": the number picks the planet too --------------------------
+def pick(n, **own):
+    """The settings "Surprise me" ends up with for world n, and their planet."""
+    gen = gm.surprise(gm.world_settings(dict(own, seed=n, surprise=True)))
+    kept = ("liquid", "life", "atmosphere", *gm.PLANET_INPUTS)
+    return gen, gm.planet_world(gen.get("preset"), **{k: v for k, v in gen.items() if k in kept})
+
+
+def test_surprise_gives_every_kind_of_world_without_warnings():
+    seen = set()
+    for n in range(1, 301):
+        gen, p = pick(n)
+        assert p["warnings"] == [], n
+        if p["liquid_present"] and p["liquid"] != "lava":          # air and age agree
+            assert gm._stripped(p, gen["rotation_hours"]) >= gen["age"] * .99, n
+        sea = .97 if gen["water_level"] >= 3500 else .7
+        seen.add(gm.world_line(p, sea).split(":")[0])
+    assert {"Earth-like world", "Water world with land", "Ocean world", "Ice world", "Desert world", "Airless world",
+            "Frozen desert world", "Lava world", "Methane world", "Ammonia world", "Acid world"} <= seen
+
+
+def test_surprise_is_repeatable_and_what_you_fill_in_wins():
+    assert pick(5)[0] == pick(5)[0]
+    gen, p = pick(5, radius=1.5, liquid="methane", age=2)
+    assert (gen["radius"], gen["liquid"], gen["age"]) == (1.5, "methane", 2) and p["liquid"] == "methane"
+    assert gen["density"] == pick(5)[0]["density"]                  # filling one in does not shuffle the rest
+    assert pick(5, preset="Titan-like")[0] == {"seed": 5, "preset": "Titan-like", "surprise": True}
+
+
+def test_a_surprise_world_is_saved_whole_and_comes_back_the_same():
+    got = gm.App().load({"generate": {"seed": 11, "surprise": True}})
+    assert got["planet"]["kind"] and {"liquid", "life", "atmosphere", "distance", "age"} <= set(got["gen"])
+    saved = gm.world_settings(json.loads(json.dumps(got["gen"])))     # what check_project keeps of a save
+    assert saved == got["gen"]
+    again = gm.App().load({"land": got["land"], "w": got["w"], "h": got["h"], "gen": saved})
+    assert (again["planet"], again["warming"], again["tilt"]) == (got["planet"], got["warming"], got["tilt"])
+    redone = gm.App().load({"generate": saved})
+    assert redone["gen"] == saved and redone["land"] == got["land"]
+
+
+def test_without_surprise_the_world_is_as_before():
+    got = gm.App().load({"generate": {"seed": 11, "kind": 1}})
+    assert got["gen"] == {"seed": 11, "kind": 1} and "kind" not in got["planet"] and got["warming"] == 0
+    old = gm.App().load({"land": got["land"], "w": got["w"], "h": got["h"], "gen": {"seed": 11}})
+    assert old["gen"] == {"seed": 11} and "kind" not in old["planet"] and old["warming"] == 0
+
+
+def test_filled_in_settings_never_crash_or_claim_a_sea_that_cannot_be():
+    got = gm.App().load({"generate": {"seed": 17, "surprise": True, "liquid": "water", "pressure": 0}})
+    assert got["planet"]["kind"].startswith("Unsettled world") and got["planet"]["warnings"]
+    for bad in ({"life": "cheese"}, {"liquid": "cheese"}, {"distance": "far"}):
+        with pytest.raises(ValueError):
+            gm.App().load({"generate": dict(bad, seed=17, surprise=True)})
+    gm.App().load({"generate": {"seed": 17, "surprise": True, "distance": -5}})

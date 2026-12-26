@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import sys
 
@@ -120,3 +121,20 @@ def test_stars_and_what_they_do():
     red = pl.world(star_mass=.2, distance=.072)
     assert red["tidally_locked"] and red["flares"] and not pl.planet()["tidally_locked"]
     assert pl.planet(radius=2)["heat_life"] > pl.planet()["heat_life"] > pl.planet(radius=.5)["heat_life"]
+
+
+@pytest.mark.parametrize("kw", [dict(preset="Titan-like"), dict(preset="Lava world"), dict(preset="Silicon desert"),
+                                dict(liquid="sulfuric acid", atmosphere="no oxygen"),
+                                dict(liquid="ammonia", atmosphere="no oxygen", distance=1.8)])
+def test_the_same_relative_warming_speeds_life_up_the_same_on_every_world(kw):
+    p = pl.world(**kw)
+    own = p["mean_temp"] + 273.15
+    water = pl.world()
+    assert pl.pace(p, p["mean_temp"]) == pytest.approx(1)
+    for more in (.02, .05):
+        assert pl.pace(p, own * (1 + more) - 273.15) == pytest.approx(pl.pace(water, 288.15 * (1 + more) - 273.15))
+
+
+def test_water_life_keeps_earths_activation_energy():
+    for p in (None, pl.world(), pl.world("Ice world")):
+        assert pl.pace(p, 25) == math.exp(pl.ARRHENIUS * (1 / 288.15 - 1 / 298.15))

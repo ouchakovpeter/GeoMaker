@@ -1,6 +1,9 @@
 """Saved worlds: what a file may hold, and that a saved world's history plays the same again."""
 import base64
 import json
+import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -85,3 +88,34 @@ def test_the_page_can_save_and_bookmark():
     # Names and notes come from files: the bookmark and saved world lists are built from text nodes only.
     ui = page[page.index("// ---- bookmarks ----"):page.index('$("#tlMark").onclick')] + page[page.index("async function worldsUI"):page.index('$("#worldsB").onclick')]
     assert "innerHTML" not in ui
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_every_saved_species_is_opened_again():
+    saved = project(species=[dict(HOPPER, name=f"Kind {i}") for i in range(40)])
+    code, out = ask(geomaker.App(), "project", {"project": saved})
+    assert code == 200 and len(out["species"]) == 40
+    read = re.search(r"specs=(\(Array\.isArray\(p\.species\).*?);lSel", geomaker.PAGE).group(1)
+    run = f"const p={json.dumps(out)},readSpec=q=>q;console.log(JSON.stringify({read}))"
+    opened = subprocess.run(["node", "-e", run], capture_output=True, text=True, check=True).stdout
+    assert json.loads(opened) == saved["species"]
+
+
+MINE = [{"type": "material", "key": "custom-star", "name": "Starstone", "ways": {"granite": .8}, "lore": {"from": "the sky"}},
+        {"type": "material", "key": "gold", "most": .9}]
+
+
+def test_your_own_materials_come_back_and_old_projects_are_unchanged():
+    out = ask(geomaker.App(), "project", {"project": project(custom=MINE)})[1]
+    assert out["custom"] == MINE and "customSkipped" not in out                      # unknown fields are kept
+    assert ask(geomaker.App(), "project", {"project": out})[1] == out
+    old = ask(geomaker.App(), "project", {"project": project()})[1]
+    assert "custom" not in old and "customSkipped" not in old
+
+
+def test_a_damaged_entry_is_left_out_with_a_message():
+    bad = [dict(MINE[0], key="custom-bad", name="<b onmouseover=alert(1)>x</b>"), 7, dict(MINE[0], key="custom-odd", ways={"magic": 1})]
+    code, out = ask(geomaker.App(), "project", {"project": project(custom=[MINE[0], *bad, MINE[1]])})
+    assert code == 200 and out["custom"] == MINE and len(out["customSkipped"]) == 3, out
+    code, out = ask(geomaker.App(), "project", {"project": project(custom="gold")})
+    assert code == 200 and "custom" not in out and out["customSkipped"]

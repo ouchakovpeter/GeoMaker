@@ -1,4 +1,5 @@
 import json
+import math
 import shutil
 import subprocess
 
@@ -49,3 +50,18 @@ def test_the_food_web_draws_no_line_per_species():
     web = page[page.index("// ---- food web"):page.index("// ---- timeline ----")]
     assert "svgEl" not in web and '<div id="fwSvg"' in page
     assert "Back to everything" in web and "Eaten by" in web
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_a_journey_is_one_line_with_few_arrowheads():
+    page = geomaker.PAGE
+    code = page[page.index("// ---- yearly journeys"):page.index("function journeys(")]
+    loop = [[10 * math.sin(m / 6 * math.pi), 10 * math.cos(m / 6 * math.pi)] for m in range(12)]
+    there = [[0, x] for x in (0, 5, 10, 15, 20, 25, 30, 25, 20, 15, 10, 5)]
+    over = [[lat, (lon + 360) % 360 - 180] for lat, lon in loop]
+    still = [[0, m % 2 * .2] for m in range(12)]
+    run = (f"{code}\nconsole.log(JSON.stringify({json.dumps([loop, there, over, still])}.map(r=>{{const l=journeyLine(r,1440,720,2);"
+           "if(!l)return null;const x=l.pts.map(p=>p[0]);return[l.back,journeyHeads(l,2,false).length,Math.max(...x)-Math.min(...x)]})))")
+    loop, there, over, still = json.loads(subprocess.run(["node", "-e", run], capture_output=True, text=True, check=True).stdout)
+    assert not loop[0] and 1 <= loop[1] <= 3 and there[:2] == [True, 2] and still is None
+    assert over[2] == pytest.approx(loop[2])          # the date line does not send it round the world

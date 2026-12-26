@@ -19,7 +19,8 @@ world as it is `start` Myr after the first frame (before it, when the plates wer
 The result is plain data:
     "grid"   [rows, columns]
     "steps"  one per frame: "t", "ranges" {id: cell numbers, row * columns + column} and
-             "migrations" {id: 12 [lat, lon], January to December} for those that move with the seasons or rains
+             "migrations" {id: [route, ...]} for those that follow the seasons or rains: one route per regional
+             population, each 12 [lat, lon], January to December; an empty list means it stays put
     "tree"   one per species: "id", "name", "parent" (None for yours), "born", "died" (frame t or None), "cause"
              and its latest traits
     "notes"  sentences about what the planet does not allow
@@ -30,19 +31,28 @@ import math
 import numpy as np
 
 from drift import _grow, _unit, _vectors
-from ecology import Classes, catches, check_class, producers, room, starving, web
+from ecology import (Classes, catches, check_class, draw_ways, food_source, own_way, producers, room, size_cap,
+                     starving, turns_for, vary_ways, web)
 from fossils import turned
-from planet import LIVES
+from planet import life_range, pace
+from rivers import evaporation_limit
 
 H, W = 90, 180
 CELL_KM = 222.          # one cell, north to south
 MAX_INPUT = 40          # species a user can invent
 MAX_SPECIES = 600       # with everything that branches off them
-CHANGE = 40.            # million years of change that make a new kind, for a 1 m creature at 15 °C
+CHANGE = 40.            # calibrated: million years that make a clearly new kind, for a 1 m creature at 15 °C
 MAX_FRAMES = 101
 MAX_HOPS = 60           # cells a species can travel in one step
-ISLAND = 40.            # land smaller than this many equatorial cells (about 2 million km2) is an island
-MIGRATE_KM = 3000.      # how far from home a 1 m walker's yearly journey goes
+ISLAND = 40.            # land under this many equatorial cells, about Greenland (2.2 million km2), is an island
+# One way of a yearly journey of a 1 m animal, rounded from records (caribou, salmon and whales, birds). Walking and
+# swimming journeys grow about in step with body length, flying ones much more slowly (Hein, Hou & Gillooly 2012).
+# Swimming costs the least energy and walking the most (Schmidt-Nielsen 1972).
+MIGRATE_KM = {"walk": 700., "swim": 2000., "fly": 5000.}
+MAX_ROUTES = 32         # speed guard: with more populations than this their regions grow instead
+MIN_PIECE = 4           # a piece of range with fewer cells has no room for a journey
+# A year that changes less is no reason to move: °C is an assumption; 60 mm a month is Koppen's dry month.
+SWING_T, SWING_P = 5., 60.
 MOVEMENTS = ("walk", "swim", "fly")
 DIETS = ("plant", "meat", "omnivore")
 RULES = ("follows_rains", "islands_only", "herds", "migrates")
@@ -112,9 +122,10 @@ def check(specs):
     return out
 
 
-def _surroundings(elevation, warming, tilt):
+def _surroundings(elevation, warming, tilt, planet=None):
     """Land, height, islands and the 12 months of temperature and rain of one frame, on the species grid."""
     from geomaker import World, koppen, label, terrain_cells
+    # assumption: the weather model knows only Earth's air and water; on other worlds "rain" is taken to be their liquid
     w = World(elevation > 0, 90, -90, "equirectangular", warming, tilt, max_cells=W)
     if (w.h, w.w) != (H, W):
         raise ValueError("The elevation grid must be a whole globe, twice as wide as it is tall.")
@@ -127,6 +138,13 @@ def _surroundings(elevation, warming, tilt):
     small = np.bincount(lab.ravel(), area, n + 1) < ISLAND
     small[0] = False
     T, P = sim["T"], sim["P"]
+    p = planet or {}
+    # Adapted worlds without water seas get their own rain, not Earth's: none with nothing to evaporate, else
+    # (assumption) as much less or more as their liquid can evaporate at their warmth compared with water at 15 °C.
+    if p.get("life_rules") == "adapted" and not (p.get("liquid") == "water" and p.get("liquid_present")):
+        liquid = p.get("liquid", "none")
+        P = P * (float(min(evaporation_limit(p["mean_temp"], liquid) / evaporation_limit(15.), 1.5))
+                 if p.get("liquid_present") and liquid not in ("none", "lava") else 0.)
     north = (np.arange(H) < H / 2)[:, None]
     return {"land": w.land, "height": height, "islands": small[lab], "T": T, "P": P,
             "mean": T.mean(0), "rain": P.sum(0), "k": koppen(T, P, north)}
@@ -137,13 +155,15 @@ def _habitat(s, env, prey, planet):
     nobody ever made anything to eat there, so a hunter is not tied down."""
     from geomaker import CODES
     a, rules, sea = s["adaptability"], s["rules"], s["movement"] == "swim"
+    # The margins here and below are assumptions about how far an adaptable kind stretches.
     margin = 6 * a + (8 if "migrates" in rules else 0)            # migrants leave in the bad season
     ok = ~env["land"] if sea else env["land"].copy()
     if s["koppen"] and not sea:
         ok &= np.isin(env["k"], [CODES.index(c) for c in s["koppen"]])
     else:
         ok &= (env["mean"] >= s["temp"][0] - margin) & (env["mean"] <= s["temp"][1] + margin)
-        if not sea:
+        # on an adapted world where nothing falls, rain cannot be what a creature needs
+        if not sea and (env["rain"].any() or not planet or planet.get("life_rules") != "adapted"):
             low = s["rain"][0] * (1 - .5 * a) * (.5 if "follows_rains" in rules else 1)
             ok &= (env["rain"] >= low) & (env["rain"] <= s["rain"][1] * (1 + a))
     if not sea:
@@ -151,11 +171,13 @@ def _habitat(s, env, prey, planet):
     if "islands_only" in rules:
         ok &= _grow(env["islands"], 2) if sea else env["islands"]
     if planet:
-        life = LIVES[planet.get("life", "carbon")]["range"]
+        life = life_range(planet)
         if life is None or (sea and not planet.get("liquid_present", True)):
             ok[:] = False
         else:
-            ok &= (env["mean"] >= life[0]) & (env["mean"] <= life[1])
+            if not sea:                      # under the ice the sea stays at its freezing point, however cold the air
+                ok &= env["mean"] >= life[0]
+            ok &= env["mean"] <= life[1]
     food = prey.get(sea)
     if s["diet"] == "meat" and food is not None:
         ok &= food
@@ -164,7 +186,7 @@ def _habitat(s, env, prey, planet):
 
 def _gap(s, planet):
     """Cells a species can hop over: 0 unless it can fly."""
-    ease = planet.get("flight_ease", 1.) if planet else 1.
+    ease = planet.get("flight_ease", 1.) if planet else 1.       # assumption: under half Earth's ease, no flight
     return int(np.clip(round(5 * ease), 1, 10)) if s["movement"] == "fly" and ease >= .5 else 0
 
 
@@ -180,9 +202,13 @@ def _travel(start, ok, hops, step, cell=CELL_KM):
     far = math.cos(min((hops + .5) * cell / (6371 * cell / CELL_KM), math.pi))
     reached, free = start.ravel().copy(), ok.ravel()
     origin = np.arange(H * W)
-    front = np.flatnonzero(reached)
+    todo = free & ~reached
+    # speed: only cells with something left to reach within a hop can add anything; a range that fills its ground has few
+    front = np.flatnonzero(reached & _grow(todo.reshape(H, W), step).ravel()) if todo.any() else origin[:0]
     around = np.array([(y, x) for y in range(-step, step + 1) for x in range(-step, step + 1) if y or x]).T
     for _ in range(2 * math.ceil(hops / step)):          # near the poles a cell is narrow, so allow more rounds
+        if not len(front):
+            break
         y = front // W + around[0][:, None]
         cells = (y * W + (front % W + around[1][:, None]) % W)
         keep = (y >= 0) & (y < H)
@@ -203,9 +229,9 @@ def _travel(start, ok, hops, step, cell=CELL_KM):
 
 def _spread(s, mask, ok, gap, dt, planet):
     """The range after `dt` million years of travelling from `mask`."""
-    speed = s["speed"] * (1.5 if "herds" in s["rules"] else 1)
+    speed = s["speed"] * (1.5 if "herds" in s["rules"] else 1)          # this and pockets of 4 cells: assumptions
     if planet and s["movement"] == "walk":
-        speed /= math.sqrt(max(planet.get("gravity", 1.), .05))
+        speed /= max(planet.get("gravity", 1.), .05)     # carrying weight costs energy in step with g
     hops = min(round(speed * dt / (CELL_KM * _radius(planet))), MAX_HOPS)
     now = mask & ok
     if not now.any() and mask.any():                               # a shifting coast: step aside
@@ -229,7 +255,8 @@ def _parts(mask, gap):
 
 
 def _tolerance(env, cells):
-    """(temp, rain) ranges that suit a creature grown up in `cells`: the more the seasons swing there, the wider."""
+    """(temp, rain) ranges that suit a creature grown up in `cells`: the more the seasons swing there, the wider.
+    The 10 °C and the rain factors are assumptions."""
     months = env["T"][:, cells].mean(1)
     half = 10 + float(months.max() - months.min()) / 2
     mean, rain = float(env["mean"][cells].mean()), float(env["rain"][cells].mean())
@@ -243,6 +270,8 @@ def _daughter(s, part, env, rng):
     from geomaker import CODES
     a = s["adaptability"]
     d = dict(s, temp=list(s["temp"]), rain=list(s["rain"]), koppen=list(s["koppen"]))
+    if "ways" in d:                                                # adapted worlds only: see ecology.WAYS
+        d["ways"] = vary_ways(d["ways"], rng, d.get("turns", 1))
     shift = (env["mean"][part].mean() - sum(d["temp"]) / 2) * .5 * a + rng.normal() * (.5 + a)
     d["temp"] = [round(float(v + shift), 1) for v in d["temp"]]
     wet = math.exp(rng.normal() * .1)
@@ -273,6 +302,8 @@ def _descendant(s, mask, env, planet, niche, food, replace, rng):
     child = dict(_daughter(s, mask, env, rng), movement=move, diet=diet)
     # Water carries a body's weight, so gravity limits only those out of it.
     biggest = 30 * (1. if move == "swim" or not planet else planet.get("max_body_size", 1.))
+    if planet and "size_cap" in planet:
+        biggest = min(biggest, planet["size_cap"])
     child["size"] = float(np.clip(s["size"] * math.exp(rng.normal() * .3), 1e-3, max(s["size"], biggest)))
     reach = mask
     if move != s["movement"]:
@@ -308,8 +339,10 @@ def _evolve(alive, env, planet, dt, cap, media, rng, add, die):
         s, mask = sp["s"], sp["mask"]
         if not mask.any():
             continue
-        warm = float(np.clip(env["mean"][mask].mean(), -10, 45))
-        sp["change"] += dt * float(np.clip(s["size"] ** -.75 * 2 ** ((warm - 15) / 10), .25, 4))
+        # Mass-specific metabolism, and with it mutation and generations, goes as length^-.75 (mass^-.25) and speeds
+        # up with warmth by Arrhenius (Gillooly et al. 2005). The limits are a guard.
+        warm = float(env["mean"][mask].mean())
+        sp["change"] += dt * float(np.clip(s["size"] ** -.75 * pace(planet, warm), .25, 4))
         own = s["movement"], s["diet"]
         empty = [n for n in _niches(s, media) if not taken.get(n)]
         room = count < cap
@@ -353,26 +386,102 @@ def _prey(s, living):
     return {sea: food}
 
 
-def _journey(s, part, env, vectors, planet=None):
-    """Where the herd is in each month: the best places for that month within reach of home."""
-    v = vectors[part.ravel()]
-    home = v[(v @ v.mean(0)).argmax()]
-    # Bigger bodies spend less energy per km, and flying or swimming costs less than walking.
-    reach = MIGRATE_KM * min(max(s["size"], .01), 30) ** .25 * {"fly": 2., "swim": 1.5, "walk": 1.}[s["movement"]]
-    near = v @ home >= math.cos(min(reach / (6371 * _radius(planet)), math.pi))
-    at = np.flatnonzero(part.ravel())[near]
-    T, P = env["T"].reshape(12, -1)[:, at], env["P"].reshape(12, -1)[:, at]
+def _regions(mask, gap, far, vectors):
+    """The regional populations of a range: (home cell, its cells) for each, cells numbered row * columns + column.
+
+    Every sizeable piece is covered end to end by regions that reach no farther than the angle `far` from home."""
+    parts = [np.flatnonzero(part.ravel()) for part in _parts(mask, gap)]
+    parts = [c for c in parts if len(c) >= MIN_PIECE]
+    if not parts:
+        return []
+    cells = np.concatenate(parts)
+    piece = np.repeat(np.arange(len(parts)), [len(c) for c in parts])
+    v = vectors[cells]
+    near, owner, homes = np.full(len(cells), -2.), np.zeros(len(cells), int), []
+    while len(homes) < MAX_ROUTES:
+        i = int(near.argmin())                  # the cell farthest from every home so far
+        if near[i] >= math.cos(far):
+            break
+        if near[i] == -2.:                      # a piece starts from its middle (the antipode can round below -1)
+            own = np.flatnonzero(piece == piece[i])
+            i = own[(v[own] @ v[own].sum(0)).argmax()]
+        dot = np.where(piece == piece[i], v @ v[i], -2.)
+        owner[dot > near] = len(homes)
+        near = np.maximum(near, dot)
+        homes.append(i)
     out = []
-    for m in range(12):
-        score = np.zeros(len(at))
-        if "migrates" in s["rules"]:
-            score -= np.abs(T[m] - sum(s["temp"]) / 2) / 10
-        if "follows_rains" in s["rules"]:
-            score += P[m] / 100
-        best = np.argsort(-score, kind="stable")[:max(1, len(at) // 5)]
-        x, y, z = vectors[at[best]].mean(0)
-        out.append([round(math.degrees(math.atan2(z, math.hypot(x, y))), 1), round(math.degrees(math.atan2(y, x)), 1)])
+    for n, i in enumerate(homes):
+        own = np.flatnonzero(owner == n)
+        i = own[(v[own] @ v[own].sum(0)).argmax()]                  # home moves to the middle of its region
+        out.append((int(cells[i]), cells[own[v[own] @ v[i] >= math.cos(far)]]))
     return out
+
+
+def _blocked(a, b, ground, gap):
+    """For each straight line from cell a[i] to cell b[i] of the map, the short way round: does it cross ground that
+    is not `ground`? A flier gets over `gap` cells of it."""
+    ay, ax, by, bx = *np.divmod(a, W), *np.divmod(b, W)
+    dy, dx = by - ay, (bx - ax + W // 2) % W - W // 2
+    length = np.maximum(np.maximum(np.abs(dy), np.abs(dx)), 1)
+    at = np.minimum(np.arange(2 * int(length.max()) + 1) / 2 / length[..., None], 1)        # every half cell
+    y = np.floor(ay[..., None] + .5 + dy[..., None] * at).astype(int)
+    x = np.floor(ax[..., None] + .5 + dx[..., None] * at).astype(int) % W
+    off = ~ground.ravel()[y * W + x]
+    run = 2 * gap + 1
+    if off.shape[-1] < run:
+        return np.zeros(off.shape[:-1], bool)
+    count = np.cumsum(np.concatenate([np.zeros((*off.shape[:-1], 1), int), off], -1), -1)
+    return (count[..., run:] - count[..., :-run] == run).any(-1)
+
+
+def _journey(s, mask, env, vectors, planet=None):
+    """The yearly routes of species `s`, one per regional population: each month the best places of its region for
+    that month, every stop a cell of the range, with no line between stops over ground it cannot use. A population
+    whose year hardly changes, or that has nowhere to go, gets none."""
+    move, length = s["movement"], min(max(s["size"], .01), 30)
+    reach = MIGRATE_KM[move] * length ** (.3 if move == "fly" else 1.)
+    if move == "walk" and planet:
+        reach /= max(planet.get("gravity", 1.), .05)
+    far = min(reach / 2 / (6371 * _radius(planet)), math.pi)       # a region is no farther across than the reach
+    gap = _gap(s, planet)
+    ground = mask | (~env["land"] if s["movement"] == "swim" else
+                     env["land"] & (env["height"] <= s["max_altitude"] + 500 * s["adaptability"]))
+    T, P = env["T"].reshape(12, -1), env["P"].reshape(12, -1)
+    rows = []
+    for _, at in _regions(mask, gap, far, vectors):
+        t, rain = T[:, at], P[:, at]
+        score, changes = np.zeros(t.shape), False
+        if "migrates" in s["rules"]:
+            score -= np.abs(t - sum(s["temp"]) / 2) / 10
+            changes = np.ptp(t.mean(1)) >= SWING_T
+        if "follows_rains" in s["rules"]:
+            score += rain / 100
+            changes = changes or np.ptp(rain.mean(1)) >= SWING_P
+        if not changes:
+            continue
+        k = max(1, len(at) // 5)
+        best = score >= np.partition(score, -k, axis=1)[:, -k:-k + 1 or None]       # ties all count
+        v = vectors[at]
+        close = (best @ v) @ v.T                    # month by cell: how near each cell is to that month's best places
+        stops = at[close.argmax(1)]
+        if _blocked(stops, np.roll(stops, -1), ground, gap).any():
+            # go month by month, to the nearest cell to the month's best that can be reached from the last one
+            for m in range(1, 12):
+                order = at[np.argsort(-close[m], kind="stable")]
+                for i in range(0, len(order), 32):
+                    free = np.flatnonzero(~_blocked(np.full(len(order[i:i + 32]), stops[m - 1]), order[i:i + 32],
+                                                    ground, gap))
+                    if len(free):
+                        stops[m] = order[i + free[0]]
+                        break
+                else:
+                    stops[m] = stops[m - 1]
+            back = np.flatnonzero(~_blocked(stops, np.full(12, stops[0]), ground, gap))
+            stops[back.max(initial=0) + 1:] = stops[0]          # the year must end where it can get home from
+        if (vectors[stops] @ vectors[stops].T).min() > math.cos(math.radians(3)):     # hardly a cell and a half
+            continue
+        rows.append([[float(H - 1 - 2 * (c // W)), float(2 * (c % W) - W + 1)] for c in stops.tolist()])
+    return rows
 
 
 def _carried(frame, before, poles, vectors):
@@ -413,12 +522,21 @@ def simulate(specs, frames, plates=None, seed=0, warming=None, tilt=None, planet
         tilt = planet["inputs"]["tilt"] if planet else 23.4
     warming, tilt = _number(warming, "warming"), _number(tilt, "tilt")
 
-    rng = np.random.default_rng(int(seed))
+    other = (planet or {}).get("life_seed", 0)
+    rng = np.random.default_rng([int(seed), other])     # other 0 draws as the seed alone would
     vectors = _vectors(H, W)
     poles = {p.id: (p.pole_lat, p.pole_lon) for p in plates or []}
     times = [_number(f["t"], "t") for f in frames]
     empty = np.zeros((H, W), bool)
     every, notes, steps = [], [], []        # every: all species there have been, in order of birth
+    if own_way(planet):
+        # these species live on the surface map, so only a home up there can shape them (History has the others)
+        home = next((h for h in planet["habitats"] if h["shelter"] in ("sea", "open") and h["larger"]), None)
+        planet = dict(planet, own=bool(home))
+        if home:
+            planet.update(home=home, size_cap=size_cap(planet, home), base=food_source(home))
+            for i, s in enumerate(specs):
+                s.update(ways=draw_ways(int(seed), other, i), turns=turns_for(other))
     classes = Classes(planet)
     waiting = list(specs)
     most = max(MAX_SPECIES, 2 * len(specs))
@@ -462,7 +580,7 @@ def simulate(specs, frames, plates=None, seed=0, warming=None, tilt=None, planet
             raise ValueError("Every frame needs a 2D grid of elevations.")
         t, now = frame["t"], abs(times[n] - times[0])
         dt, last = now - last, now
-        env = _surroundings(e, warming, tilt)
+        env = _surroundings(e, warming, tilt, planet)
         grows = producers(env, planet)
         cap = max(room(grows, planet), len(specs))
         back = _carried(frame, before, poles, vectors)
@@ -499,6 +617,7 @@ def simulate(specs, frames, plates=None, seed=0, warming=None, tilt=None, planet
                 die(sp, t, "nothing left to eat" if s["diet"] == "meat" and prey.get(s["movement"] == "swim") is not None
                     else "no place left to live")
                 continue
+            # assumption: a handful of cells may die out by bad luck
             if mask.sum() < 3 and sp["id"] not in fresh and rng.random() < .5 * (1 - s["adaptability"]):
                 die(sp, t, "too few left")
                 continue
@@ -510,7 +629,7 @@ def simulate(specs, frames, plates=None, seed=0, warming=None, tilt=None, planet
                     continue
                 old = sp["since"][part]
                 start = old[old >= 0].min() if (old >= 0).any() else now
-                if now - start < 45 - 30 * s["adaptability"]:
+                if now - start < 45 - 30 * s["adaptability"]:         # calibrated, like CHANGE
                     since[part] = start
                 elif len(every) < most:
                     child = add(dict(_daughter(s, part, env, rng), name=named(sp)), sp["id"], t)
@@ -549,7 +668,7 @@ def simulate(specs, frames, plates=None, seed=0, warming=None, tilt=None, planet
 
         def chain():
             return web([(sp["id"], sp["s"], sp["mask"], sp["class"]) for sp in every if sp["died"] is None],
-                       grows, classes)
+                       grows, classes, (planet or {}).get("base"))
 
         rows = chain()
         hungry = [i for i, row in rows.items() if dt and starving(every[i]["s"], row)]
@@ -568,7 +687,7 @@ def simulate(specs, frames, plates=None, seed=0, warming=None, tilt=None, planet
             if sp["died"] is None:
                 ranges[sp["id"]] = np.flatnonzero(sp["mask"]).tolist()
                 if {"migrates", "follows_rains"} & set(sp["s"]["rules"]):
-                    routes[sp["id"]] = _journey(sp["s"], _parts(sp["mask"], _gap(sp["s"], planet))[0], env, vectors, planet)
+                    routes[sp["id"]] = _journey(sp["s"], sp["mask"], env, vectors, planet)
         steps.append({"t": t, "ranges": ranges, "migrations": routes, "web": rows})
 
     if waiting:

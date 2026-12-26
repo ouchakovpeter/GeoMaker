@@ -9,7 +9,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from drift import Plate, simulate as drift
 from planet import world
-from species import H, MAX_SPECIES, W, _travel, check, simulate
+from species import H, MAX_SPECIES, MAX_ROUTES, W, _regions, _travel, _vectors, check, simulate
 
 LAT = 90 - (np.arange(180) + .5)
 LON = np.arange(360) + .5 - 180
@@ -45,8 +45,8 @@ def test_same_seed_same_plain_result():
     a, b = simulate(*args, seed=3), simulate(*args, seed=3)
     assert json.dumps(a) == json.dumps(b)
     assert a["grid"] == [H, W] and len(a["steps"]) == 6
-    route = a["steps"][-1]["migrations"][0]
-    assert len(route) == 12 and all(-90 <= y <= 90 and -180 <= x <= 180 for y, x in route)
+    routes = a["steps"][-1]["migrations"][0]
+    assert routes and all(len(r) == 12 and all(-90 <= y <= 90 and -180 <= x <= 180 for y, x in r) for r in routes)
 
 
 def test_a_herd_survives_its_first_step():
@@ -172,3 +172,50 @@ def test_ranges_spread_round_not_square():
     got = _travel(start, np.ones((90, 180), bool), 20, 1)
     assert got[45, 110] and got[25, 90]                 # 20 cells along the equator and up a meridian
     assert not got[28, 107] and got[31, 104]            # the corner of the square is out, the diagonal of the circle in
+
+
+def cell(point):
+    return int((90 - point[0]) // 2) * W + int((point[1] + 180) // 2)
+
+
+def clear(route, wet):
+    """No straight line between one month's stop and the next, the short way round, leaves the water (or the land)."""
+    for (a, b), (c, d) in zip(route, route[1:] + route[:1]):
+        at = np.linspace(0, 1, 200)
+        y, x = a + (c - a) * at, b + ((d - b + 180) % 360 - 180) * at
+        rows, cols = ((90 - y) // 2).astype(int), (((x + 180) % 360) // 2).astype(int)
+        if (TWO[1::2, 1::2][rows, cols] < 0).any() != wet or (TWO[1::2, 1::2][rows, cols] < 0).all() != wet:
+            return False
+    return True
+
+
+@pytest.mark.parametrize("movement", ["swim", "walk"])
+def test_a_wide_range_moves_as_regional_populations_inside_it(movement):
+    out = simulate([one(movement=movement, rules=["migrates"], temp=[5, 25], lon=-20 if movement == "walk" else 100)],
+                   frames(TWO, TWO))
+    step = out["steps"][-1]
+    routes, inside = step["migrations"][0], set(step["ranges"][0])
+    assert all(cell(p) in inside for r in routes for p in r)
+    assert all(clear(r, movement == "swim") for r in routes)
+    if movement == "swim":
+        middles = [np.mean(r, 0) for r in routes]
+        assert any(y > 20 for y, _ in middles) and any(y < -20 for y, _ in middles)
+        assert len({int(r[0][1] + 180) // 90 for r in routes}) >= 3              # several parts of the ocean
+
+
+def test_a_small_range_has_one_journey_at_most():
+    isle = land((36, 44, 6, 14))              # about 800 km across: inside one journey of a 2 m animal (1400 km)
+    out = simulate([one(lat=40, lon=10, size=2, rules=["migrates", "follows_rains"])], frames(isle, isle))
+    assert len(out["steps"][-1]["migrations"][0]) <= 1
+
+
+def test_regions_round_the_globe_cover_every_cell_once():
+    # A belt with a bulge: the antipode of its first home has a dot product that rounds below -1, which once
+    # picked that home again and left it no cells.
+    belt = np.zeros((H, W), bool)
+    belt[44:46] = True
+    belt[40:50, 1:10] = True
+    out = _regions(belt, 0, .4, _vectors(H, W))
+    cells = np.concatenate([c for _, c in out])
+    assert 1 < len(out) <= MAX_ROUTES
+    assert sorted(cells.tolist()) == np.flatnonzero(belt).tolist()

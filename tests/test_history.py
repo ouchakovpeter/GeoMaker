@@ -59,7 +59,7 @@ def test_life_and_your_species(earth):
     names = {s["name"] for s in now["species"]}
     assert "Hopper" in names and len(names) > 3 and len(earth.species) <= EVER
     assert all(s["range"] and len(s["ancestors"]) >= 0 for s in now["species"])
-    assert all(len(s["migration"]) == 12 for s in now["species"] if s["migration"])
+    assert all(len(r) == 12 for s in now["species"] for r in s["migration"] or [])
     assert any(sp["parent"] is not None for sp in earth.species)
     child = next(sp for sp in earth.species if sp["parent"] is not None)
     assert earth.ancestors(child["id"])[0] == earth.species[child["parent"]]["name"]
@@ -173,3 +173,10 @@ def test_ranges_between_moments_stay_on_their_own_ground(earth):
             assert all(land[c] != swims for c in s["range"]), (t, s["name"])
             seen["swim" if swims else "walk"] += len(s["range"])
     assert min(seen.values()) > 0
+
+
+def test_a_water_sea_adds_its_own_greenhouse_as_the_star_brightens(earth):
+    t = earth.age + 2
+    b = earth.brightness(t)
+    assert b > 1 and earth._base(t) == pytest.approx(
+        earth.planet["mean_temp"] + 255.15 * (b ** .25 - 1) + 1500 * (b - 1) ** 2)

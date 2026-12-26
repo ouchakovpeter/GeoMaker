@@ -15,7 +15,7 @@ import math
 
 import numpy as np
 
-from minerals import bedrock, either, ramp
+from minerals import allows, bedrock, causes, either, ramp
 from routes import spread
 
 #    name, colour of its grains, share of iron
@@ -56,20 +56,30 @@ def sands(world, sim, elev, flows, tectonics, faults, seed=0, size=400):
 
     colour  (h, w, 3), 0 to 255
     rock    number in ROCK that gives most of the colour
-    shade   number in SHADES"""
+    shade   number in SHADES
+    because only on worlds unlike Earth: what differs, in plain words"""
     b = bedrock(world, sim, elev, flows, tectonics, faults, seed, size)
     g, E, field = b.g, b.env.__getitem__, b.field
     h, w, land = g.h, g.w, g.land
     near = lambda a, km: spread(a, km, g.km_x, g.km_y, g.wrap)
 
+    c, because = causes(getattr(world, "planet", None)), []
+    lime, limed = allows(c, "limestone", "limestone")
+    salt, salted = max((allows(c, k, "evaporite") for k in ("salt", "gypsum")), key=lambda a: a[0])
+    lime, saltlake, evaporite = b.lime * lime, b.saltlake * salt, b.evaporite * salt
+    because += [f"Limestone: {t}" for t in limed] + [f"Salt flats: {t}" for t in salted]
+    if not c.oxygen:
+        because.append("Assumption: thin, dry air still rusts dust a little, as on Mars." if c.thin and c.air else
+                       "Without oxygen iron does not rust, so the sand keeps the colour of its rock.")
+
     # -- 1. the rocks, each as its share of the ground
-    red_beds = ramp(field(620, 31), .47, .58)               # old river plains that rusted before they turned to stone
+    red_beds = ramp(field(620, 31), .47, .58) * c.oxygen    # old river plains that rusted before they turned to stone
     lava = either(E("fresh_arc"), E("fresh_isles"), .9 * E("fresh_rift"), .55 * E("arc"), .5 * E("isles"),
                   .85 * b.quiet * ramp(field(650, 33), .62, .7))                # and floods of lava from long ago
-    sandstone = b.cover * (1 - .9 * b.lime)
+    sandstone = b.cover * (1 - .9 * lime)
     young = either(.8 * E("foreland"), .9 * E("marble"), .8 * E("deep_shear"), .7 * E("suture"), .8 * ramp(g.rough + g.e / 10, 150, 480))
-    source = np.stack([.9 * sandstone * (1 - red_beds), sandstone * red_beds + 1.1 * b.banded, .8 * b.shield + .6 * E("granite"), 1.1 * b.lime,
-                       2.2 * lava, 1.5 * np.maximum(b.saltlake, b.evaporite * ramp(b.evaporite, .4, .7)), 1.1 * young]) + .02
+    source = np.stack([.9 * sandstone * (1 - red_beds), sandstone * red_beds + 1.1 * b.banded * c.oxygen, .8 * b.shield + .6 * E("granite"), 1.1 * lime,
+                       2.2 * lava, 1.5 * np.maximum(saltlake, evaporite * ramp(evaporite, .4, .7)), 1.1 * young]) + .02
     source = source ** 2.2 * land                          # the main rock of a place counts most
     source *= np.array(SOFT)[:, None, None]
     source /= np.maximum(source.sum(0), 1e-9)
@@ -81,6 +91,19 @@ def sands(world, sim, elev, flows, tectonics, faults, seed=0, size=400):
     plain = (np.clip(3 * beside, 0, .75) * np.exp(-g.rough / 150))[None]
     ground = source * (1 - plain) + mix * plain
     step = 70.                                             # km the grains move in one round
+    if c.air and c.cells != 3:                             # the winds of `g` already follow the belts, see routes.winds
+        because.append(f"A {c.hours:.0f} hour day gives {c.cells} wind belt(s) in each half, so sand is blown other ways than on Earth.")
+    # Wind against what a grain needs to lift goes with the square root of air density over gravity (Bagnold), for winds
+    # as strong as Earth's (assumption).
+    push = math.sqrt(c.dense / c.gravity)
+    push = 1. if abs(push - 1) < .05 else push
+    if not c.air:
+        because.append("There is no air, so no wind moves the sand and there are no dunes.")
+    elif push != 1:
+        because.append(f"Air {c.dense:.2g} times as dense as Earth's and {c.gravity:.2g} times its gravity let the wind move sand "
+                       f"about {push:.2g} times as readily.")
+        if abs(1 / c.dense - 1) > .1:      # Claudin & Andreotti 2006: the smallest dunes go with grain density over air density
+            because.append(f"The smallest dunes are about {1 / c.dense:.2g} times as far apart as Earth's.")
     yy = np.arange(h) + g.wv * step / g.km_y               # a wind towards the north brings sand from the south
     j0 = np.clip(np.floor(yy).astype(int), 0, h - 1)
     j1, fy = np.minimum(j0 + 1, h - 1), np.clip(yy - j0, 0, 1)[:, None]
@@ -92,7 +115,7 @@ def sands(world, sim, elev, flows, tectonics, faults, seed=0, size=400):
         at = lambda j: a[..., j[:, None], col(i0)] * (1 - fx) + a[..., j[:, None], col(i0 + 1)] * fx
         return at(j0) * (1 - fy) + at(j1) * fy
     climb = np.maximum(g.e - upwind(g.e), 0) + .7 * g.rough
-    blown = .8 * np.exp(-climb / 420) * ramp(b.arid, .1, .5) * upwind(land * 1.)
+    blown = np.minimum(.8 * np.exp(-climb / 420) * ramp(b.arid, .1, .5) * upwind(land * 1.) * min(push, 1.2), .95)
     sand = ground.copy()
     for _ in range(14):
         sand = (1 - blown) * ground + blown * upwind(sand)
@@ -102,8 +125,11 @@ def sands(world, sim, elev, flows, tectonics, faults, seed=0, size=400):
     colour = np.einsum("nhw,nc->hwc", sand, np.array([c for _, c, _ in ROCK], float))
     iron = np.einsum("nhw,n->hw", sand, np.array([i for *_, i in ROCK]))
     time = np.clip(.3 + .8 * near(b.quiet, 150) * np.exp(-g.rough / 220) - .3 * E("foreland"), 0, 1)
-    coat = np.clip(1.4 * iron ** .8 * time * (.55 + .9 * field(420, 34)), 0, .92)
-    damp = np.clip(2.2 * near(np.clip(some + g.swamp + g.lake, 0, 1), 70), 0, 1)
+    rusts = 1. if c.oxygen else .35 if c.thin and c.air else 0.
+    coat = np.clip(1.4 * iron ** .8 * time * (.55 + .9 * field(420, 34)), 0, .92) * rusts
+    damp = np.clip(2.2 * near(np.clip(some + g.swamp + g.lake, 0, 1), 70), 0, 1) * c.water
+    if rusts and not c.water:
+        because.append("Goethite, the golden rust, needs damp ground, so what rust there is turns red.")
     hematite = np.clip(.4 + 3. * (field(480, 32) - .5) + .45 * (iron - .45) - .35 * damp, 0, 1)
     rust = GOETHITE + (HEMATITE - GOETHITE) * hematite[..., None]
     shown = (coat * (1 - .45 * sand[4]))[..., None]        # dark grains stay dark under their coat
@@ -118,4 +144,7 @@ def sands(world, sim, elev, flows, tectonics, faults, seed=0, size=400):
                       [4, 5, 7, np.where(light < 176, 6, 0), 3, 2, 1], 0)
     # Under a coat of rust, the rock that brought the iron matters more than the one with the most grains.
     tint = sand * np.where(shown[..., 0] > .3, np.array([i for *_, i in ROCK])[:, None, None], 1)
-    return {"colour": np.clip(colour, 0, 255), "rock": tint.argmax(0), "shade": shade, "land": land, "arid": b.arid}
+    out = {"colour": np.clip(colour, 0, 255), "rock": tint.argmax(0), "shade": shade, "land": land, "arid": b.arid}
+    if because:
+        out["because"] = because
+    return out
