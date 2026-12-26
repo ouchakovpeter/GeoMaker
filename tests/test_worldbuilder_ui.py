@@ -206,3 +206,25 @@ def test_drawn_shapes_become_geojson():
             assert regions.regions_at([made], inside, lon) and not regions.regions_at([made], outside, lon), (inside, lon)
         cells = regions.region_cells(made, (180, 360))
         assert cells.sum() == 20 * 360                                            # the whole cap, 70 degrees to the pole
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_the_summary_is_one_plain_line_and_the_example_stays_on_the_map():
+    code = """const s = require(process.argv[1]);
+    const facts = {climate: {value: {mean_temp_c: 27, annual_rain_mm: 900}}, terrain: {value: {mean_m: 200, land_share_pct: 90}},
+        biomes: {value: {shares: {Cf: 10, Aw: 80}}}, rivers: {value: {river_count: 1}}, homeland: {value: {fertile: 0.6}}};
+    console.log(JSON.stringify([s.summary(facts, {Aw: "Tropical savanna"}), s.summary({climate: {value: "not simulated"}}, {}),
+        s.blob(179, 58, 5, [-60, 60], 180)]));"""
+    line, unknown, ring = json.loads(subprocess.run(["node", "-e", code, str(SCRIPT)], capture_output=True, text=True, check=True).stdout)
+    assert line == "Hot, rainy lowland, mostly tropical savanna, with 1 river. The soil is rich."
+    assert unknown is None
+    assert len(ring) == 8 and all(-180 <= lon <= 180 and -60 <= lat <= 60 for lon, lat in ring)
+
+
+def test_every_control_is_still_there():
+    text = SCRIPT.read_text(encoding="utf-8")
+    for label in ("Finish", "Next part", "Cancel", "Add point", "Name", "Kind", "Layer", "Colour", "Inside", "Tags", "Your notes",
+                  "Move points", "Add part", "Delete", "Lock against changes", "Unlock", "Year", "What happened", "Cause", "Reason",
+                  "Its part", "Add cause", "Remove", "Save event", "Save", "Open", "Export file", "Import file", "GeoJSON", "CSV",
+                  "Undo", "New, empty", "Write an event", "Show me an example"):
+        assert f'"{label}"' in text, label

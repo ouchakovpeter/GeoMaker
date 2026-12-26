@@ -117,7 +117,9 @@ def causes(planet):
     dense = air * 288.15 / max(p.get("mean_temp", 15.) + 273.15, 1.) * (44 / 29 if p.get("atmosphere") == "thick co2" else 1)
     return SimpleNamespace(
         liquid=liquid, atmosphere=p.get("atmosphere", "oxygen"), flows=flows, water=flows == "water", oxygen=p.get("atmosphere", "oxygen") == "oxygen",
-        thin=p.get("atmosphere") == "thin", alive=alive, plants=alive and (not names or len(names) > 1),
+        thin=p.get("atmosphere") == "thin", alive=alive, afloat=alive and (not names or len(names) > 1),
+        # "bare": a moment of a Timeline with nothing on open ground, though the sea may be full
+        plants=alive and (not names or len(names) > 1) and not p.get("bare"),
         life=p.get("life", "carbon"), gravity=gravity, air=air, dense=dense,
         temp=temp, airless=air < .001, bare=air < .02,          # bare: too thin to stop falling stones (Mars)
         tilt=min(tilt, 180 - tilt), lapse=p.get("lapse_rate") or 6. * gravity,

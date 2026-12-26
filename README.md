@@ -45,6 +45,10 @@ In the Timeline and the Species view, each living kind says whether it could be 
 
 **Natural resources** has two more layers, **Fertile soil** and **Land that could feed many people**. Click a place (or type its latitude and longitude) for the reasons and the domestic animals living there. **Worldbuilding** region facts show both. These are possibilities only: no peoples or cities are invented.
 
+## Peoples and settlements
+
+In **Worldbuilding**, press **Who lives here?**, tick the living kinds that are peoples, pick where they start and press **Run history**. A year slider with **Play** shows where people live, their settlements and their movements. Click a settlement, people or empty land to read why, or why not. You can rename, move, add, lock or remove things and change numbers; your changes are marked, survive another run, and **Undo** takes them back. All numbers come from a simple model. Peoples get neutral names that you can change.
+
 ## Run locally
 
 Requires Python 3 and the whole repository (`*.py`, `data/`, `static/`).

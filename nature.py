@@ -120,7 +120,7 @@ def earth_plants(c):
 def living(p):
     """What the living things of an adapted world without Earth's plants give: (key -> [(home, sentence, how sure)], the
     best fed home first, note). note says why when there is nothing. ({}, None) for every other world."""
-    if not p or p.get("life_rules") != "adapted" or earth_plants(causes(p)):
+    if not p or p.get("life_rules") != "adapted" or earth_plants(causes(dict(p, bare=False))):     # Earth's plants, now or later
         return {}, None
     creatures = p.get("creatures") or []
     if p.get("life") == "none" or not creatures or creatures[0]["name"] == "No life":
@@ -232,7 +232,7 @@ def allows(c, key, instead=None):
                      instead or "Earth's plants and fish have no substitute here; what does live here is in the planet's own list.")]
     if key in ("water", "irrigable"):
         return 1., []
-    if not c.plants:
+    if not (c.afloat if key == "fish" else c.plants):
         return 0., [("Nothing bigger than a single cell of carbon life lives here." if c.alive else "No carbon life lives here.")
                     + " " + (instead or "Earth's plants and animals have no substitute.")]
     if not c.oxygen:

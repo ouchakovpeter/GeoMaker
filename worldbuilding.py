@@ -316,14 +316,20 @@ class World:
     def _override(self, target, field, value, year):
         event = self.add("events", {"what": "edit", "year": year, "subjects": [target],
                                     "field": field, "value": value})
-        self.data["overrides"].setdefault(target, {})[field] = {"value": value, "event": event}
+        fields = self.data["overrides"].setdefault(target, {})
+        old = fields.get(field)
+        fields[field] = {"value": value, "event": event}
+        if old and old.get("event"):          # engine.py replays each edit from its own year
+            fields[field]["earlier"] = [*old.get("earlier", []), old["event"]]
 
     def revert(self, target, field):
         """Drop a user override, so the writer's own value shows again."""
         self.data["overrides"].get(target, {}).pop(field, None)
 
-    def lock(self, target, field="*"):
-        self.data["locks"].setdefault(target, {})[field] = True
+    def lock(self, target, field="*", year=None):
+        """year: for engine.py, the year the value is held from."""
+        _year(year, "year")
+        self.data["locks"].setdefault(target, {})[field] = True if year is None else {"from": year}
 
     def unlock(self, target, field="*"):
         self.data["locks"].get(target, {}).pop(field, None)

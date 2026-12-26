@@ -21,6 +21,7 @@ Keep drift.py, rivers.py, routes.py, minerals.py, nature.py, fossils.py, sand.py
 This is a simplified climate model for worldbuilding, not a scientific one.
 """
 
+import heapq
 import math
 import os
 import re
@@ -4499,6 +4500,249 @@ def wb_on_map(n, region):
                 and (n.lon_span > 340 or (np.abs(lon) <= n.lon_span / 2 + 1e-6).all()))
 
 
+def tamed(n, rows):
+    """The animals of `assessed` rows as homeland.py and peoples take them."""
+    return [{"name": r["name"] + (" (with difficulty)" if r["can"] == "hard" else ""), "can": r["can"],
+             "uses": [u["use"] for u in r["uses"]], "where": planet_to_map(n, r["cells"])}
+            for r in rows or () if r["can"] != "no"]
+
+
+# -- peoples and settlements on the Worldbuilding screen (engine.py, peoples.py) ------------------------------------
+FRAME_YEARS = 100          # years between the moments the page is given; it draws the ones in between
+MOST_PEOPLES = 6
+
+
+def whole(value, low, high, what):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"{what} must be a whole number from {low:,} to {high:,}.")
+    return value
+
+
+def chosen(picked):
+    """The setting "population.peoples" from what the page or a file says."""
+    import peoples
+    if not isinstance(picked, list) or not 1 <= len(picked) <= MOST_PEOPLES:
+        raise ValueError(f"Pick 1 to {MOST_PEOPLES} kinds as peoples.")
+    out = []
+    for p in picked:
+        kind, lat, lon = p["kind"], p.get("lat"), p.get("lon")
+        if not set(peoples.HUMAN) <= set(kind) or not kind["size"] > 0:
+            raise ValueError(BAD_REQUEST)
+        if (lat is None) != (lon is None) or lat is not None and not (abs(lat) <= 90 and abs(lon) <= 360):
+            raise ValueError("Pick a place on the map.")
+        out.append(peoples.start(kind, lat, lon, spread=p.get("spread")))
+    return out
+
+
+def why_not_settle(land, kind, start):
+    """{"cannot": None, or one true sentence for this kind, "group": the words kinds with the same trouble share,
+    "detail": the long form}. `start` is peoples.suggest's answer."""
+    import peoples
+    cap = peoples.capacity(land, kind)
+    # a band dies out below BAND. Room above it for movers and sickness, and on land for the worst drought (6 parts in 10)
+    least = peoples.fewest(cap) if not cap["reason"] else 0.       # the same number the simulation lets a band last on
+    fed = start.get("fed", 0.)      # one cell's food, or where that is too little the whole range a band roams
+    if start["cell"] is not None and fed >= least:
+        return {"cannot": None}
+    p = land["planet"] or {}
+    reason = cap["reason"] or start["because"]
+    if not kind.get("native"):
+        air = p.get("atmosphere", "oxygen") != "oxygen"
+        food = bool(land["food_note"].get("feeds") or p.get("bare") or p.get("liquid", "water") != "water"
+                    or p.get("life") in ("none", "silicon"))
+        if air or food:
+            what = "breathe or eat" if air and food else "breathe" if air else "eat"
+            said = f"Humans cannot {what} here."
+            return {"cannot": said, "group": said, "detail": reason}
+    if cap["reason"]:
+        return {"cannot": reason, "group": reason.split(". ")[0].rstrip(".") + "."}
+    T = np.asarray(land["temperature"], float)[cap["home"]]
+    if kind.get("temp") and cap["where"] != "water" and not (cap["temp"] * cap["home"]).any():
+        lo, hi = kind["temp"]
+        side = "hot" if T.min() > hi else "cold"
+        return {"cannot": f"It stands {lo:.0f} to {hi:.0f} °C, and the ground where it would live is {T.min():.0f} to "
+                          f"{T.max():.0f} °C. A {'cooler' if side == 'hot' else 'warmer'} time or world would change that.",
+                "group": f"the ground is too {side} for them."}
+    where = (f"Even roaming about {start['roam_km']:,} km it finds food for" if "roam_km" in start
+             else "The best place where it lives feeds")
+    return {"cannot": f"{where} {fed:,.0f} of its kind from the wild, and a band needs "
+                      f"{least:,.0f} to last through bad years. Richer life there would change that.",
+            "group": "too little grows where they would live."}
+
+
+def history_edit(world, q):
+    """One change of the user's to the simulated history: a name, a settlement, or the people of one cell."""
+    state, key, value = q.get("state"), q.get("key"), q.get("value")
+    year = q.get("year")
+    if year is not None:
+        whole(year, 0, 100000, "The year")
+    if state not in ("names", "settlements", "people") or not isinstance(key, str) or not 0 < len(key) <= 80:
+        raise ValueError(BAD_REQUEST)
+    if world.locked(key, state):
+        raise ValueError("This is locked. Unlock it first.")
+    count = lambda v: type(v) in (int, float) and 0 <= v <= 1e9
+    if state == "names":
+        if not isinstance(value, str) or not value.strip() or len(value) > 60:
+            raise ValueError("A name is 1 to 60 letters.")
+        value = value.strip()
+    elif state == "settlements" and value is not None:
+        if (type(value.get("cell")) is not int or not 0 <= value["cell"] < 10**6 or type(value.get("kind")) is not int
+                or not 0 <= value["kind"] < MOST_PEOPLES or "people" in value and not count(value["people"])):
+            raise ValueError(BAD_REQUEST)
+        value = {k: value[k] for k in ("cell", "kind", "people") if k in value}
+    elif state == "people" and not (key.isdigit() and isinstance(value, list) and 0 < len(value) <= MOST_PEOPLES
+                                    and all(map(count, value))):
+        raise ValueError("A number of people is from 0 to a billion.")
+    world.set_state(state, key, value, year=year)
+    name = q.get("name")        # a settlement the user puts or moves keeps the name it had, in the same Undo
+    if state == "settlements" and value is not None and isinstance(name, str) and name.strip() and not world.locked(key, "names"):
+        world.set_state("names", key, name.strip()[:60])
+
+
+def history_key(q, data):
+    """Changes when something does that the history comes from."""
+    settings = {k: v for k, v in data["settings"].items() if k != "peoples.off"}
+    parts = [q.get("scene"), q.get("faults"), q.get("animals"), settings, data["overrides"], data["locks"]]
+    return hashlib.sha1(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+WAY_CELLS = 10             # the longest stretch of a way the page is shown
+
+
+def ways(eng, year):
+    """[[kind, [cells, oldest first]]]: how the farthest of the ground first lived in by `year` was reached, cell by
+    cell over land, water and crossings. Each cell keeps the neighbour its people first came from."""
+    import peoples
+    done = getattr(eng, "ways", None)
+    if done is None:
+        done = eng.ways = {"year": 0, "out": {0: []}, "lived": None, "from": {}, "links": {}}
+    if done["lived"] is None:
+        done["lived"] = [np.asarray(p).ravel() > 0 for p in eng.at(0)["people"]]
+    kinds = [x["kind"] for x in eng.world.data["settings"]["population.peoples"]]
+    while done["year"] < year:
+        y = done["year"] + FRAME_YEARS
+        env = eng.at(y)
+        out = []
+        for i, people in enumerate(env["people"]):
+            now, before = np.asarray(people).ravel() > 0, done["lived"][i]
+            new = now & ~before
+            done["lived"][i] = before | now
+            if not new.any():
+                continue
+            links = env["links"][peoples.medium(kinds[i])]
+            src, dst, days = links["src"], links["dst"], links["days"]
+            if i not in done["links"]:
+                near = done["links"][i] = {}
+                for a, b, d in zip(src.tolist(), dst.tolist(), days.tolist()):
+                    near.setdefault(a, []).append((b, d))
+            near, came = done["links"][i], done["from"].setdefault(i, {})        # cell: (from, days since the start)
+            edge = before[src] & new[dst]
+            queue = [(came.get(a, (0, 0.))[1] + d, b, a) for a, b, d in zip(src[edge].tolist(), dst[edge].tolist(), days[edge].tolist())]
+            heapq.heapify(queue)
+            reached = []
+            while queue:
+                far, at, was = heapq.heappop(queue)
+                if at in came or not new[at]:
+                    continue
+                came[at] = was, far
+                reached.append((far, at))
+                for b, d in near.get(at, ()):
+                    if new[b] and b not in came:
+                        heapq.heappush(queue, (far + d, b, at))
+            w, picked = env["grid"]["w"], []
+            for _, c in sorted(reached, reverse=True):              # the farthest first, each well apart from the others
+                if len(picked) < 4 and all(max(abs(c // w - p // w), min(abs(c % w - p % w), w - abs(c % w - p % w))) >= 8 for p in picked):
+                    picked.append(c)
+                    way = [c]
+                    while way[-1] in came and len(way) < WAY_CELLS and came[way[-1]][0] not in way:
+                        way.append(came[way[-1]][0])
+                    if len(way) > 2:
+                        out.append([i, way[::-1]])
+        done["out"][y], done["year"] = out, y
+    return done["out"].get(year, [])
+
+
+def frame(env, year, data):
+    """One moment for the page. Head counts are sent as 2000 * log2(1 + n)."""
+    people, farming, grid = env["people"], env["farming"], env["grid"]
+    names, towns, spots = env["names"], [], {}
+    for sid, t in env["settlements"].items():
+        c, i = t.get("cell"), t.get("kind", 0)
+        if type(c) is not int or not 0 <= c < grid["w"] * grid["h"] or i >= len(people):
+            continue
+        yours = bool(data["overrides"].get(sid) or data["locks"].get(sid))
+        n = t.get("people")
+        if n is None:       # put or moved by the user: a settled share of the cell's people, as peoples.py takes it
+            n = float(people[i].flat[c]) * (.05 if farming[i].flat[c] == 2 else .02)
+        if n or yours:
+            towns.append([sid, names.get(sid) or t.get("name") or "Settlement (yours)", c, i, round(n), yours])
+            if t.get("at") == c and "lat" in t:         # where in its cell it stands
+                spots[sid] = [t["lat"], t["lon"]]
+    code = np.clip(np.round(np.log2(1 + people) * 2000), 0, 65535).astype("<u2")
+    groups = [[gid, names.get(gid) or g["name"], g["kind"], round(g["total"])] for gid, g in env["groups"].items()]
+    return {"year": year, "people": b64(code.tobytes()), "towns": towns, "spots": spots, "groups": groups}
+
+
+def why_lives(t):
+    """One plain sentence: why a settlement is where it is."""
+    held = t.get("holds")
+    if not held:
+        return "It is here because you put it here."
+    value = lambda start: next((c["value"] for c in held if c["factor"].startswith(start)), 0)
+    food = ("food carried in from the country around keeps it going" if value("food carried in") > value("spare food")
+            else "the land around it grows enough to keep it going")
+    left = "People settled here" if not t.get("people") else "It is here"
+    return f"{left} because it is {held[0]['factor']}, and {food}."
+
+
+def why_changed(t):
+    """[{"year", "what", "why": one plain sentence}]: the rises and falls of a settlement."""
+    import peoples
+    out, last = [], {}
+    for change in t.get("changes", []):
+        because = change["because"]
+        now = {c["factor"].split(",")[0].split(" feeds")[0]: c["value"] for c in because}
+        if change["what"].endswith("founded"):
+            why = "Enough people with food and a reason to stay gathered here."
+        elif change["what"].endswith(("shrank", "was left")):
+            why = peoples._say(because[0]) if because[0]["role"] == "held back" else "Fewer could be fed here."
+            why = why.split(": ")[0].rstrip(".") + "."
+        else:
+            rose = {"More food was carried in from farther off.": "food carried in from farther off",
+                    "Its own land fed more.": "spare food around it",
+                    "More people lived in its cell to work the land.": "people in this cell"}
+            why = max(rose, key=lambda s: now.get(rose[s], 0) - last.get(rose[s], 0))
+        out.append({"year": change["year"], "what": change["what"], "why": why})
+        last = now
+    return out
+
+
+def life_then(h, t, now, barren):
+    """The "life", "creatures" and "habitats" of the planet at time t, as that moment's history.state `now` has them.
+    Bare open ground is not the same as no life: see "bare" in App._moment."""
+    p = h.planet
+    if "creatures" not in p:
+        return {}
+    if not (now["microbes"] or now["species"]):
+        why = ("Life never starts on this world." if h.t_life is None else
+               f"Life has not started yet: it begins at about {h.t_life:.2g} billion years." if t < h.t_life else
+               f"Life here had ended by this time, at about {h.t_life_end:.2g} billion years.")
+        return {"life": "none", "habitats": [], "creatures": [{"name": "No life", "needs": "", "because": why}]}
+    made = [c for c in p["creatures"] if c["name"] != "No life"] or [{"name": "Microbes", "needs": "", "because": ""}]
+    if not now["species"]:
+        made = made[:1]
+    else:
+        if not any(s["movement"] == "fly" for s in now["species"]):
+            made = [c for c in made if c["name"] not in ("Fliers", "Drifting gas-bag floaters")]
+        if len(made) == 1:
+            made = made + [{"name": "Larger creatures", "needs": "the microbes", "because": ""}]
+    out = {"creatures": made}
+    homes = p.get("habitats")
+    if barren and homes and any(x["lived"] and x["shelter"] != "open" for x in homes):     # nothing is on the open ground
+        out["habitats"] = [dict(x, lived=x["lived"] and x["shelter"] != "open") for x in homes]
+    return out
+
+
 # -- "What changes if...": one planet setting moved, both worlds worked out side by side, nothing kept -------------------
 WHATIF = {"radius": "Size", "density": "Density", "pressure": "Air pressure", "rotation_hours": "Day length",
           "tilt": "Axial tilt", "star_mass": "Star mass", "distance": "Distance from the star",
@@ -4807,6 +5051,7 @@ class App:
         self.worlds = {}               # whole worlds already built, keyed by map and settings
         self.gen = self.planet = None  # the settings and planet of a generated world
         self.sides = {}                # worlds worked out for "What changes if..."
+        self.lived = None              # (key, engine) of the Worldbuilding history last asked for
 
     def project(self, q):
         return check_project(q.get("project"))
@@ -4822,6 +5067,8 @@ class App:
         if op == "export":
             made = world.records("regions")
             return {"text": regions.to_csv(made) if q.get("as") == "csv" else json.dumps(regions.to_geojson(made))}
+        if op in ("kinds", "run", "spot", "cells"):
+            return {"kinds": self.wb_kinds, "run": self.wb_run, "spot": self.wb_spot, "cells": self.wb_cells}[op](world, q)
         if op in ("update", "remove") and world.locked(rid):
             raise ValueError("This is locked. Unlock it first.")
         out = {}
@@ -4852,10 +5099,174 @@ class App:
                     record.update(regions.normalize_region(record))
                     if not record["outlines"]:
                         raise ValueError(f"The region “{record['name']}” has no shape.")
+        elif op == "choose":
+            world.set_setting("population.peoples", chosen(q.get("peoples")))
+            world.set_setting("history.seed", whole(q.get("seed", 0), 0, 10**6, "The run number"))
+            world.set_setting("history.end", whole(q.get("end", 5000), FRAME_YEARS, 20000, "The number of years"))
+        elif op == "show":
+            world.set_setting("peoples.off", not q.get("on"))
+        elif op == "edit":
+            history_edit(world, q)
+        elif op in ("hold", "release"):
+            if q.get("state") not in ("settlements", "people") or not isinstance(q.get("key"), str):
+                raise ValueError(BAD_REQUEST)
+            if op == "hold":
+                world.lock(q["key"], q["state"], whole(q.get("year"), 0, 100000, "The year"))
+            else:
+                world.unlock(q["key"], q["state"])
         elif op != "new":
             raise ValueError(BAD_REQUEST)
         regions.validate_regions(world.records("regions"))
         return {**out, "world": world.data}
+
+    def land_for(self, q):
+        """What engine.Environment reads from the finished world q["scene"], worked out once. q["animals"] as in homes_of."""
+        from engine import Environment
+        scene = self.scenes.get(q.get("scene"))
+        if scene is None:
+            raise ValueError("This result is no longer in memory. Build the world again.")
+        faults, src = self.told_faults(q), q.get("animals")
+        def run():
+            rows = self.assessed(src)["species"] if isinstance(src, dict) else None
+            self.step = "Reading the land, water and animals"
+            made = {}
+            Environment((*scene, Tectonics(scene[0]), faults), tamed(scene[0], rows)).start(made, None)
+            return made
+        key = hashlib.sha1(json.dumps([faults, src], sort_keys=True).encode()).hexdigest()
+        return self.recall(self.memo, ("land", q["scene"], key), run, 2)
+
+    def wb_kinds(self, world, q):
+        """Every kind that could be a people, why it could or could not, and where it could start."""
+        import peoples
+        land, src = self.land_for(q), q.get("animals")
+        offers = [{"kind": dict(peoples.HUMAN), "for": ["It is us: the one kind known to form peoples."], "against": []}]
+        if isinstance(src, dict):
+            offers += peoples.offer(*self.line_at(src))
+        out = []
+        for o in offers:
+            start = peoples.suggest(land, o["kind"])
+            row = {"kind": o["kind"], "for": o["for"], "against": o["against"], "start": start,
+                   **why_not_settle(land, o["kind"], start)}
+            out.append(row)
+        out.sort(key=lambda r: r["cannot"] is not None)                    # stable: those that can come first
+        later = self.settling_times(src) if isinstance(src, dict) and all(r["cannot"] for r in out) else []
+        return {"kinds": out, "more": not isinstance(src, dict), "later": later}
+
+    def settling_times(self, src):
+        """For a moment where no kind can settle: the nearest times of its Timeline at which larger kinds live."""
+        h = self.lines[src["id"]]["h"]
+        now = src.get("t", h.age)
+        if h.t_complex is None:
+            return []
+        times = [t for t in (h.age, h.t_complex + .3, h.t_land and h.t_land + .3) if t
+                 and h.t_complex < t < min(h.t_complex_end, h.end) and abs(t - now) > .05]
+        return [{"t": round(t, 4), "label": f"Go to {t:.2f} billion years, when larger kinds live"}
+                for t in sorted(times, key=lambda t: abs(t - now))[:1]]
+
+    def history_of(self, world, q):
+        """The engine for this world's choices and edits, kept while they stay the same."""
+        import peoples
+        from engine import Engine, Environment
+        from worldbuilding import World as Saved
+        data = json.loads(json.dumps(world.data))
+        data["sections"].pop("history", None)
+        settings = data["settings"]
+        picked = chosen(settings.get("population.peoples"))
+        key = history_key(q, data)
+        if self.lived and self.lived[0] == key:
+            return self.lived[1]
+        land = self.land_for(q)
+        for fields in data["overrides"].values():        # numbers given while other peoples were chosen
+            if "people" in fields:
+                value = fields["people"]["value"]
+                fields["people"]["value"] = (value + [0] * len(picked))[:len(picked)]
+        events = data["sections"].get("events", {}).get("records", [])
+        for e in events:
+            if e.get("what") == "edit" and e.get("field") == "people":
+                e["value"] = (e["value"] + [0] * len(picked))[:len(picked)]
+
+        class Land(Environment):
+            def start(self, state, rng):
+                for name, value in land.items():
+                    state[name] = value
+
+        self.step = "Working out who is in reach of whom"
+        eng = Engine(Saved(data), [Land(None), peoples.Transport(), peoples.Population(), peoples.Settlements()],
+                     seed=whole(settings.get("history.seed", 0), 0, 10**6, "The run number"), start=0,
+                     end=whole(settings.get("history.end", 5000), FRAME_YEARS, 20000, "The number of years"))
+        self.lived = key, eng
+        return eng
+
+    def wb_run(self, world, q):
+        """The moments from year q["from"] to q["to"]. The page asks for a few centuries at a time, so it can say
+        how far the work is, stay usable and stop."""
+        import peoples
+        eng = self.history_of(world, q)
+        first = whole(q.get("from"), 0, eng.end, "The year")
+        to = min(whole(q.get("to"), 0, 100000, "The year"), eng.end)
+        self.step = f"Working out the years up to {to:,}"
+        frames = [dict(frame(eng.at(y), y, world.data), ways=ways(eng, y))
+                  for y in range(first - first % FRAME_YEARS, to + 1, FRAME_YEARS)]
+        g = eng.fixed["grid"]
+        now = eng.at(to)
+        notes = {row["id"]: row["note"] for row in peoples.summary(now)["groups"]}
+        area = [float(x * y) for x, y in zip(g["km_x"], np.broadcast_to(g["km_y"], len(g["km_x"])))]
+        return {"frames": frames, "to": to, "end": eng.end, "step": FRAME_YEARS, "notes": notes,
+                "grid": {"w": g["w"], "h": g["h"], "lat": list(g["lat"]), "km2": area},
+                "media": [peoples.medium(x["kind"]) for x in world.data["settings"]["population.peoples"]]}
+
+    def wb_spot(self, world, q):
+        """Why here, what changed and why, or why not: one cell (and a settlement) at q["year"]."""
+        import peoples
+        eng = self.history_of(world, q)
+        year = whole(q.get("year"), 0, eng.end, "The year")
+        env = eng.at(year)
+        g, names, sid = env["grid"], env["names"], q.get("id")
+        town = env["settlements"].get(sid) if isinstance(sid, str) else None
+        cell = town["cell"] if town else q.get("cell")
+        cell = whole(cell, 0, g["w"] * g["h"] - 1, "The place")
+        told = lambda e: {"year": e["year"], "what": e["what"], "lines": [peoples._say(c) for c in e["because"]]}
+        groups = {(v["kind"], v["n"]): (k, v) for k, v in env["groups"].items()}
+        here = []
+        for i, people in enumerate(env["people"]):
+            n = float(people.flat[cell])
+            gid, group = groups.get((i, int(env["band"][i].flat[cell])), (None, None))
+            gid, group = (gid, group) if gid else next(((k, v) for k, v in env["groups"].items() if v["kind"] == i))
+            here.append({"kind": i, "id": gid, "name": names.get(gid) or group["name"], "species": group["species"],
+                         "n": round(n), "how": peoples.DOING[int(env["farming"][i].flat[cell])],
+                         "start": group["start"], "why": peoples.why_not(eng, year, i, cell)})
+            unit = peoples.FOUND * peoples.scale(group["body"])
+            if n and not any(t.get("cell") == cell and t.get("kind") == i for t in env["settlements"].values()):
+                here[-1]["why"].append(f"No settlement: a settled place needs about {unit:,.0f} in one cell who farm, "
+                                       "fish richly or crowd there, or a larger settlement is next door.")
+        gone = {k for k, v in world.data["overrides"].items() if v.get("settlements", {}).get("value", 0) is None}
+        events = [told(e) for e in eng.events if str(cell) in e["places"] and e["year"] <= year
+                  and not gone.intersection(e["subjects"])]
+        j, i = divmod(cell, g["w"])
+        out = {"cell": cell, "lat": g["lat"][j], "lon": g["lon"][i], "year": year, "peoples": here, "events": events[-6:]}
+        if town:
+            out["town"] = {"why": peoples.why_here(town), "shrank": peoples.why_shrank(town),
+                           "lead": why_lives(town), "changes": why_changed(town),
+                           "founded": town.get("founded"), "type": town.get("type", "settlement")}
+        return out
+
+    def wb_cells(self, world, q):
+        """The cells of the history's grid that a region covers."""
+        import regions
+        g = self.land_for(q)["grid"]
+        region = regions.normalize_region(world.get(q.get("id")))
+        globe = regions.region_cells(region, (360, 720))
+        row = np.clip(((90 - np.asarray(g["lat"])) * 2).astype(int), 0, 359)
+        col = ((np.asarray(g["lon"]) + 180) * 2).astype(int) % 720
+        found = set(np.flatnonzero(globe[row[:, None], col[None, :]]).tolist())
+        points = lambda c: [c] if isinstance(c[0], (int, float)) else [p for part in c for p in points(part)]
+        if not found:       # a point, a line or an area smaller than a cell: the cells its corners are in
+            for o in region["outlines"]:
+                for lon, lat in points(o["geometry"]["coordinates"]):
+                    j = int(np.abs(np.asarray(g["lat"]) - lat).argmin())
+                    i = int(np.abs((np.asarray(g["lon"]) - lon + 180) % 360 - 180).argmin())
+                    found.add(j * g["w"] + i)
+        return {"cells": sorted(found)}
 
     def wb_facts(self, region, events, q):
         """Each fact as regions.py gives it: {value, unit, kind, because}."""
@@ -5893,9 +6304,7 @@ class App:
         faults, src = self.told_faults(q), q.get("animals")
         rows = self.assessed(src)["species"] if isinstance(src, dict) else None
         def run():
-            animals = [{"name": r["name"] + (" (with difficulty)" if r["can"] == "hard" else ""), "can": r["can"],
-                        "uses": [u["use"] for u in r["uses"]], "where": planet_to_map(scene[0], r["cells"])}
-                       for r in rows or () if r["can"] != "no"]
+            animals = tamed(scene[0], rows)
             self.step = "Working out where the land could feed people"
             return homeland(*scene, Tectonics(scene[0]), faults, animals), animals
         key = hashlib.sha1(json.dumps([faults, src], sort_keys=True).encode()).hexdigest()
@@ -6025,9 +6434,10 @@ class App:
         scorched = heat > (planet_life_range(h.planet) or (0, 150))[1]      # too hot for anything that lives
         molten = molten_share(heat)
         barren = scorched or h.t_land is None or not h.t_land <= t < h.t_complex_end
-        planet = dict(h.planet, rock_heat=heat)
-        if barren:                             # no plants from space: bare rock
-            planet.update(colours=dict(planet["colours"], vegetation=planet["colours"]["land"]), life="none",
+        now = h.state(t)
+        planet = dict(h.planet, rock_heat=heat, **life_then(h, t, now, barren))
+        if barren:                             # no plants from space: bare rock; life may still be out of sight
+            planet.update(colours=dict(planet["colours"], vegetation=planet["colours"]["land"]), surface_life=False, bare=True,
                           liquid_present=level is not None, frost=level is not None and heat < 100)      # no snow or ice on hot ground
         self.step = "Drawing the maps"
         imgs, h16, top = draw_maps(n, sim, natural_look(n, np.where(n.land, sim["K"], -1)), elev)
@@ -6039,7 +6449,6 @@ class App:
         water, flows = waters(n, dict(sim, P=sim["P"] * 0) if level is None or scorched or molten else sim, elev, False)
         scene = self.remember(n, sim, elev, flows)
         n.planet, n.then = planet, True
-        now = h.state(t)
         out = {"t": t, "w": n.W, "h": n.H, "gw": n.w, "gh": n.h, "land": b64(n.land_hi.astype(np.uint8).tobytes()),
                "lat": [round(float(v), 2) for v in n.row_lat((np.arange(n.H) + .5) / n.H)],
                "km": round(float(n.dx.max() * n.w)), "lonspan": 360, "grid": self.grid(sim), "bare": self.grid(flat),

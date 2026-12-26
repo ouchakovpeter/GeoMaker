@@ -89,6 +89,8 @@ def empty_reason(world, land):
             return "Life here is not carbon-based, so it is no food for people."
         if alive == ["Microbes"]:
             return "Only microbes live on this world so far: there are no plants or animals to farm, herd or fish."
+        if p.get("bare"):
+            return "Nothing grows on the open ground yet, so there is nothing to farm or herd."
     if not land.any():
         return "There is no land to live on."
     return None
