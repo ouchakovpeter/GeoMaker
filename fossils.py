@@ -29,7 +29,7 @@ from types import SimpleNamespace
 import numpy as np
 from PIL import Image
 
-from minerals import bell, either, old_crust, ramp
+from minerals import bell, causes, either, fuel_instead, old_crust, ramp
 from rivers import evaporation_limit, resize
 from routes import spread
 
@@ -258,17 +258,20 @@ def fossil_fuels(g, world, env, past, seed=0, been=None):
     trap = .3 + .7 * either(.9 * front, .8 * rift, .7 * opened, .8 * salt, .5 * pit)
     basin = either(pit, front, rift, .6 * opened)
 
+    c = causes(getattr(world, "planet", None))
+    plants, plankton = c.plants and c.oxygen and c.water, c.alive and c.water
+
     # -- one layer after another
     parts = {k: [] for k in ("coal", "oil", "gas", "shale")}
     for s in been.steps:
         p, at, t = s.p, s.at, s.t
         # Swamps stand just above the sea of that time, or in a basin that keeps sinking.
         plain = (1 - s.flooded) * low * cover * either(bell(been.up - p["sea"], 45, 60), .75 * basin) * g.land
-        swamp = s.sure * plain * ramp(p["wet"][at], .72, 1.1) * ramp(p["hot"][at], 10, 16)
+        swamp = s.sure * plain * ramp(p["wet"][at], .72, 1.1) * ramp(p["hot"][at], 10, 16) * plants
         # Cold seas have plankton too, only frozen ones have little. What sinks is kept best where the water below lacks oxygen.
         life = ramp(p["mean"][at], -8, 0) * (.55 + .45 * ramp(p["mean"][at], 4, 18)) * (.75 + .35 * ramp(p["warmer"], 4, 12))
         life = np.clip(life * either(.25, .75 * p["rising"][at], .6 * p["shut"][at], .25 * ramp(p["wet"][at], .8, 1.3)), 0, 1)
-        mud = s.sure * s.flooded * np.where(g.land, cover * low, 1) * life
+        mud = s.sure * s.flooded * np.where(g.land, cover * low, 1) * life * plankton
         depth = 7 * (1 - np.exp(-rate * t / 7))
         cooked = 15 + warm * depth
         parts["coal"].append(swamp * ramp(depth, .15, .5) * ramp(t, 0, 30))
@@ -303,4 +306,16 @@ def fossil_fuels(g, world, env, past, seed=0, been=None):
     pick = lambda a: np.take_along_axis(np.stack(a), best[None], 0)[0]
     out["tar"] = {"amount": np.clip(leak ** 1.5 * thin * broken * cover * g.land * (.1 + ramp(field(420, 29), .42, .6)), 0, 1), "ease": np.where(g.land, .7, .1),
                   "age": np.array([s.t for s in been.steps])[best], "lat": pick([s.lat for s in been.steps]), "k": pick([s.p["k"][s.at] for s in been.steps])}
+    for key, f in out.items():
+        if key == "coal" and not plants:
+            f["because"] = ["Coal is buried land plants, which need carbon life, water and oxygen. " + fuel_instead(c)]
+        elif key != "coal" and not plankton:
+            f["because"] = [(f"It forms from plankton in seas of water, and {c.dry}. " if not c.water else
+                             "It forms from carbon life, and none lives here. ") + fuel_instead(c)]
+    if c.flows == "methane":                                # fuel without life: Cassini at Titan (Lorenz and others 2008)
+        lakes = np.clip(np.maximum(~g.land, g.lake), 0, 1)
+        out["gas"].update(amount=lakes, ease=np.full((h, w), .9), now=True,
+                          because=["The seas and lakes are liquid methane, which is natural gas itself, made with no life."])
+        out["tar"].update(amount=.6 * g.land * (1 - np.clip(g.lake, 0, 1)), ease=np.ones((h, w)), now=True,
+                          because=["Sunlight breaks methane in the air into tar that falls and gathers on the ground, with no life."])
     return out

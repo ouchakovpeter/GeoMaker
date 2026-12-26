@@ -663,7 +663,7 @@ def _closing(owner, below, V, omega):
     return out
 
 
-def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0, gravity=1.):
+def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0, gravity=1., wear=1.):
     """Move the plates and return frames, starting with t = 0 (keys: see the module docstring).
 
     `plate_id` holds Plate.id values. Plate masks must have the elevation grid's shape
@@ -751,7 +751,7 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0, grav
         angle += speed * drag * dt
         age += dt
         if k:                                              # erosion
-            crust = np.where(crust > 1000, 1000 + (crust - 1000) * np.exp(-dt / EROSION), crust)
+            crust = np.where(crust > 1000, 1000 + (crust - 1000) * np.exp(-dt * wear / EROSION), crust)
         list(POOL.map(turn, range(n)))
         covered = here.any(0)
         if not covered.any():
@@ -859,6 +859,216 @@ def simulate(world_or_elevation_grid, plates=None, myr=200, step=5, seed=0, grav
                        "speed_cm_yr": {int(ids[i]): float(cm_yr[i] * drag[i]) for i in range(n)},
                        "angle": {int(ids[i]): float(angle[i]) for i in range(n)}})
     return frames
+
+
+# -- continents followed as the same pieces of crust (history.py, static/movie.js) ------------------------------
+# simulate() above reworks the crust at every step, which is right for a look 200 Myr ahead and wrong for a history:
+# after a few hundred steps nobody can tell today's continents any more. Here the crust is never reworked. Each plate
+# carries today's continent as it is; it moves, stops where it collides, and nothing else touches its coast.
+PLATES_ONLY = 50          # Myr either side of today in which the plates move exactly as they do today
+GATHERED = 200            # Myr from today to the supercontinent
+RIFTS = 280               # it rifts apart here: the mantle heats up under so much continent (Gurnis 1988)
+CYCLE = 450               # and gathers again; Earth's have come and gone about this often (Nance et al. 2014)
+FASTEST = .7              # degrees a Myr, a fast continent (India managed more for a while)
+
+
+def quat(rotation):
+    """The quaternion (w, x, y, z) of a turn given as axis times angle in radians."""
+    angle = float(np.linalg.norm(rotation))
+    if angle < 1e-12:
+        return np.array([1., 0, 0, 0])
+    return np.append(np.cos(angle / 2), np.sin(angle / 2) * np.asarray(rotation) / angle)
+
+
+def times_quat(a, b):
+    """Turn b, then turn a."""
+    return np.append(a[0] * b[0] - a[1:] @ b[1:], a[0] * b[1:] + b[0] * a[1:] + np.cross(a[1:], b[1:]))
+
+
+def matrix(q):
+    """The 3 x 3 matrix that turns a vector as the quaternion does."""
+    w, x, y, z = q / np.linalg.norm(q)
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def _ease(v):
+    v = min(max(v, 0.), 1.)
+    return v * v * (3 - 2 * v)
+
+
+class Crust:
+    """Today's plates with the continents they carry, moved rigidly to any time."""
+
+    def __init__(self, today, plates):
+        H, W = self.shape = today.shape
+        self.today, self.plates = today, plates
+        self.V = _vectors(H, W)
+        self.area = np.repeat(np.cos(np.radians(90 - (np.arange(H) + .5) * 180 / H)), W)
+        land = today.ravel() > 0
+        self.mask = [p.mask.ravel() != 0 for p in plates]
+        self.land = [m & land for m in self.mask]
+        self.poles = np.array([_unit(p.pole_lat, p.pole_lon) for p in plates])
+        self.omega = np.radians([p.speed for p in plates])[:, None] * self.poles
+        size = np.array([self.area[m].sum() for m in self.land])
+        self.size = size
+        self.big = np.flatnonzero(size > .01 * max(size.sum(), 1e-9))      # islands run aground without stopping anyone
+        rank = np.argsort(np.argsort(size, kind="stable"))
+        if all(p.lift is not None for p in plates):
+            rank = np.array([p.lift for p in plates])
+        self.rank = np.where([p.name == "India" for p in plates], len(plates), rank)
+        owner = np.full(H * W, -1)
+        for i, m in enumerate(self.mask):
+            owner[m] = i
+        self.age0 = _initial_age(self.V, _fill(owner.reshape(H, W)), today <= 0, self.omega)
+        # Where to look for each plate: the middle of all of it, and how far from there it reaches.
+        self.middle, self.reach = [], []
+        for m in self.mask:
+            c = (self.V[m] * self.area[m, None]).sum(0)
+            c = c / max(np.linalg.norm(c), 1e-12)
+            self.middle.append(c)
+            self.reach.append(float(np.arccos(np.clip(self.V[m] @ c, -1, 1)).max()) if m.any() else 0.)
+
+    def move(self, span, sign, rng):
+        """Follow the plates `span` Myr into the past (sign -1) or future (+1).
+
+        Returns the times (Myr from today), each plate's turn from today at them as a quaternion (times, plates, 4)
+        and the degrees it has turned about its own pole."""
+        H, W = self.shape
+        n = len(self.plates)
+        q = np.tile([1., 0, 0, 0], (n, 1))
+        points = [self.V[m] for m in self.land]
+        weight = [self.area[m] for m in self.land]
+        here = [_cells_at(v, H, W) for v in points]
+        count = np.zeros(H * W, np.int16)                  # how many big continents lie on each cell
+        for i in self.big:
+            count[np.unique(here[i])] += 1
+        limit = {}
+        for i in self.big:                                 # a collision shortens a continent by this much, no more
+            limit[i] = weight[i][count[here[i]] > 1].sum() + .07 * self.size[i]
+        middle = lambda i: (lambda c: c / max(np.linalg.norm(c), 1e-12))(matrix(q[i]) @ (points[i] * weight[i][:, None]).sum(0))
+
+        def step(i, turn):
+            """Turn plate i by `turn` unless its continent would be driven further into another than rock can give."""
+            if i not in limit:
+                q[i] = times_quat(quat(turn), q[i])
+                return True
+            count[np.unique(here[i])] -= 1
+            pressed = weight[i][count[here[i]] > 0].sum()
+            done = False
+            for part in (1., .5, .25):
+                new = times_quat(quat(turn * part), q[i])
+                cells = _cells_at(points[i] @ matrix(new).T, H, W)
+                if weight[i][count[cells] > 0].sum() <= max(limit[i], pressed):
+                    q[i], here[i], done = new, cells, True
+                    break
+            count[np.unique(here[i])] += 1
+            return done
+
+        tau, at, out, twist = 0., [0.], [q.copy()], [np.zeros(n)]
+        turned_ = np.zeros(n)
+        meet = None
+        while tau < span - 1e-6:
+            dt = min(12.5 if tau < 600 else 25., span - tau)
+            tau += dt
+            since = tau - PLATES_ONLY                      # time spent in the cycle of supercontinents
+            k, u = divmod(max(since, 0.), CYCLE)
+            gather, rift = GATHERED - PLATES_ONLY, RIFTS - PLATES_ONLY
+            if since > 0 and (meet is None or meet[0] != k):
+                if meet is None:                           # the first one forms in the middle of today's land
+                    c = sum(middle(i) * self.size[i] for i in range(n))
+                    if np.linalg.norm(c) < .05 * self.size.sum():
+                        c = middle(int(self.size.argmax()))
+                else:                                      # the next on the far side of the world, more or less
+                    c = -meet[1] + rng.normal(0, .5, 3)
+                meet = (k, c / max(np.linalg.norm(c), 1e-12))
+            order = range(n) if meet is None else sorted(range(n), key=lambda i: -(middle(i) @ meet[1]))
+            for i in order:
+                usual = sign * self.omega[i] * dt
+                if since <= 0 or not self.size[i]:
+                    turn = usual
+                else:
+                    c = middle(i)
+                    away = np.cross(meet[1], c)
+                    if np.linalg.norm(away) < 1e-6:
+                        away = np.cross(c, rng.normal(0, 1, 3))
+                    away /= np.linalg.norm(away)
+                    if u < gather:                         # the oceans between close, slab by slab
+                        far = float(np.arccos(np.clip(c @ meet[1], -1, 1)))
+                        pull = -away * min(far * dt / max(gather - u, dt), np.radians(FASTEST) * dt)
+                        before = usual if k == 0 else 0 * usual
+                        w = _ease(u / 50)
+                        turn = before * (1 - w) + pull * w
+                    elif u < rift:
+                        turn = 0 * usual
+                    else:                                  # apart again, each at its own plate's pace
+                        rate = np.clip(np.linalg.norm(self.omega[i]), np.radians(.25), np.radians(.45))
+                        turn = away * rate * dt * _ease((u - rift) / 50)
+                if not np.any(turn):
+                    continue
+                if not step(i, turn) and since > 0 and u < gather:
+                    # something is in the way: slide round it
+                    axis = middle(i)
+                    for way in (1.1, -1.1):
+                        if step(i, matrix(quat(axis * way)) @ turn * .7):
+                            turn = matrix(quat(axis * way)) @ turn * .7
+                            break
+                    else:
+                        turn = 0 * turn
+                turned_[i] += np.degrees(turn @ self.poles[i])
+            at.append(tau)
+            out.append(q.copy())
+            twist.append(turned_.copy())
+        return np.array(at), np.array(out), np.array(twist)
+
+    def draw(self, turns, ago):
+        """The ground (m) and the plate over every cell when each plate is turned by `turns` (quaternions),
+        `ago` Myr after today (negative: before it)."""
+        H, W = self.shape
+        V, today = self.V, self.today.ravel()
+        high, crowd = np.full(H * W, -np.inf), np.zeros(H * W, np.int8)
+        score, owner, age = np.zeros(H * W), np.full(H * W, -1), np.zeros(H * W)
+        for i in range(len(self.plates)):
+            R = matrix(turns[i])
+            near = np.flatnonzero(V @ (R @ self.middle[i]) >= np.cos(min(self.reach[i] + .1, np.pi)))
+            if not len(near):
+                continue
+            home = V[near] @ R                              # where the crust over these cells is today
+            y = np.clip((90 - np.degrees(np.arcsin(np.clip(home[:, 2], -1, 1)))) * H / 180 - .5, 0, H - 1)
+            x = (np.degrees(np.arctan2(home[:, 1], home[:, 0])) + 180) * W / 360 - .5
+            y0, x0 = np.minimum(y.astype(int), H - 2), np.floor(x).astype(int)
+            fy, fx = y - y0, x - x0
+            share, height = np.zeros(len(near)), np.zeros(len(near))
+            for dy, wy in ((0, 1 - fy), (1, fy)):
+                for dx, wx in ((0, 1 - fx), (1, fx)):
+                    cell = (y0 + dy) * W + (x0 + dx) % W
+                    w = wy * wx * self.land[i][cell]
+                    share += w
+                    height += w * today[cell]
+            cell = np.clip(np.round(y).astype(int), 0, H - 1) * W + np.round(x).astype(int) % W
+            solid = share >= .5
+            at = near[solid]
+            high[at] = np.maximum(high[at], height[solid] / share[solid])
+            crowd[at] += 1
+            mine = np.where(solid, 1000 + self.rank[i], np.where(self.mask[i][cell], 1 + self.rank[i], 0))
+            win = mine > score[near]
+            at = near[win]
+            score[at], owner[at], age[at] = mine[win], i, self.age0[cell[win]]
+        gap = owner < 0                                     # the plates have parted here: a spreading ridge
+        owner = _fill(owner.reshape(H, W)).ravel()
+        age = age + ago
+        age = np.where(age < 0, 100., np.minimum(age, 180.))       # older floor than this has sunk since
+        age[gap] = 0
+        e = -ocean_depth(age)
+        land = crowd > 0
+        e[land] = high[land]
+        if ago > 0:                                          # mountains wear down
+            e = np.where(e > 1000, 1000 + (e - 1000) * np.exp(-ago / EROSION), e)
+        squeezed = _smooth((crowd > 1).reshape(H, W), 2).ravel()           # crust piles up where two collide
+        e = np.where(land, e + 2500 * squeezed, e)
+        ids = np.array([p.id for p in self.plates], np.int16)[owner]
+        return e.astype(np.float32).reshape(H, W), ids.reshape(H, W)
 
 
 def smooth_plates(p, scale):

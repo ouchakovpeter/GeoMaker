@@ -22,6 +22,7 @@ from functools import lru_cache
 import numpy as np
 from PIL import Image
 import kernels
+from planet import LIQUIDS
 
 KINDS = {1: "Swamp", 2: "Bog", 3: "Marsh or floodplain", 4: "Mangrove coast", 5: "Lake", 6: "Salt lake"}
 SHARES = (.5, .9, 1.4, 2.2, 3.3, 4.8, 7, 10, 14, 19)     # % of land cells with a river, for each level of detail
@@ -29,15 +30,37 @@ YEAR = 31557600.0          # seconds
 STEPS = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
 
 
-def evaporation_limit(T):
-    """Most water a year can evaporate (mm) at yearly mean temperature T (°C), after Turc."""
-    T = np.clip(T, -12, 32)
-    return np.maximum(300 + 25 * T + .05 * T ** 3, 60)
+def frozen_below(liquid):
+    """The yearly mean (°C) under which ground never thaws enough for rivers. Water: -16. Other liquids
+    (assumption): the same share of their melting point in kelvin, and never below where their brine sets."""
+    if liquid == "water":
+        return -16
+    liq = LIQUIDS[liquid]
+    return max(liq["brine"], (liq["melt"] + 273.15) * 257.15 / 273.15 - 273.15)
 
 
-def runoff(P, T):
+def evaporation_limit(T, liquid="water"):
+    """Most liquid a year can evaporate (mm) at yearly mean temperature T (°C): Turc's (1954) formula for water.
+
+    Turc measured water between about 0 and 30 °C. For any other liquid this is an assumption: take water at the
+    same place between melting and boiling, then allow the smaller of what the light can pay for (it grows with
+    the temperature in kelvin to the fourth power, and each millimetre costs the heat of vaporization) and what
+    the air can take up (vapour pressure, Clausius-Clapeyron)."""
+    if liquid == "water":
+        T = np.clip(T, -12, 32)
+        return np.maximum(300 + 25 * T + .05 * T ** 3, 60)
+    liq, water = LIQUIDS[liquid], LIQUIDS["water"]
+    K = np.asarray(T, float) + 273.15
+    like = np.clip((np.asarray(T, float) - liq["melt"]) / (liq["boil"] - liq["melt"]) * 100, 0, 30)
+    vapour = lambda l, k: np.exp(l["k"] * (1 / (l["boil"] + 273.15) - 1 / k))
+    energy = (K / (like + 273.15)) ** 4 * water["k"] / liq["k"]
+    most = evaporation_limit(like) * np.minimum(energy, vapour(liq, np.maximum(K, 1)) / vapour(water, like + 273.15))
+    return np.maximum(most, 1)          # not quite nothing, so that it can be divided by
+
+
+def runoff(P, T, liquid="water"):
     """Yearly rain P (mm) that is left to flow away."""
-    L = evaporation_limit(T)
+    L = evaporation_limit(T, liquid)
     return np.maximum(P - P / np.sqrt(.9 + (P / L) ** 2), 0)
 
 
@@ -148,11 +171,13 @@ def hollows(level, e, land, near, rows=None):
 
 
 def water_map(elev, land, P, T, dx, dy, wrap=False, plain=None, seed=4, size=840,
-              lake_depth=30.):
+              lake_depth=30., liquid="water", boil=None):
     """elev (m) and land at any size; P (mm a year) and T (°C, yearly mean) on the climate grid.
     dx, dy: km per cell of the climate grid for each of its rows.
     plain: made-up lowland relief to stand the terrain on, when elev holds only mountains. Its own
-    hollows are filled first, so it steers rivers into basins without leaving lakes everywhere."""
+    hollows are filled first, so it steers rivers into basins without leaving lakes everywhere.
+    liquid: a name in planet.LIQUIDS. boil: its boiling point (°C) under this air; rain of another liquid than
+    water neither falls nor stays on ground hotter than that."""
     H, W = land.shape
     w = min(W, size)
     h = max(4, round(H * w / W))
@@ -167,10 +192,12 @@ def water_map(elev, land, P, T, dx, dy, wrap=False, plain=None, seed=4, size=840
     known = resize(P > 0, h, w, Image.Resampling.BILINEAR)
     rain = resize(P, h, w, Image.Resampling.BILINEAR) / np.maximum(known, .2)
     warm = resize(T, h, w, Image.Resampling.BILINEAR)
-    limit = evaporation_limit(warm)
-    ice = warm < -16
+    limit = evaporation_limit(warm, liquid)
+    ice = warm < frozen_below(liquid)                   # no rivers: frozen, or (not water) boiling
+    if boil is not None and liquid != "water":
+        ice = ice | (warm >= boil)
     area = np.repeat(km_x * km_y, w)
-    own = (np.where(ice, 0, runoff(rain, warm)).ravel() * area * 1000 / YEAR) * ground.ravel()     # m3/s
+    own = (np.where(ice, 0, runoff(rain, warm, liquid)).ravel() * area * 1000 / YEAR) * ground.ravel()     # m3/s
     lack = np.maximum(limit - rain, 0).ravel()          # mm a year that open water loses
     rng = np.random.default_rng(seed)
     near, rows_ = neighbour_lists(h, w, wrap)
