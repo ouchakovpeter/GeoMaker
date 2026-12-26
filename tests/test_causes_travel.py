@@ -209,3 +209,35 @@ def test_the_same_ground_feeds_by_gravity_air_day_and_year():
         j, i = np.unravel_index(out["feed"].argmax(), out["feed"].shape)
         assert any(word in s for s in place(out, (i + .5) / out["w"], (j + .5) / out["h"])["held_back"]), word
     assert food(gravity=.5)["feed"].sum() > total
+
+
+@pytest.mark.parametrize("change", [{}, {"radius": 2}, {"radius": .5}, {"density": .6}, {"density": 1.5}, {"pressure": .3},
+    {"pressure": 3}, {"rotation_hours": 10}, {"rotation_hours": 60}, {"tilt": 0}, {"tilt": 45}, {"star_mass": .6},
+    {"star_mass": 1.3}, {"distance": .85}, {"distance": 1.2}, {"water_level": 2000}, {"liquid": "methane"},
+    {"liquid": "ammonia"}, {"liquid": "none"}], ids=str)
+def test_no_trip_is_faster_than_the_hull_and_current_or_slower_than_a_crawl(change):
+    p = planet_world(**change)
+    w = gm.World(LAND, 90, -90, wrap=True, warming=min(max(p["mean_temp"] - 15, -220), 2000), tilt=p["inputs"]["tilt"],
+                 size=p["inputs"]["radius"], planet=p)
+    _, sim, elev, flows = SCENE
+    sim = w.simulate(*gm.terrain_cells(w, elev))
+    own = [{"x": x / 240, "y": y, "size": 1.} for x, y in ((25, .5), (65, .4), (155, .5), (195, .6))]
+    trip = travel_map(w, sim, elev, flows, own=own, auto=False, network=False)["trip"]
+    g = trip.ground
+    top = max(150 * g.t.hull, 90 + 45) + 86.4 * float(np.hypot(g.u, g.v).max())        # or a river boat going down
+    for a in range(4):
+        for b in range(4):
+            best = a != b and trip.best(a, b)
+            if best:
+                speed = sum(best["km"].values()) / (best["days"] * g.t.day)     # km an Earth day
+                assert 2 < speed <= top, (a, b, speed, top)
+
+
+def test_a_ship_cannot_sail_up_a_current_faster_than_itself():
+    g = Ground(*on())
+    free = g.ways()
+    g.u = np.where(g.land, 0., 5.)                      # 432 km a day towards the east
+    held = g.ways()
+    west = [(i, i - 1) for i, steps in enumerate(free) if i % g.w and i - 1 in steps
+            and not g.walkable.flat[i] and not g.walkable.flat[i - 1]]
+    assert west and not any(j in held[i] for i, j in west)

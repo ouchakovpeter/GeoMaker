@@ -4600,14 +4600,19 @@ def journey_lines(a, b):
                     return "no ship can sail there"
                 if g.t.wet and not h.t.wet:
                     return "it crosses sea floor that was then under water"
+        if g.t.sail and h.t.sail and any(not g.land.flat[c] for c in path):
+            return "currents run against it faster than a ship can sail"
         return "one of its steps cannot be made"
 
     def same(g, p, q):
         near = {(j + u, (i + v) % g.w) for j, i in (divmod(c, g.w) for c in p) for u in (-1, 0, 1) for v in (-1, 0, 1)}
         return sum(divmod(c, g.w) in near for c in q) >= .7 * len(q)
 
-    hours = [s["planet"]["inputs"]["rotation_hours"] for s in (a, b)]
-    lines, gone, changed, count = [], {}, hours[0] != hours[1], 0
+    pa, pb = a["planet"], b["planet"]
+    hours = [p["inputs"]["rotation_hours"] for p in (pa, pb)]
+    size = pb["inputs"]["radius"] / pa["inputs"]["radius"]
+    blocked = {}                  # why old ways are shut, and on how many journeys
+    lines, gone, changed, count, moved = [], {}, hours[0] != hours[1], 0, {"fewer": 0, "more": 0, "shut": 0}
     for x, y in zip(a["trips"], b["trips"]):
         if x is None:
             continue
@@ -4617,30 +4622,58 @@ def journey_lines(a, b):
             price = b["price"](x["path"])
             why = closed(x["path"], b, a) if price is None else "one of its ends is now under the sea"
             gone.setdefault(why, []).append(name)
+            blocked[why] = blocked.get(why, 0) + 1
+            moved["shut"] += 1
             changed = True
             continue
+        old = b["price"](x["path"])
         kinds = [set(re.findall("sea|river boat|overland", by(t["km"]))) for t in (x, y)]
         other = kinds[0] != kinds[1] or not (same(a["ground"], x["path"], y["path"]) and same(a["ground"], y["path"], x["path"]))
+        other = other and (old is None or days(old) != days(y["days"]))         # no quicker than before: the old way stays
         changed = changed or other or days(x["days"]) != days(y["days"])
+        if days(x["days"]) != days(y["days"]):
+            moved["fewer" if y["days"] < x["days"] else "more"] += 1
         figure = f"{days(y['days'])} days " + ("as before" if days(x["days"]) == days(y["days"]) else f"instead of {days(x['days'])}")
         if not other:
             lines.append(f"{name}: {figure}, the same way.")
             continue
-        old, was = b["price"](x["path"]), a["price"](y["path"])
-        text = f"{name}: {figure}. It now takes another route, {by(y['km'])}" + (
+        text = f"{name}: {figure}. It now takes another route, {sum(y['km'].values()):,.0f} km {by(y['km'])}" + (
             f" (before: {by(x['km'])})." if kinds[0] != kinds[1] else ".")
-        text += (f" The old way is now closed: {closed(x['path'], b, a)}." if old is None else
-                 f" The old way would now take {days(old)} days" +
-                 (", as the winds and currents on it have changed." if x["km"].get("sea") and old > 3 * y["days"] and
-                  a["planet"]["wind_cells"] != b["planet"]["wind_cells"] else "."))
-        if was is None:
-            text += f" The new way was not open before: {closed(y['path'], a, b)}."
+        if old is None:
+            why = closed(x["path"], b, a)
+            blocked[why] = blocked.get(why, 0) + 1
+            text += f" The old way is now closed: {why}."
+        else:
+            text += (f" The old way would now take {days(old)} days" +
+                     (", as the winds and currents on it have changed." if x["km"].get("sea") and old > 3 * y["days"] and
+                      pa["wind_cells"] != pb["wind_cells"] else "."))
+        if y["days"] < x["days"]:           # why this quicker way was not the one before
+            was = a["price"](y["path"])
+            text += (f" Before, this way was shut: {closed(y['path'], a, b)}." if was is None else
+                     f" Before, this way took {days(was)} days." if days(was) != days(y["days"]) else "")
         lines.append(text)
     lines += [f"{'; '.join(names)}: can no longer be made, because {why}." for why, names in gone.items()]
     if not changed or not lines:
         return []
-    head = (f"The same {count} main journeys, each between the same two places, in local days of {hours[1]:g} hours" +
-            (f" (before: days of {hours[0]:g} hours)" if hours[0] != hours[1] else "") + ":")
+    # The one reason that reaches most journeys: what shut the old ways, else the setting that changes every time or distance.
+    shut = max(blocked, key=blocked.get, default=None)
+    ships = [s["ground"].t.sail for s in (a, b)]
+    reason = ("there is no longer a sea that ships can sail" if ships[0] and not ships[1] else
+              f"a day here is {hours[1] / hours[0]:.2f} times as long" if hours[0] != hours[1] else
+              f"every distance is {size:.2f} times as long" + (" and the wind belts have moved" if
+                                                              pa["wind_cells"] != pb["wind_cells"] else "") if size != 1 else
+              f"the old ways are shut ({shut})" if shut and 2 * blocked[shut] >= count else
+              "the wind belts and currents have moved" if pa["wind_cells"] != pb["wind_cells"] else
+              f"the air is {'thinner' if pb['pressure'] < pa['pressure'] else 'thicker'}" if pa["pressure"] != pb["pressure"] else
+              f"gravity is {'stronger' if pb['gravity'] > pa['gravity'] else 'weaker'}" if pa["gravity"] != pb["gravity"] else
+              "the climate has changed")
+    kept = count - sum(moved.values())
+    said = [f"{n} {one if n == 1 else many}" for n, one, many in (
+        (moved["fewer"], "takes fewer days", "take fewer days"), (moved["more"], "takes more days", "take more days"),
+        (moved["shut"], "can no longer be made", "can no longer be made"), (kept, "takes as long", "take as long")) if n]
+    head = (f"Of the {count} main journeys, {', '.join(said)}, mainly because {reason}. Each is the quickest way between "
+            f"the same two places, in local days of {hours[1]:g} hours" +
+            (f" (before: days of {hours[0]:g} hours)" if hours[0] != hours[1] else "") + ".")
     return [head, *lines]
 
 
@@ -5018,6 +5051,9 @@ class App:
         if key == "star_mass":
             given.pop("brightness", None)          # the star's brightness follows its mass
         gen = world_settings(given)
+        # A plain Earth carries no rules of life. Changed, it follows the same default as a new world: adapted.
+        if (not self.gen.keys() - {"seed", "kind", "plates", "land", "age", "mountains"}):
+            gen["life_rules"] = "adapted"
         before, after = planet_of(self.gen), planet_of(gen)
         if before["inputs"] == after["inputs"] and before["liquid"] == after["liquid"]:
             raise ValueError("That is what this world already has. Choose another value.")
@@ -5073,20 +5109,20 @@ class App:
             weight = np.broadcast_to(np.cos(np.radians(90 - (np.arange(n.H) + .5) * 180 / n.H))[:, None], n.land_hi.shape)
             found = material_map(n, sim, elev, flows, Tectonics(n), used, 0)
             ships = "ocean" if getattr(n, "rains", True) else "none"
-            trips = travel_map(n, sim, elev, flows, ships=ships, count=16)
             main = pairs
             if main is None:
+                trips = travel_map(n, sim, elev, flows, ships=ships, count=16)
                 at = [(v["x"], v["y"]) for v in trips["places"]]
                 main = [(*at[t["from"]], *at[t["to"]]) for t in trips["trips"]]
             # The same journeys on both sides: otherwise each world times its own, and the figures cannot be compared.
             ends = list(dict.fromkeys(e for m in main for e in (m[:2], m[2:])))[:40]
-            own = travel_map(n, sim, elev, flows, ships=ships, own=[{"x": x, "y": y, "size": .6} for x, y in ends], auto=False)
+            own = travel_map(n, sim, elev, flows, ships=ships, own=[{"x": x, "y": y, "size": .6} for x, y in ends], auto=False,
+                             network=False)
             at = {v["own"]: i for i, v in enumerate(own["places"])}
             def journey(m):
                 i, j = (at.get(ends.index(e)) if e in ends else None for e in (m[:2], m[2:]))
-                trip = own["trip"](i, j) if i is not None and j is not None and i != j else None
-                return trip and {"days": float(trip["out"]["days"]), "km": trip["out"]["km"], "path": own["trip"].path(i, j),
-                                 "from": own["places"][i]["kind"], "to": own["places"][j]["kind"]}
+                trip = own["trip"].best(i, j) if i is not None and j is not None and i != j else None
+                return trip and {**trip, "from": own["places"][i]["kind"], "to": own["places"][j]["kind"]}
             return {"image": image, "planet": planet, "shown": shown["planet"],
                     "land": float(np.average(n.land_hi, weights=weight)), "K": np.where(n.land, sim["K"], -1),
                     "temp": mean(sim["T"].mean(0)), "rain": mean(sim["P"].sum(0)),
@@ -5094,7 +5130,7 @@ class App:
                                float(np.isin(flows["map"][n.land_hi], (5, 6)).mean()) if n.land_hi.any() else 0.),
                     "materials": {m["name"]: (m["share"], m.get("because", []), m["by_way"]) for m in found["materials"]},
                     "around": found["around"],
-                    "ways": trips.get("because", []),
+                    "ways": own["because"],
                     "pairs": main, "trips": [journey(m) for m in main], "price": own["trip"].price, "ground": own["trip"].ground}
         return self.recall(self.sides, key, make, 6)
 

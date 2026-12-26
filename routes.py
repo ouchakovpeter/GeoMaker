@@ -474,9 +474,10 @@ class Ground:
                 # km a day through the water: slow in the calms, slowest beating against the wind
                 speed = (45 + 105 * np.minimum(force, 1)) * np.interp(behind, [-1, -.5, 0, .7, 1], [.3, .45, .85, 1, .95])
                 speed = np.minimum(speed * t.sails, 150 * t.hull)
-                speed = np.maximum(speed + 86.4 * (east * self.u + north * self.v), 12)
-                trip = km / speed * risk * ice
-                cost = np.where(sail, trip, cost)
+                made = speed + 86.4 * (east * self.u + north * self.v)
+                # A current faster than the ship carries it backwards, so that step cannot be sailed.
+                trip = km / np.maximum(made, 12) * risk * ice
+                cost = np.where(sail & (made > 0), trip, cost)
                 if not long_:
                     ashore = inside & (land != there) & ~walk & ~self.ice_walk & ~self.shift(self.ice_walk, a, b, False)
                     if mid:
@@ -565,9 +566,10 @@ def quickest(adj, start, goals):
     return done, back
 
 
-def travel_map(world, sim, elev, flows, ships="ocean", count=34, size=300, say=lambda s: None, own=(), auto=True):
+def travel_map(world, sim, elev, flows, ships="ocean", count=34, size=300, say=lambda s: None, own=(), auto=True, network=True):
     """The likely routes of a finished world, ready for the page.
 
+    network  False: no routes are laid, only places, "because" and trip.best, trip.price and trip.ground (much faster)
     own      the user's places as {"x", "y", "size"}; `auto` False leaves out all others
     places   list of {"x", "y", "size", "kind", "own", "n", "cut"}, largest first, see `settle`. cut: no way leads there
     routes   list of {"x", "y", "v", "way", "one", "lv"}: map fractions, traffic, "land", "river" or "sea", 1 or -1 when
@@ -599,6 +601,49 @@ def travel_map(world, sim, elev, flows, ships="ocean", count=34, size=300, say=l
         a, b = i // w, j // w
         return math.hypot(off(x_of(j) - x_of(i)) * (g.km_x[a] + g.km_x[b]) / 2, (b - a) * (g.km_y[a] + g.km_y[b]) / 2)
     used, load, paths = set(), defaultdict(float), {}
+
+    def price(path):
+        return (round(sum(bare[i][j] for i, j in zip(path, path[1:])) / g.t.day, 1)
+                if all(j in bare[i] for i, j in zip(path, path[1:])) else None)
+
+    def best(a, b):
+        """The quickest way from place a to place b, timed as `price` times any way, or None. The routes of the map
+        prefer ways that others use, so they need not be the quickest."""
+        done, back = quickest(bare, cells[a], [cells[b]])
+        if cells[b] not in done:
+            return None
+        path = [cells[b]]
+        while back[path[-1]] >= 0:
+            path.append(back[path[-1]])
+        path.reverse()
+        far = defaultdict(float)
+        for i, j in zip(path, path[1:]):
+            far[way(i, j)] += km(i, j)
+        return {"days": price(path), "km": {k: round(v) for k, v in far.items()}, "path": path}
+
+    def because():
+        why = list(g.t.because)
+        if g.t.sail:
+            if g.ice_walk.any():
+                if g.icebound:
+                    why.append(f"The whole sea is frozen solid, so no ship can sail it; where the ice stays at least {g.ice_req:.2f} m thick "
+                               f"in summer (needed to carry people and sleds at {g.t.g:.2f} g), travellers cross on foot or by sled over the rough ice.")
+                else:
+                    why.append(f"Where the sea stays frozen at least {g.ice_req:.2f} m thick in summer "
+                               f"(needed to carry people and sleds at {g.t.g:.2f} g), travellers cross on foot or by sled over the rough ice instead of sailing.")
+            elif ships != "none" and g.icebound:
+                why.append(f"The whole sea is frozen, so no ship can sail it, and the ice does not stay thick enough "
+                           f"({g.ice_req:.2f} m needed at {g.t.g:.2f} g) to carry travellers on foot.")
+        return why
+
+    def listed():
+        return [{"x": round((p["cell"] % w + .5) / w, 5), "y": round((p["cell"] // w + .5) / h, 5),
+                 "size": p["size"], "kind": p["kind"], "own": p["own"], "n": p["n"],
+                 "cut": network and not any(a in k for k in paths)} for a, p in enumerate(places)]
+
+    if not network:                       # for "What changes if...": both worlds use the same grid
+        trip = SimpleNamespace(best=best, price=price, ground=g)
+        return {"places": listed(), "trip": trip, "because": because()}
     for a, start in enumerate(cells):         # the largest places lay the first roads; later ones join them
         done, back = quickest(adj, start, cells)
         fresh = set()
@@ -709,13 +754,7 @@ def travel_map(world, sim, elev, flows, ships="ocean", count=34, size=300, say=l
             out[name] = {"x": X, "y": Y, "days": round(days / g.t.day, 1), "km": {k: round(v) for k, v in far.items()}}
         return out
 
-    # For "What changes if...": the cells one journey goes through, and the local days this world would take along
-    # cells picked anywhere (None where one of the steps cannot be made here). Both worlds use the same grid.
-    trip.path = lambda a, b: paths[a, b][0]
-    trip.price = lambda path: (round(sum(bare[i][j] for i, j in zip(path, path[1:])) / g.t.day, 1)
-                               if all(j in bare[i] for i, j in zip(path, path[1:])) else None)
-    trip.ground = g
-
+    trip.best, trip.price, trip.ground = best, price, g
     # -- the journeys worth naming: much trade over a long way, by land and by sea, and not all from one town
     long_way = lambda p: sum(km(i, j) for i, j in zip(p, p[1:]))
     ranked = sorted(((t + paths[b, a][2]) * long_way(p) * 4 ** len({a, b} & mine), a, b)     # the user's places come first
@@ -733,20 +772,6 @@ def travel_map(world, sim, elev, flows, ships="ocean", count=34, size=300, say=l
         sort[wet] += 1
         trips.append(trip(a, b))
     u, v = g.coarse
-    why = list(g.t.because)
-    if g.t.sail:
-        if g.ice_walk.any():
-            if g.icebound:
-                why.append(f"The whole sea is frozen solid, so no ship can sail it; where the ice stays at least {g.ice_req:.2f} m thick "
-                           f"in summer (needed to carry people and sleds at {g.t.g:.2f} g), travellers cross on foot or by sled over the rough ice.")
-            else:
-                why.append(f"Where the sea stays frozen at least {g.ice_req:.2f} m thick in summer "
-                           f"(needed to carry people and sleds at {g.t.g:.2f} g), travellers cross on foot or by sled over the rough ice instead of sailing.")
-        elif ships != "none" and g.icebound:
-            why.append(f"The whole sea is frozen, so no ship can sail it, and the ice does not stay thick enough "
-                       f"({g.ice_req:.2f} m needed at {g.t.g:.2f} g) to carry travellers on foot.")
-    out = {"places": [{"x": round((p["cell"] % w + .5) / w, 5), "y": round((p["cell"] // w + .5) / h, 5),
-                        "size": p["size"], "kind": p["kind"], "own": p["own"], "n": p["n"],
-                        "cut": not any(a in k for k in paths)} for a, p in enumerate(places)],
-            "routes": routes, "trips": trips, "trip": trip, "streams": streams(world, u, v), "u": u, "v": v}
+    why = because()
+    out = {"places": listed(), "routes": routes, "trips": trips, "trip": trip, "streams": streams(world, u, v), "u": u, "v": v}
     return {**out, "because": why} if why else out
