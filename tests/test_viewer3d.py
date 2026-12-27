@@ -15,6 +15,17 @@ def test_viewer3d_file_exists_and_nonempty():
     assert len(content) > 500
 
 
+def test_place_card_says_the_sea_once():
+    import sys
+    sys.path.insert(0, ROOT)
+    from geomaker import why_lives
+
+    fact = "at the mouth of a river, by the sea and on the sea shore"
+    town = {"people": 5, "holds": [{"factor": fact}]}
+    assert why_lives(town).startswith("It is here because it is at the mouth of a river, by the sea, and ")
+    assert town["holds"][0]["factor"] == fact       # the reason itself is not changed
+
+
 def test_viewer3d_exports_and_features():
     src = open(VIEWER_JS, encoding="utf-8").read()
 
@@ -30,18 +41,34 @@ def test_viewer3d_exports_and_features():
     assert "#e5484d" in src
     assert ":hover" in src
 
-    # 3D scene components (Google Earth style: starfield, Fresnel atmosphere, terrain relief)
+    # 3D scene components: starfield, one surface shader (normal-mapped relief, glossy liquid, glowing magma),
+    # an atmosphere that follows the planet
     for token in (
         "SphereGeometry",
-        "displacementMap",
-        "bumpMap",
-        "DirectionalLight",
-        "AmbientLight",
         "ShaderMaterial",
         "PointsMaterial",
-        "fresnel",
+        "uDisplace",
+        "uRelief",
+        "textureGrad",
+        "uSeaMode",
+        "uMagma",
+        "uAirAmount",
+        "uNight",
+        "sky.amount > 0",
     ):
         assert token in src, f"Missing expected 3D feature: {token}"
+
+    # Every option the page can pass is written down at the top of the file
+    header = src[: src.index("(function")]
+    for name in (
+        "onPlay", "liquid", "seaMask", "pressure", "atmosphere", "tilt", "heightMetres", "layers", "pins",
+        "borders", "onPick", "moons", "rings", "setOptions", "flyTo",
+    ):
+        assert name in header, f"Option or method not documented: {name}"
+
+    # Exploring works by keyboard and respects reduced motion; no HTML from the page is injected into the card
+    for token in ("ArrowLeft", "Enter", "dblclick", "prefers-reduced-motion", "p.textContent"):
+        assert token in src, f"Missing interaction feature: {token}"
 
     # Google Earth interaction & HUD: tilt, inertia, lat/lon readout, altitude, compass
     for token in (
@@ -110,7 +137,10 @@ def test_viewer3d_js_syntax_and_runtime_api():
         "if (!api || typeof api.open !== 'function' || typeof api.close !== 'function') {\n"
         "  throw new Error('GeoViewer3D.open/close not exported');\n"
         "}\n"
+        "api.setOptions({ pins: [] });\n"
+        "api.flyTo(0, 0);\n"
         "api.close();\n"
+        "if (api.isOpen()) throw new Error('closed globe reports open');\n"
     )
     run = subprocess.run(
         [node, "-e", probe, VIEWER_JS],

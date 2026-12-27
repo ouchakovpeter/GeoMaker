@@ -59,7 +59,7 @@ class Planet(Module):
         for key in ("fertile", "gathered", "herded", "gathered_share", "herded_share", "sea_ice"):
             state[key] = zero
         state["animals"] = self.change.get("animals", {"meat": np.ones((H, W))})
-        state["resources"], state["materials"], state["ways"] = {"fish": zero}, {}, {}
+        state["resources"], state["materials"], state["ways"] = {"fish": zero, "forest": land * 1.}, {}, {}
 
 
 def cell(row, col):
@@ -292,10 +292,28 @@ def test_new_fields_feed_fewer_than_old_ones(base):
     assert "their fields give this share" in " ".join(P.why_here(P.summary(base[1])["settlements"][0])).lower()
 
 
+def test_wild_plants_feed_little_more_than_gathering_until_they_are_crops(base):
+    tame = run(world(population_domestication_years=0))
+    wild = run(world(population_domestication_years=10 ** 6))
+    assert total(wild[1]) < total(base[1]) < total(tame[1]) * 1.001
+    assert np.all(wild[1]["worked"] == P.FIRST_FIELDS) and wild[1]["crop"].max() < .01     # no working harder yet
+    assert base[1]["crop"].max() == 1 and any("first crops" in e["what"] for e in base[0].events)
+    assert not any("first crops" in e["what"] for e in wild[0].events)
+    assert "half wild" in " ".join(P.why_not(wild[0], 4000, 0, int((wild[1]["farming"][0] == 2).ravel().argmax())))
+
+
+def test_plants_in_the_cold_take_longer_to_become_crops():
+    env = moment()
+    warm, cold = P.capacity(env, P.HUMAN), P.capacity(dict(env, temperature=env["temperature"] - 13), P.HUMAN)
+    assert warm["plants"].max() == 1 and cold["plants"].max() < .5
+    assert P.capacity(dict(env, planet={"liquid": "water", "life": "carbon"}), P.HUMAN)["plants"].max() == 1
+
+
 def test_fields_nobody_learns_to_work_harder_feed_fewer(base, monkeypatch):
+    old = total(run(world(transport_crossing_km=500.))[1])      # fixed boats: only the farming differs
     monkeypatch.setattr(P, "WORKED", 0.)
-    env = run()[1]
-    assert np.all(env["worked"] == P.FIRST_FIELDS) and total(env) < .7 * total(base[1])
+    env = run(world(transport_crossing_km=500.))[1]
+    assert np.all(env["worked"] == P.FIRST_FIELDS) and total(env) < .7 * old
 
 
 def test_farmers_with_room_to_spare_do_not_work_harder(monkeypatch):
@@ -323,6 +341,9 @@ def test_rice_ground_carries_more_only_once_worked(base):
 ROAMER = dict(P.HUMAN, name="Roamer", native=True, temp=None)
 
 
+THIN = .4 / P.FORAGE                        # the shares below were chosen with .4 gatherers a km2
+
+
 class Poor(Planet):
     """Its own life, `share` of Earth's sunlit ground: at 2e-5 a cell feeds 1.3 of a band that needs 5."""
     def __init__(self, share):
@@ -331,7 +352,7 @@ class Poor(Planet):
 
     def start(self, state, rng):
         super().start(state, rng)
-        state["gathered_share"] = np.where(state["land"], self.share, 0.)
+        state["gathered_share"] = np.where(state["land"], self.share * THIN, 0.)
 
 
 def poor(share, end=2000):
@@ -370,7 +391,7 @@ def test_poorer_land_means_a_wider_range_and_gravity_a_shorter_reach():
     links, c = env["links"], cell(3, 3)
 
     def over(share, gravity=1.):
-        cap = P.capacity(dict(env, gathered_share=np.where(env["land"], share, 0.), planet={"gravity": gravity}), ROAMER)
+        cap = P.capacity(dict(env, gathered_share=np.where(env["land"], share * THIN, 0.), planet={"gravity": gravity}), ROAMER)
         return P.home_range(P._ways({"gravity": gravity}, ROAMER, cap, links), cap, c)
 
     assert over(2e-5)[1] > over(6e-5)[1] > 0
@@ -415,3 +436,110 @@ def test_neighbouring_settlements_are_looked_up_not_searched_for():
     for lat, lon in [(0., 179.9), (10., -180.)] + [(a + .5, b) for a, b in spots[:300]]:
         near = any(abs(lat - a) + abs((lon - b + 180) % 360 - 180) <= P.APART for a, b in spots)
         assert taken.far(lat, lon) is not near
+
+
+# -- ice, open sea and where they start (#119) ----------------------------------------------------------------------
+def moment(**change):
+    state = {}
+    Planet(**change).start(state, None)
+    return state
+
+
+def test_nothing_grows_on_lasting_ice():
+    env = moment()
+    green = P.capacity(env, P.HUMAN)["gather"][env["land"]]
+    env["warmest"] = np.full((H, W), -5.)
+    assert green.min() > 0 and P.capacity(env, P.HUMAN)["gather"].max() == 0        # no fish on this planet either
+    env["resources"], env["food_why"]["fish"] = {}, np.where(env["land"], .2, 0.)
+    assert P.capacity(env, P.HUMAN)["gather"][env["land"]].min() > 0                 # a shore still has the sea
+
+
+def test_open_sea_of_other_life_is_thin_and_has_no_beds():
+    env = moment(feeds="Only this world's life.", planet={"habitats": [{"shelter": "sea", "power": .1, "lived": True}]})
+    env["gathered_share"] = np.full((H, W), .05)
+    cap = P.capacity(env, dict(P.HUMAN, native=True, movement="swim", shelter="sea", temp=None))
+    by_shore, open_ = (0, 0), (0, 13)          # next to the mainland; far from both
+    assert cap["gather"][by_shore] == pytest.approx(cap["gather"][open_] / P.OPEN_SEA)
+    assert cap["farm"][by_shore] > 0 and cap["farm"][open_] == 0
+
+
+def test_a_kind_starts_near_where_it_arose():
+    env = moment()
+    env["links"] = P._links(env)
+    lat, lon = env["grid"]["lat"], env["grid"]["lon"]
+    plain = P.suggest(env, P.HUMAN)
+    there = [lat[5], lon[9]]
+    near = P.suggest(env, dict(P.HUMAN, arose=there))
+    assert "not a known first home" in plain["because"] and near["cell"] != plain["cell"]
+    assert P._km(there, (near["lat"], near["lon"]), 6371.) <= P.NEAR and "arose" in near["because"]
+
+
+def test_several_peoples_start_in_different_places():
+    env = moment()
+    env["links"] = P._links(env)
+    kind = dict(P.HUMAN, apart=True)
+    found = P.starts(env, [P.start(kind) for _ in range(6)])
+    cells = [s["cell"] for s in found]
+    assert len(set(cells)) == 6 and cells[0] == P.suggest(env, kind)["cell"]
+    first, second = ((s["lat"], s["lon"]) for s in found[:2])
+    assert P._km(first, second, 6371.) > P.APART_KM and "its own place" in found[1]["because"]
+    old = P.starts(env, [P.start(P.HUMAN) for _ in range(2)])          # a save from before keeps its start
+    assert old[0]["cell"] == old[1]["cell"]
+    began = run(world([P.start(kind), P.start(kind)]), end=0)[1]["people"]
+    assert not ((began[0] > 0) & (began[1] > 0)).all() and began[0].argmax() != began[1].argmax()
+
+
+# -- boats: rafts come early, ocean boats need settled builders ----------------------------------------------------
+@pytest.fixture(scope="module")
+def earth():
+    import geomaker as gm
+    app = gm.App()
+    app.load({"sample": "earth"})
+    app.make_world(dict(top=90, bottom=-90, projection="equirectangular", warming=0, tilt=23.4, wrap=True))
+    return app, app.tectonics({"faults": gm.earth_faults(), "islands": False})["scene"]
+
+
+def earth_history(earth, seed, **settings):
+    app, scene = earth
+    saved = wb.World()
+    saved.set_setting("population.peoples", [P.start(P.HUMAN, lat=5.4, lon=35.9)])
+    saved.set_setting("history.seed", seed)
+    for key, value in settings.items():
+        saved.set_setting(key.replace("_", ".", 1), value)
+    return app.history_of(saved, {"scene": scene})
+
+
+def widest_open(env):
+    """The widest open water anyone alive can put out across."""
+    sea, people = env["links"]["sea"], np.asarray(env["people"][0]).ravel()
+    use = P.open_sea(env["links"], env["reach"][0]) & ~np.asarray(sea["iced"]) & (people[np.asarray(sea["src"])] > 0)
+    return float(np.asarray(sea["km"])[use].max(initial=0))
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_no_ocean_crossing_from_the_glacial_maximum_before_farming(earth, seed):
+    eng = earth_history(earth, seed, ice_on=True, ice_start="glacial maximum")
+    for year in range(0, eng.end, 500):
+        env = eng.at(year)
+        if (env["farming"] == 2).any():
+            break
+        assert widest_open(env) <= 500 and not env["yards"].any()
+    assert year >= 5000                                         # there was a long time before farming to look at
+
+
+def test_a_history_from_today_still_gets_far_boats_within_5000_years(earth):
+    env = earth_history(earth, 1).at(5000)
+    reach = env["reach"][0][env["people"][0] > 0]
+    assert np.percentile(reach, 90) > 1500 and env["yards"].max() > 1000       # as before the change (about 1,600 km)
+
+
+def test_on_a_methane_sea_boats_wait_for_farmers_and_say_why():
+    from test_boats import landed, run
+    methane = {"liquid": "methane"}
+    theirs = {"population.peoples": [P.start(dict(P.HUMAN, native=True, temp=[-10., 35.]), lat=10, lon=-20)]}
+    without = run(planet=methane, settings={**theirs, "population.farming": False})
+    assert without.at(5000)["reach"].max() <= 300 and landed(without)[600] is None
+    eng = run(planet=methane, settings=theirs)
+    assert eng.at(5000)["reach"].max() > 2 * without.at(5000)["reach"].max()
+    said = [c["factor"] for e in eng.events if "first landed" in e["what"] for c in e["because"]]
+    assert any("boat builders" in f for f in said)

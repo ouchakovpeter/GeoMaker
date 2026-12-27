@@ -21,6 +21,7 @@ Keep drift.py, rivers.py, routes.py, minerals.py, nature.py, fossils.py, sand.py
 This is a simplified climate model for worldbuilding, not a scientific one.
 """
 
+import gc
 import heapq
 import math
 import os
@@ -33,6 +34,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 from PIL.PngImagePlugin import PngInfo
 import kernels
+import moons as sky_moons
 from drift import POOL
 from rivers import KINDS, water_map
 from routes import Ground, travel_map
@@ -240,6 +242,14 @@ TILT_WARMING = .45     # °C per degree of tilt that the poles gain on the equat
 BARRIER = 2000.0       # m of climb that squeezes out ~63 % of the moisture
 MAX_HIGH = 6000.0      # highest plateau the solver may use (Tibet is ~4500-5000)
 MAX_RIDGE = 6500.0     # highest range crest the solver may use
+# Assumption: a month is too short to cool all the way, so land follows this share of the sunlight a ring takes, and the
+# sea, which stores more heat, that one.
+RING_LAND, RING_SEA = .6, .2
+
+
+def ring_cooling(lost, celsius, follows=RING_LAND):
+    """°C of change where rings take the share `lost` of the sunlight (warmth goes with the fourth root of light)."""
+    return (celsius + 273.15) * ((1 - lost * follows) ** .25 - 1)
 
 
 class World:
@@ -425,6 +435,11 @@ class World:
         self.warm_season = np.clip(.5 + .5 * hemi * mo, 0, 1)
         # Winter outbreaks of continental air reach far into the subtropics on east coasts.
         self.T0 = self.T0 - 6 * bump(L, 27, 8) * np.exp(-self.d_east / 2000) * (1 - self.warm_season) * self.land
+        rings = ((self.planet or {}).get("sky_system") or {}).get("rings")
+        if rings:       # their shadow falls on the winter side; worked out for this map's own tilt
+            shade = sky_moons._ring_shade(rings, self.tilt)
+            lost = np.array([np.interp(self.lat, shade["lat"][::-1], row[::-1]) for row in shade["lost"]])[:, :, None]
+            self.T0 = self.T0 + ring_cooling(lost, self.T0, np.where(self.land, RING_LAND, RING_SEA))
 
     # -- seasonal winds and rain belts ---------------------------------------
     def winds(self):
@@ -2017,6 +2032,8 @@ def world_settings(given):
                 raise ValueError(f"{name} must be a number")
             out[name] = min(max(v, low), high)
     out.update((k, given[k]) for k in ("preset", "liquid", "life", "atmosphere", *PLANET_INPUTS) if given.get(k) not in (None, ""))
+    # An empty list or False is kept: "no moons" is a choice "Surprise me" must not fill in again.
+    out.update((k, given[k]) for k in ("moons", "rings") if given.get(k) not in (None, ""))
     if given.get("life_rules") not in (None, ""):        # left out: the rules worlds had before there was a choice
         if given["life_rules"] not in LIFE_RULES:
             raise ValueError(f"life_rules must be one of: {', '.join(LIFE_RULES)}")
@@ -2031,7 +2048,7 @@ def world_settings(given):
 
 def planet_of(gen):
     """The planet of checked world settings."""
-    keys = ("liquid", "life", "atmosphere", "life_rules", "life_seed", *PLANET_INPUTS)
+    keys = ("liquid", "life", "atmosphere", "life_rules", "life_seed", "moons", "rings", *PLANET_INPUTS)
     return planet_world(gen.get("preset"), **{k: v for k, v in gen.items() if k in keys})
 
 
@@ -2052,6 +2069,33 @@ def _stripped(p, day):
     h = History.__new__(History)
     h.planet = dict(p, inputs=dict(p["inputs"], rotation_hours=float(day)))
     return h._air_lost()
+
+
+def sky_draw(seed, p):
+    """The moons and rings "Surprise me" gives world `seed` on planet `p`, and why: (moons, rings, reason). It has its
+    own random numbers, so nothing else about a numbered world moves."""
+    rng = np.random.default_rng([2719, seed])
+    num = lambda v: float(f"{v:.3g}")
+    count = int([0, 1, 2, 3, 4][np.searchsorted([.35, .75, .87, .95], rng.random())])
+    moons = sorted(({"mass": num(10 ** rng.uniform(-2.3, .2)), "distance": num(10 ** rng.uniform(-.7, .2)),
+                     "eccentricity": num(rng.uniform(0, .08)), "tilt": num(rng.uniform(0, 12))} for _ in range(count)),
+                   key=lambda m: m["distance"])
+    ringed, inner, width, depth = rng.random() < .12, rng.uniform(1.2, 1.6), rng.uniform(.3, 1.), rng.uniform(.05, 1.)
+    # only moons that last: the outermost of a set that does not work goes until the rest do
+    while moons and sky_moons.system(p, moons)["warnings"]:
+        moons.pop()
+    rings = None
+    if ringed:
+        rings = {"inner": num(inner), "outer": num(inner + width), "depth": num(depth)}
+        if sky_moons.system(p, [], rings)["warnings"]:
+            rings = None
+    n = len(moons)
+    why = (f"World number {seed} drew {n or 'no'} moon{'' if n == 1 else 's'}" +
+           (", because no moon it drew could keep an orbit here" if count and not n else "") +
+           (" and rings" if rings else "") +
+           ". How often planets have moons or rings is not known, so this is a draw: about two worlds in three get a moon "
+           "and one in eight rings.")
+    return moons, rings, why
 
 
 def surprise(gen):
@@ -2138,6 +2182,10 @@ def surprise(gen):
             out["life"] = derived
     for k, v in best.items():
         out.setdefault(k, v)
+    if "moons" not in gen and "rings" not in gen:
+        bare = planet_world(life="none", liquid=best["liquid"], atmosphere=best["atmosphere"], **inputs)
+        moons, rings, _ = sky_draw(gen["seed"], bare)
+        out.update((k, v) for k, v in (("moons", moons), ("rings", rings)) if v)
     return out
 
 
@@ -4509,6 +4557,7 @@ def tamed(n, rows):
 
 # -- peoples and settlements on the Worldbuilding screen (engine.py, peoples.py) ------------------------------------
 FRAME_YEARS = 100          # years between the moments the page is given; it draws the ones in between
+MOST_YEARS = 30_000        # room for a whole swing of an ice age from its coldest
 MOST_PEOPLES = 6
 
 
@@ -4532,6 +4581,13 @@ def chosen(picked):
             raise ValueError("Pick a place on the map.")
         out.append(peoples.start(kind, lat, lon, spread=p.get("spread")))
     return out
+
+
+def sample_earth(world):
+    """Whether this world's land is the sample Earth's, where it is known where people arose."""
+    land = np.asarray(world.land_hi, bool)
+    H, W = land.shape
+    return bool(W == 2 * H and world.wrap and world.lon_span == 360 and np.mean(land == rough_earth(W)) > .98)
 
 
 def why_not_settle(land, kind, start):
@@ -4576,7 +4632,7 @@ def history_edit(world, q):
     year = q.get("year")
     if year is not None:
         whole(year, 0, 100000, "The year")
-    if state not in ("names", "settlements", "people") or not isinstance(key, str) or not 0 < len(key) <= 80:
+    if state not in ("names", "settlements", "people", *GROUND_STATES, *LAND_STATES) or not isinstance(key, str) or not 0 < len(key) <= 80:
         raise ValueError(BAD_REQUEST)
     if world.locked(key, state):
         raise ValueError("This is locked. Unlock it first.")
@@ -4593,16 +4649,392 @@ def history_edit(world, q):
     elif state == "people" and not (key.isdigit() and isinstance(value, list) and 0 < len(value) <= MOST_PEOPLES
                                     and all(map(count, value))):
         raise ValueError("A number of people is from 0 to a billion.")
+    elif state in LAND_STATES:      # whole records, made here from what the page asked (politics_edit)
+        if value is not None and not isinstance(value, dict):
+            raise ValueError(BAD_REQUEST)
+    elif state in GROUND_STATES:
+        check_ground(state, key, value)
     world.set_state(state, key, value, year=year)
     name = q.get("name")        # a settlement the user puts or moves keeps the name it had, in the same Undo
     if state == "settlements" and value is not None and isinstance(name, str) and name.strip() and not world.locked(key, "names"):
         world.set_state("names", key, name.strip()[:60])
 
 
+GROUND_STATES = ("tools", "stocks", "soil", "carbon")
+SWITCHES = ("resources", "technology", "emissions", "hazards", "economy", "politics", "ice", "migration")     # a save without them has them off
+LAND_STATES = ("polities", "leagues", "relations", "routes")     # politics.py's and trade.py's
+MOST_MEMBERS = 400
+
+
+def path_edit(app, world, q):
+    """One change of the user's to a way people took: add, set, remove or revert it."""
+    action, key = q.get("action"), q.get("id")
+    if action not in ("add", "set", "remove", "revert"):
+        raise ValueError(BAD_REQUEST)
+    eng = app.history_of(world, q)
+    year = whole(q.get("year"), 0, eng.end, "The year")
+    env = eng.at(year)
+    if "paths" not in env:
+        raise ValueError("Switch this part of the history on first.")
+    old = env["paths"].get(key) if isinstance(key, str) else None
+    if action == "add":
+        key = next(f"path_mine_{n}" for n in range(1, 10**4)
+                   if f"path_mine_{n}" not in env["paths"] and f"path_mine_{n}" not in world.data["overrides"])
+    elif old is None and action != "revert":
+        raise ValueError("That way is not there in this year.")
+    if not isinstance(key, str) or not 0 < len(key) <= 80:
+        raise ValueError(BAD_REQUEST)
+    if world.locked(key, "paths"):
+        raise ValueError("This is locked. Unlock it first.")
+    if action == "revert":
+        world.revert(key, "paths")
+        return
+    if action == "remove":
+        world.set_state("paths", key, None, year=old["year"])
+        return
+    g = env["grid"]
+    cells, how, brought = (q.get(k) for k in ("cells", "how", "brought"))
+    if action == "add":
+        kind = whole(q.get("kind", 0), 0, MOST_PEOPLES - 1, "The people")
+        old = {"kind": kind, "group": q.get("group") if isinstance(q.get("group"), str) else f"people_{kind + 1}",
+               "year": year, "after": None, "why": [], "brought": [], "people": 0, "how": "on foot"}
+    new = json.loads(json.dumps(old, default=lambda a: a.tolist() if hasattr(a, "tolist") else dict(a)))
+    if cells is not None or action == "add":
+        if not (isinstance(cells, list) and 2 <= len(cells) <= 40
+                and all(type(c) is int and 0 <= c < g["w"] * g["h"] for c in cells)):
+            raise ValueError("A way needs a start and an end on the map.")
+        new["cells"] = cells
+    if how is not None:
+        if not isinstance(how, str) or not 0 < len(how.strip()) <= 60:
+            raise ValueError("Say how they went in 1 to 60 letters.")
+        new["how"] = how.strip()
+    if brought is not None:
+        if not (isinstance(brought, list) and len(brought) <= 20 and all(isinstance(b, str) and len(b) <= 80 for b in brought)):
+            raise ValueError(BAD_REQUEST)
+        new["brought"] = [b.strip() for b in brought if b.strip()]
+    world.set_state("paths", key, new, year=new["year"])
+
+
+def politics_edit(app, world, q):
+    """One change of the user's to a polity, a league, what two neighbours do, or a trade route, from q["year"] on."""
+    state, action = q.get("state"), q.get("action")
+    if state not in LAND_STATES or action not in ("add", "set", "remove", "revert"):
+        raise ValueError(BAD_REQUEST)
+    year = whole(q.get("year"), 0, 100000, "The year")
+    env = app.history_of(world, q).at(year)
+    if state not in env:
+        raise ValueError("Switch this part of the history on first.")
+    towns, key = env["settlements"], q.get("id")
+    members = q.get("members")
+    if members is not None:
+        units = env["polities"] if state == "leagues" else towns
+        if not (isinstance(members, list) and len(members) <= MOST_MEMBERS and all(isinstance(m, str) and m in units for m in members)):
+            raise ValueError("Pick from the list.")
+        members = list(dict.fromkeys(members))
+    pair = [q.get("a"), q.get("b")]
+    if state in ("relations", "routes") and (action == "add" or key is None):
+        known = set(towns) | (set(env["polities"]) if state == "relations" else set())
+        if not all(isinstance(p, str) and p in known for p in pair) or pair[0] == pair[1]:
+            raise ValueError("Pick two different places.")
+        a, b = sorted(pair) if state == "routes" else pair
+        key = f"route_{a}__{b}" if state == "routes" else f"{a}|{b}"
+        if state == "relations" and f"{b}|{a}" in env["relations"]:
+            key = f"{b}|{a}"
+        pair = [a, b]
+    old = env[state].get(key) if isinstance(key, str) else None
+    old = None if old is None else json.loads(json.dumps(dict(old), default=lambda a: a.tolist() if hasattr(a, "tolist") else dict(a)))
+    if action == "add" and state in ("polities", "leagues"):
+        k = next(n for n in range(1, 10**4) if f"{state}_mine_{n}" not in env[state] and f"{state}_mine_{n}" not in world.data["overrides"])
+        key = f"{state}_mine_{k}"
+    elif old is None and action in ("set", "remove") and state != "relations":
+        raise ValueError("That is not there in this year.")
+    if action == "revert":
+        if world.locked(key, state):
+            raise ValueError("This is locked. Unlock it first.")
+        return world.revert(key, state)
+    value = None
+    if action != "remove":
+        if state == "polities":
+            if not members:
+                raise ValueError("A polity needs at least one settlement.")
+            centre = old.get("centre") if old and old.get("centre") in members else max(members, key=lambda s: towns[s]["people"])
+            value = old or {"n": 10**6 + k, "name": f"New polity {k}", "founded": year}
+            value.update(settlements=members, centre=centre, people=float(sum(towns[s]["people"] for s in members)),
+                         kinds=sorted({towns[s].get("kind", 0) for s in members}))
+        elif state == "leagues":
+            if not members or len(members) < 2:
+                raise ValueError("A league needs at least two polities.")
+            value = old or {"n": 10**6 + k, "name": f"New league {k}", "reason": "yours", "against": None, "founded": year}
+            value["members"] = members
+        elif state == "relations":
+            if q.get("force") not in ("war", "peace"):
+                raise ValueError(BAD_REQUEST)
+            value = old or {"a": pair[0], "b": pair[1], "grievance": 0., "truce_until": 0, "chance": 0., "factors": {}}
+            value["force"] = q["force"]
+        else:
+            traffic = q.get("traffic", old["traffic"] if old else 10)
+            if type(traffic) not in (int, float) or not 0 <= traffic <= 1e9:
+                raise ValueError("Tonnes a year: from 0 to a billion.")
+            value = old or {"a": pair[0], "b": pair[1], "cost": 0., "via": [], "goods": {}, "since": year,
+                            "cells": [towns[pair[0]]["cell"], towns[pair[1]]["cell"]], "because": []}
+            value.update(traffic=float(traffic), open=traffic > 0)
+    history_edit(world, {"state": state, "key": key, "value": value, "year": year})
+
+
+def renamed(env):
+    """What the user calls polities and leagues, put into the sentences written with "Polity 3"."""
+    own = {f"{m[1].capitalize()} {m[2]}": v for k, v in env.get("names", {}).items() for m in [re.fullmatch(r"(polity|league)_(\d+)", k)] if m}
+    if not own:
+        return lambda text: text
+    find = re.compile(r"\b(%s)\b" % "|".join(map(re.escape, own)))
+    return lambda text: find.sub(lambda m: own[m[1]], text)
+
+
+def unit_name(env, uid):
+    """A polity, a league or a settlement, as the user calls it."""
+    made = env.get("polities", {}).get(uid) or env.get("leagues", {}).get(uid) or env["settlements"].get(uid) or {}
+    return env.get("names", {}).get(uid) or made.get("name") or "one that is gone"
+
+
+def happening(what):
+    """The kind of a politics event, for its mark and its place in the list."""
+    for kind, words in (("war", "War between"), ("unrest", "Unrest inside"), ("treaty", "made a treaty"), ("league", "League "),
+                        ("league", " league"), ("split", "split from"), ("split", "A place left"), ("split", "came apart"),
+                        ("union", "united"), ("union", "was formed"), ("border", " took "), ("trade", "Trade between")):
+        if words in what:
+            return kind
+    return "other"
+
+
+def trade_words(env, sid):
+    """What a settlement gets, sends and lacks, in sentences."""
+    t = env.get("trade", {}).get(sid)
+    if not t:
+        return []
+    name = lambda s: unit_name(env, s)
+    out = [f"Gets {v['t']:,.1f} tonnes of {good} a year from {name(v['from'])}." for good, v in t["imports"].items()]
+    out += [f"Sends out {v:,.1f} tonnes of {good} a year." for good, v in t["exports"].items() if v >= .05]
+    out += [f"Depends on {name(v['on'])} for {good}: {v['share']:.0%} of what it wants." for good, v in t["depends"].items()]
+    out += [f"No {good} from elsewhere: {v['why']}." for good, v in t["lacks"].items() if v["why"] != "none on this world"]
+    return out or ["Nothing is traded here."]
+RICHER_SOIL = .3           # assumption: how much more a farm on weathered ash gives
+ASH_YEARS = 30, 1000       # assumption: from when to when after an eruption its ash feeds the soil
+
+
+def strike_edit(world, q):
+    """The user's say over single hazards, kept in the setting "hazards.events": id -> None (taken away) or
+    {"kind", "cell", "year", "yours": added or moved, "lock"}. Whatever is listed there is not drawn by chance."""
+    from hazards import GREAT
+    made = dict(world.data["settings"].get("hazards.events") or {})
+    action = q.get("action")
+    if action == "restore":
+        made = {k: v for k, v in made.items() if v}
+    elif action in ("add", "remove", "move", "lock", "unlock"):
+        hid = q.get("id")
+        if action == "add":
+            hid = next(f"hzu_{n}" for n in range(1, len(made) + 2) if f"hzu_{n}" not in made)
+        if not isinstance(hid, str) or not re.fullmatch(r"hzu?_\w{1,40}", hid):
+            raise ValueError(BAD_REQUEST)
+        old = made.get(hid)
+        if old and old.get("lock") and action in ("remove", "move"):
+            raise ValueError("This is locked. Unlock it first.")
+        if action == "remove":
+            if hid.startswith("hzu_"):
+                made.pop(hid, None)
+            else:
+                made[hid] = None
+        elif action == "unlock":
+            if old and old.get("yours"):
+                made[hid] = dict(old, lock=False)
+            else:
+                made.pop(hid, None)
+        else:
+            if q.get("kind") not in GREAT:
+                raise ValueError(BAD_REQUEST)
+            made[hid] = {"kind": q["kind"], "cell": whole(q.get("cell"), 0, 10**6, "The place"),
+                         "year": whole(q.get("year"), 1, MOST_YEARS, "The year"),
+                         "yours": action != "lock" or bool(old and old.get("yours")),
+                         "lock": action == "lock"}
+    else:
+        raise ValueError(BAD_REQUEST)
+    if len(made) > 500:
+        raise ValueError("That is more changes to hazards than can be kept (500).")
+    world.set_setting("hazards.events", made)
+
+
+def strike_module(scene, maps, seed):
+    """hazards.Hazards with the user's changes, losses carried to the people's ten year step, and richer ash soil."""
+    import zlib
+    import hazards
+    from engine import Causes
+    from peoples import cause
+
+    class Why(Causes):
+        __slots__ = ("of",)
+
+        def __init__(self, *of):
+            self.of = of
+
+        def tolist(self):
+            key, yours, rate, strength, unit, harmed = self.of
+            frm = {"planet": key}
+            line = lambda text, value: cause(text, value, 0, "fact", "helped", frm)
+            _, crops, hurt = hazards.GREAT[key]
+            often = f"about once in {1 / rate:,.0f} years" if rate and rate < 1 else f"about {rate:,.0f} times a year"
+            return [line("you put it here" if yours else f"it happens here {often}", rate),
+                    line(f"{unit}: {strength:.3g}" if strength else "too weak or unheard of here by the model", strength),
+                    line(f"crops lost: {crops:.0%} of a harvest", crops),
+                    line(f"people harmed: {hurt:.1%}" + (f", about {harmed:,.0f}" if harmed >= 1 else ""), harmed)]
+
+    class Strikes(hazards.Hazards):
+        writes = ("harm", "cooling", "richer", "erupted")
+        settings = {"draw": False, "events": {}}
+
+        def start(self, state, rng):
+            super().start(state, rng)
+            state["richer"] = np.ones(state["harm"].shape[1:])
+            state["erupted"] = {}
+
+        def step(self, state, years, rng):
+            mine = state.setting("events") or {}
+            people = state.read("people")
+            heads = []
+
+            def count(cell):                    # summed only in a year something strikes: most years nothing does
+                if not heads:
+                    heads.append(np.asarray(people).sum(0).ravel())
+                return heads[0][cell]
+            # losses add up over the ten years until the people take their next step
+            harm = (np.zeros_like(state["harm"]) if (state.year - 1) % 10 == 0 else np.array(state["harm"]))
+            flat = harm.reshape(2, -1)
+            cold = {k: v for k, v in state["cooling"].items() if v["until"] >= state.year}
+            todo = []
+            for (key, (at, upto)), n in zip(self.table.items(), rng.poisson(self.yearly * years)):
+                if not n:
+                    continue
+                for cell in at[np.minimum(np.searchsorted(upto, rng.random(n) * upto[-1]), len(at) - 1)]:
+                    hid = f"hz_{key}_{state.year}_{cell}"
+                    if hid not in mine and (people is None or count(cell) > 0 or key == "volcano"):
+                        todo.append((hid, key, int(cell), False))
+            todo += [(hid, e["kind"], e["cell"], e["yours"]) for hid, e in mine.items()
+                     if e and e["year"] == state.year and e["cell"] < flat.shape[1]]
+            for hid, key, cell, yours in todo:
+                e, (_, crops, hurt) = self.maps["hazards"][key], hazards.GREAT[key]
+                flat[0, cell] = 1 - (1 - flat[0, cell]) * (1 - crops)
+                flat[1, cell] = 1 - (1 - flat[1, cell]) * (1 - hurt)
+                harmed = 0. if people is None else float(count(cell)) * hurt
+                because = Why(key, yours, float(e["rate"].flat[cell]), float(e["strength"].flat[cell]), e["unit"], harmed)
+                eid = state.event(hazards.WHAT[key], "placed by you" if yours else "hazard drawn from its yearly chance",
+                                  because, subjects=[hid], places=[str(cell)])
+                if key == "volcano":        # its own dice, so taking one event away changes no other
+                    self._shade(state, cold, flat, eid, np.random.default_rng([seed, zlib.crc32(hid.encode())]))
+                    state["erupted"][str(cell)] = state.year
+            for s in cold.values():
+                flat[0] = 1 - (1 - flat[0]) * (1 - hazards.CROPS_PER_DEGREE * s["degrees"])
+            state["harm"], state["cooling"] = harm, cold
+            if state.year % 10 == 0:
+                h, w = state["richer"].shape
+                richer = np.ones((h, w))
+                for cell, year in state["erupted"].items():
+                    if ASH_YEARS[0] <= state.year - year <= ASH_YEARS[1]:
+                        j, i = divmod(int(cell), w)
+                        for dj in (-1, 0, 1):
+                            for di in (-1, 0, 1):
+                                if 0 <= j + dj < h:
+                                    more = 1 + RICHER_SOIL * (1 if not (di or dj) else .5)
+                                    richer[j + dj, (i + di) % w] = max(richer[j + dj, (i + di) % w], more)
+                state["richer"] = richer
+
+    out = Strikes(scene)
+    out.maps = maps
+    return out
+
+
+def check_ground(state, key, value):
+    """A value of the user's for one cell (or, for "carbon", the fuel burned)."""
+    share = lambda v: type(v) in (int, float) and 0 <= v <= 1
+    if state == "carbon":
+        if key != "fuel_gtc" or not (type(value) in (int, float) and 0 <= value <= 1e7):
+            raise ValueError("Gas from fuel is from 0 to 10,000,000 billion tonnes of carbon.")
+        return
+    if not key.isdigit():
+        raise ValueError(BAD_REQUEST)
+    if state == "tools":
+        import tech
+        if not (isinstance(value, list) and len(value) == len(tech.FUNCTIONS)
+                and all(type(v) is int and (v == 0 or 0 < v <= len(tech.WAYS) and tech.WAYS[v - 1]["fn"] == f)
+                        for v, f in zip(value, tech.FUNCTIONS))):
+            raise ValueError(BAD_REQUEST)
+    elif state == "soil":
+        if not share(value):
+            raise ValueError("A share is from 0 to 100%.")
+    elif not (isinstance(value, dict) and 0 < len(value) <= 200 and all(map(share, value.values()))):
+        raise ValueError("A share is from 0 to 100%.")
+
+
+def ground_modules(settings, extra, custom):
+    """What the three switches add to the history, in the order the engine runs them."""
+    if settings.get("resources.on") is not True:
+        return []
+    import resources_sim
+    import tech
+
+    class Ground(resources_sim.Resources):
+        def start(self, state, rng):
+            super().start(state, rng)
+            # what is left is kept by name, so that adding a material of one's own does not move it to another
+            eng = state.engine
+            for at, made in eng.edits.items():
+                if at[0] == "stocks":
+                    eng.edits[at] = [(year, [value.get(k, 1.) for k in self.keys], eid) for year, value, eid in made]
+
+    ground = Ground(extra, custom)
+    return ([ground] + ([tech.Technology(ground)] if settings.get("technology.on") is True else [])
+            + ([resources_sim.Emissions()] if settings.get("emissions.on") is True else []))
+
+
+def tool_words(module, env, cell):
+    """For every function: what the people of a cell do it with, in a few words."""
+    import tech
+    tools = np.array(env["tools"]).reshape(len(tech.FUNCTIONS), -1)
+    _, _, free = tech.heads(env)
+    _, _, made = module.open_ways(env, tools, free)
+    out = []
+    for f, fn in enumerate(tech.FUNCTIONS):
+        held = int(tools[f][cell])
+        m = int(made[held - 1][cell]) if held else -1
+        thing = module.subs[m] if m >= 0 else None
+        out.append({"fn": fn, "name": tech.NAMES[fn], "held": held,
+                    "does": tech.WAYS[held - 1]["name"].format(thing["name"].lower() if thing else "what they have")
+                    if held else "not yet", "with": thing["key"] if thing else None,
+                    "options": [[n + 1, w["name"].format("a fitting material")] for n, w in enumerate(tech.WAYS) if w["fn"] == fn]})
+    return out
+
+
+def ground_of(eng, env, cell):
+    """What one cell can do, uses and has left: the parts of "spot" that the switches add."""
+    import resources_sim
+    mods = {m.name: m for m in eng.modules}
+    out = {}
+    if "technology" in mods:
+        out["tools"] = tool_words(mods["technology"], env, cell)
+    if "resources" in mods:
+        subs = env["substances"]
+        left = {k: round(float(np.asarray(env["stocks"][n]).flat[cell]), 4) for n, k in enumerate(subs)}
+        used = {t["with"] for t in out.get("tools", ()) if t["with"]}
+        out["uses"] = [{"key": k, "name": subs[k]["name"], "left": left[k], "why": resources_sim.why_stock(env, k, cell)}
+                       for k in subs if k in used or left[k] < .995]
+        out["left"] = left
+        out["soil"] = round(float(np.asarray(env["soil"]).flat[cell]), 4)
+    return out
+
+
 def history_key(q, data):
     """Changes when something does that the history comes from."""
     settings = {k: v for k, v in data["settings"].items() if k != "peoples.off"}
     parts = [q.get("scene"), q.get("faults"), q.get("animals"), settings, data["overrides"], data["locks"]]
+    if settings.get("resources.on") is True:
+        parts.append(q.get("custom"))
     return hashlib.sha1(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
 
@@ -4615,7 +5047,7 @@ def ways(eng, year):
     import peoples
     done = getattr(eng, "ways", None)
     if done is None:
-        done = eng.ways = {"year": 0, "out": {0: []}, "lived": None, "from": {}, "links": {}}
+        done = eng.ways = {"year": 0, "out": {0: []}, "lived": None, "from": {}, "links": {}, "keys": {}}
     if done["lived"] is None:
         done["lived"] = [np.asarray(p).ravel() > 0 for p in eng.at(0)["people"]]
     kinds = [x["kind"] for x in eng.world.data["settings"]["population.peoples"]]
@@ -4631,7 +5063,8 @@ def ways(eng, year):
                 continue
             links = env["links"][peoples.medium(kinds[i])]
             src, dst, days = links["src"], links["dst"], links["days"]
-            if i not in done["links"]:
+            if i not in done["links"] or done["keys"].get(i) != env["links"].get("key"):
+                done["keys"][i] = env["links"].get("key")
                 near = done["links"][i] = {}
                 for a, b, d in zip(src.tolist(), dst.tolist(), days.tolist()):
                     near.setdefault(a, []).append((b, d))
@@ -4680,7 +5113,26 @@ def frame(env, year, data):
                 spots[sid] = [t["lat"], t["lon"]]
     code = np.clip(np.round(np.log2(1 + people) * 2000), 0, 65535).astype("<u2")
     groups = [[gid, names.get(gid) or g["name"], g["kind"], round(g["total"])] for gid, g in env["groups"].items()]
-    return {"year": year, "people": b64(code.tobytes()), "towns": towns, "spots": spots, "groups": groups}
+    out = {"year": year, "people": b64(code.tobytes()), "towns": towns, "spots": spots, "groups": groups}
+    if "territory" in env:          # who rules where: a polity's number, below 0 an independent place
+        out["lands"] = b64((np.asarray(env["territory"], "<i4") + (np.asarray(env["waters"], "<i4") << 24)).tobytes())
+        out["polities"] = [[k, p.get("n", 0), names.get(k) or p.get("name"), env["settlements"].get(p.get("centre"), {}).get("cell"), round(p.get("people", 0))]
+                           for k, p in env["polities"].items()]
+    if "routes" in env:
+        out["routes"] = [[k, r["cells"], round(r["traffic"], 2)] for k, r in env["routes"].items() if r["open"]]
+    if "ice" in env:                    # inside this history only, as the climate below
+        now = env["ice"]["now"]
+        cells = np.asarray(env["ice_sheet"], np.uint8) + 2 * np.asarray(env["ice_sea_ice"], np.uint8)
+        out["ice"] = [int(round(now["sea_level"] / 5.)) * 5, round(now["years_before"]), b64(np.ascontiguousarray(cells).tobytes()),
+                      round(now["limit"], 2), None if now["cooling_C"] is None else round(now["cooling_C"], 2)]
+    if "climate" in env:                # inside this history only: the planet's own maps stay as they are
+        c = env["climate"]["now"]
+        out["climate"] = [round(float(c[k]), 3) for k in ("gtc", "warming", "sea_level")] + [round(float(env["carbon"]["fuel_gtc"]), 3)]
+        u8 = lambda a: np.clip(np.round(np.asarray(a, float)), 0, 255).astype(np.uint8)
+        farm, flood, ice = u8(env["farm_factor"] * 100), u8(env["sea_level_flooded"] * 1000), u8(env["ice_gone"])
+        if (farm != 100).any() or flood.any() or ice.any():
+            out["sky"] = b64(np.stack([farm, flood, ice]).tobytes())
+    return out
 
 
 def why_lives(t):
@@ -4689,10 +5141,12 @@ def why_lives(t):
     if not held:
         return "It is here because you put it here."
     value = lambda start: next((c["value"] for c in held if c["factor"].startswith(start)), 0)
-    food = ("food carried in from the country around keeps it going" if value("food carried in") > value("spare food")
-            else "the land around it grows enough to keep it going")
+    around, ground = ("waters", "water") if "surface" in t.get("type", "") else ("country", "land")
+    food = (f"food carried in from the {around} around keeps it going" if value("food carried in") > value("spare food")
+            else f"the {ground} around it grows enough to keep it going")
     left = "People settled here" if not t.get("people") else "It is here"
-    return f"{left} because it is {held[0]['factor']}, and {food}."
+    where = held[0]["factor"].replace("by the sea and on the sea shore", "by the sea")     # one reason, said once
+    return f"{left} because it is {where}, and {food}."
 
 
 def why_changed(t):
@@ -4708,9 +5162,10 @@ def why_changed(t):
             why = peoples._say(because[0]) if because[0]["role"] == "held back" else "Fewer could be fed here."
             why = why.split(": ")[0].rstrip(".") + "."
         else:
+            ground = "water" if "surface" in t.get("type", "") else "land"
             rose = {"More food was carried in from farther off.": "food carried in from farther off",
-                    "Its own land fed more.": "spare food around it",
-                    "More people lived in its cell to work the land.": "people in this cell"}
+                    f"Its own {ground} fed more.": "spare food around it",
+                    f"More people lived in its cell to work the {ground}.": "people in this cell"}
             why = max(rose, key=lambda s: now.get(rose[s], 0) - last.get(rose[s], 0))
         out.append({"year": change["year"], "what": change["what"], "why": why})
         last = now
@@ -4744,7 +5199,7 @@ def life_then(h, t, now, barren):
 
 
 # -- "What changes if...": one planet setting moved, both worlds worked out side by side, nothing kept -------------------
-WHATIF = {"radius": "Size", "density": "Density", "pressure": "Air pressure", "rotation_hours": "Day length",
+WHATIF = {"moons": "Moons", "rings": "Rings", "radius": "Size", "density": "Density", "pressure": "Air pressure", "rotation_hours": "Day length",
           "tilt": "Axial tilt", "star_mass": "Star mass", "distance": "Distance from the star",
           "water_level": "Sea level", "liquid": "Liquid"}
 
@@ -4993,6 +5448,10 @@ def whatif_chain(a, b, sea_note=""):
          "gravity, temperature, air, wind belts, day, seasons, plates and wear all come out as before.")
 
     lines = [sea_note] if sea_note else []
+    shades = [((p.get("sky_system") or {}).get("rings") or {}).get("cools_c", 0.) for p in (a["shown"], b["shown"])]
+    if abs(shades[1] - shades[0]) >= .5:
+        lines.append(f"Ring shadow cools land on the winter side by up to {shades[1]:.0f} °C in its worst month."
+                     if shades[1] else "No ring shadow cools the winters any more.")
     if abs(b["temp"] - a["temp"]) >= .5 and f"{a['temp']:.0f}" != f"{b['temp']:.0f}":
         lines.append(f"Land averages {b['temp']:.0f} °C over the year instead of {a['temp']:.0f} °C.")
     if against(a["rain"], b["rain"]):
@@ -5033,6 +5492,10 @@ def whatif_chain(a, b, sea_note=""):
          "and the journeys come out the same.")
 
     empty = not any(s["shown"]["creatures"] for s in (a, b))
+    from causes import hazard_changes
+    part("Natural hazards", hazard_changes(a["hazards"], b["hazards"]),
+         "the same plates, winds, rain and seas make them about as often and as strong as before.")
+
     part("Life", life_lines(a, b), "nothing lives here before or after." if empty else
          "the model finds the same kinds of life living the same way. This change keeps the liquid, warmth, air, "
          "gravity and light within what they already cope with.")
@@ -5067,8 +5530,23 @@ class App:
         if op == "export":
             made = world.records("regions")
             return {"text": regions.to_csv(made) if q.get("as") == "csv" else json.dumps(regions.to_geojson(made))}
-        if op in ("kinds", "run", "spot", "cells"):
-            return {"kinds": self.wb_kinds, "run": self.wb_run, "spot": self.wb_spot, "cells": self.wb_cells}[op](world, q)
+        if op == "starts":          # where each of the picked peoples would start, so the page can say so before a run
+            import peoples
+            return {"starts": peoples.starts(self.land_for(q), chosen(q.get("peoples")))}
+        if op in ("kinds", "run", "spot", "cells", "tool", "worked", "strike_why", "lands", "happened", "shelf", "path"):
+            job = {"kinds": self.wb_kinds, "run": self.wb_run, "spot": self.wb_spot, "cells": self.wb_cells,
+                   "tool": self.wb_tool, "worked": self.wb_worked, "strike_why": self.wb_strike_why,
+                   "lands": self.wb_lands, "happened": self.wb_happened, "shelf": self.wb_shelf,
+                   "path": self.wb_path}[op]
+            # a long history holds hundreds of thousands of records and makes no cycles: Python's cycle collector would
+            # walk them all again and again while the page's answer is built
+            collecting = gc.isenabled()
+            gc.disable()
+            try:
+                return job(world, q)
+            finally:
+                if collecting:
+                    gc.enable()
         if op in ("update", "remove") and world.locked(rid):
             raise ValueError("This is locked. Unlock it first.")
         out = {}
@@ -5102,19 +5580,41 @@ class App:
         elif op == "choose":
             world.set_setting("population.peoples", chosen(q.get("peoples")))
             world.set_setting("history.seed", whole(q.get("seed", 0), 0, 10**6, "The run number"))
-            world.set_setting("history.end", whole(q.get("end", 5000), FRAME_YEARS, 20000, "The number of years"))
+            if q.get("end") is None:        # left to the planet: history_years
+                world.data["settings"].pop("history.end", None)
+            else:
+                world.set_setting("history.end", whole(q["end"], FRAME_YEARS, MOST_YEARS, "The number of years"))
         elif op == "show":
             world.set_setting("peoples.off", not q.get("on"))
+        elif op == "switch":
+            if q.get("name") not in SWITCHES:
+                raise ValueError(BAD_REQUEST)
+            world.set_setting(q["name"] + (".draw" if q["name"] == "hazards" else ".on"), bool(q.get("on")))
+        elif op == "ice_start":
+            import iceage
+            if q.get("start") not in iceage.STARTS:
+                raise ValueError(BAD_REQUEST)
+            world.set_setting("ice.start", q["start"])
+        elif op == "strike":
+            strike_edit(world, q)
         elif op == "edit":
             history_edit(world, q)
+        elif op == "politics":
+            politics_edit(self, world, q)
+        elif op == "path_edit":
+            path_edit(self, world, q)
         elif op in ("hold", "release"):
-            if q.get("state") not in ("settlements", "people") or not isinstance(q.get("key"), str):
+            if q.get("state") not in ("settlements", "people", "paths", *GROUND_STATES, *LAND_STATES) or not isinstance(q.get("key"), str):
                 raise ValueError(BAD_REQUEST)
             if op == "hold":
                 world.lock(q["key"], q["state"], whole(q.get("year"), 0, 100000, "The year"))
             else:
                 world.unlock(q["key"], q["state"])
-        elif op != "new":
+        elif op == "new":
+            for name in ("resources", "technology", "economy", "politics", "ice", "migration"):
+                world.set_setting(name + ".on", True)
+            world.set_setting("ice.start", "glacial maximum")
+        else:
             raise ValueError(BAD_REQUEST)
         regions.validate_regions(world.records("regions"))
         return {**out, "world": world.data}
@@ -5137,20 +5637,39 @@ class App:
 
     def wb_kinds(self, world, q):
         """Every kind that could be a people, why it could or could not, and where it could start."""
+        import iceage
         import peoples
         land, src = self.land_for(q), q.get("animals")
         offers = [{"kind": dict(peoples.HUMAN), "for": ["It is us: the one kind known to form peoples."], "against": []}]
+        if sample_earth(self.scenes[q["scene"]][0]):
+            offers[0]["kind"].update(arose=peoples.EAST_AFRICA, known=True)
         if isinstance(src, dict):
             offers += peoples.offer(*self.line_at(src))
         out = []
         for o in offers:
+            o["kind"]["apart"] = True       # peoples.starts gives each picked kind its own place
             start = peoples.suggest(land, o["kind"])
             row = {"kind": o["kind"], "for": o["for"], "against": o["against"], "start": start,
                    **why_not_settle(land, o["kind"], start)}
+            row["small"] = o["kind"]["size"] < peoples.SMALL
+            if row["small"] and row["cannot"] is None:
+                row["heads"] = peoples.heads(land, o["kind"])
             out.append(row)
-        out.sort(key=lambda r: r["cannot"] is not None)                    # stable: those that can come first
+        # stable: those that can come first, among them the bodies with room for a brain, then those that suit best
+        out.sort(key=lambda r: (r["cannot"] is not None, r["small"], len(r["against"]) > 1))
         later = self.settling_times(src) if isinstance(src, dict) and all(r["cannot"] for r in out) else []
-        return {"kinds": out, "more": not isinstance(src, dict), "later": later}
+        return {"kinds": out, "more": not isinstance(src, dict), "later": later,
+                "years": {name: self.history_years(q, name) for name in iceage.STARTS}}
+
+    def history_years(self, q, start):
+        """The length of a history whose user has not set one; start: "ice.start", None with ice ages off."""
+        import iceage
+        if start is None:
+            return 5000
+        land = self.land_for(q)
+        look = iceage.outlook(land["planet"], land["land"], land["warmest"], land["grid"]["lat"])
+        # shortcut: a slow enough cycle (no moon) is cut at MOST_YEARS; raise it when the page can hold more moments
+        return min(iceage.history_years(look, start), MOST_YEARS)
 
     def settling_times(self, src):
         """For a moment where no kind can settle: the nearest times of its Timeline at which larger kinds live."""
@@ -5185,17 +5704,186 @@ class App:
             if e.get("what") == "edit" and e.get("field") == "people":
                 e["value"] = (e["value"] + [0] * len(picked))[:len(picked)]
 
+        extra, custom = {}, ()
+        if settings.get("resources.on") is True:
+            extra, custom = self.wb_extras(q)
+
         class Land(Environment):
             def start(self, state, rng):
                 for name, value in land.items():
                     state[name] = value
 
+        strikes = []
+        if settings.get("hazards.draw") is True:
+            scene, maps = self.hazard_maps(q)
+            strikes = [strike_module(scene, maps, whole(settings.get("history.seed", 0), 0, 10**6, "The run number"))]
         self.step = "Working out who is in reach of whom"
-        eng = Engine(Saved(data), [Land(None), peoples.Transport(), peoples.Population(), peoples.Settlements()],
+        import politics
+        import trade
+        ground = ground_modules(settings, extra, custom)
+        ground[1:1] = trade.modules(Saved(data))        # after the ground is taken, before tools are learned
+        mods = [*ground, *politics.modules(Saved(data))]
+        moving = []
+        if settings.get("migration.on") is True:        # one switch: the new ways to travel come with the reasons to move
+            import migration
+            import ways as travel
+            data["settings"]["travel.on"] = True
+            scene = self.scenes[q["scene"]]
+            moving = [*travel.modules(Saved(data), (*scene, None, self.told_faults(q))),
+                      *migration.modules(Saved(data)), peoples.Paths()]
+        transport, population, settlements = peoples.Transport(), peoples.Population(), peoples.Settlements()
+        icy = []
+        if settings.get("ice.on") is True:
+            icy = self.ice_age(q, data)
+            ice = icy[0]
+            transport, population, settlements = peoples.IceTransport(ice), peoples.IcePopulation(ice), peoples.IceSettlements()
+            mods = peoples.ice_follows(mods)
+        population.follows = bool(moving)
+        eng = Engine(Saved(data), [Land(None), *icy, transport, *strikes, population, *mods[:len(ground)], *moving,
+                                   settlements, *mods[len(ground):]],
                      seed=whole(settings.get("history.seed", 0), 0, 10**6, "The run number"), start=0,
-                     end=whole(settings.get("history.end", 5000), FRAME_YEARS, 20000, "The number of years"))
+                     end=whole(settings.get("history.end") or self.history_years(
+                         q, settings.get("ice.start", "today") if settings.get("ice.on") is True else None),
+                         FRAME_YEARS, MOST_YEARS, "The number of years"))
         self.lived = key, eng
         return eng
+
+    def ice_age(self, q, data):
+        """[iceage.IceAge] for the finished world q["scene"]. The sea floor is read once and kept."""
+        import iceage
+        from worldbuilding import World as Saved
+        scene, faults = self.scenes[q["scene"]], self.told_faults(q)
+        mods = iceage.modules(Saved(data), (*scene, None, faults))
+        key = "shelf", q["scene"], hashlib.sha1(json.dumps(faults, sort_keys=True).encode()).hexdigest()
+        def read():
+            self.step = "Reading the sea floor"
+            mods[0]._build(self.land_for(q))
+            return mods[0].floor, mods[0].shelf
+        self.shelves = getattr(self, "shelves", {})
+        mods[0].floor, mods[0].shelf = self.recall(self.shelves, key, read, 2)
+        return mods
+
+    def wb_shelf(self, world, q):
+        """Which pixels of a small map are dry with the sea q["sea"] metres above today's: one bit each, north first."""
+        eng = self.history_of(world, q)
+        ice = next((m for m in eng.modules if m.name == "ice"), None)
+        sea = q.get("sea")
+        if ice is None or type(sea) not in (int, float) or not -400 <= sea <= 400:
+            raise ValueError(BAD_REQUEST)
+        eng.at(0)
+        e = ice.shelf.heights
+        h, w = min(e.shape[0], 512), min(e.shape[1], 1024)
+        e = e[np.arange(h) * e.shape[0] // h][:, np.arange(w) * e.shape[1] // w]
+        out = {"w": w, "h": h, "dry": b64(np.packbits(e > sea).tobytes())}
+        if q.get("base") and ice.world is not None:        # once a history: what the ice's edges are drawn from
+            d = ice.drawing()
+            out["base"] = {"w": d["w"], "h": d["h"], "melt": d["melt"], "freeze": d["freeze"], "lat": [round(float(v), 2) for v in d["lat"]],
+                           **{k: b64(np.clip(np.round(d[k] * 50), -32000, 32000).astype("<i2").tobytes())
+                              for k in ("ground", "warm", "cold")}}
+        return out
+
+    def hazard_maps(self, q):
+        """(scene, hazards.hazards of it) for the finished world q["scene"], worked out once, when first asked for."""
+        import hazards
+        scene = self.scenes.get(q.get("scene"))
+        if scene is None:
+            raise ValueError("This result is no longer in memory. Build the world again, then open the hazards.")
+        faults, gen = self.told_faults(q), self.gen or {}
+        age = q.get("age")          # a moment of a timeline
+        if type(age) not in (int, float) or not 0 <= age <= 20:
+            age = (scene[0].planet or {}).get("age", gen.get("age", 4.5))
+        full = (*scene, Tectonics(scene[0]), faults)
+        def run():
+            self.step = "Working out the hazards"
+            return hazards.hazards(full, age=age, seed=gen.get("seed", 0))
+        key = hashlib.sha1(json.dumps([faults, age], sort_keys=True).encode()).hexdigest()
+        return full, self.recall(self.memo, ("hazards", q["scene"], key), run, 3)
+
+    def hazards(self, q):
+        """One hazard's map for the Hazards view: how often and how strong per cell, and why."""
+        import causes
+        _, h = self.hazard_maps(q)
+        all_ = h["hazards"]
+        key = q.get("key") or next((k for k, e in all_.items() if e["can"]), "quake")
+        if key not in all_:
+            raise ValueError(BAD_REQUEST)
+        e = all_[key]
+        pack = lambda a: b64(np.ascontiguousarray(a, "<f4").tobytes())
+        local = dict(e["local"])
+        because = [causes.hazard_says(c) for c in e["because"]]
+        if key == "volcano" and e["can"]:
+            local["richer soil from ash (0 to 1)"] = h["soil"]
+            cool = h["cooling"]
+            because.append(cool["reason"] or "The largest ash eruptions cool the whole planet by up to "
+                           f"{max(x['degrees'] for x in cool['sizes'].values()):g} °C for {cool['years']} "
+                           f"year{'s' if cool['years'] > 1 else ''}.")
+        g = h["grid"]
+        return {"w": g["w"], "h": g["h"], "lat": g["lat"], "key": key, "name": e["name"], "can": e["can"],
+                "reason": e["reason"], "what": e["what"], "unit": e["unit"], "sure": e["sure"], "because": because,
+                "keys": [[k, x["name"], x["can"]] for k, x in all_.items()],
+                "never": [[x["name"], x["reason"]] for x in all_.values() if not x["can"]],
+                "rate": pack(e["rate"]), "strength": pack(e["strength"]),
+                "local": [[name, pack(grid)] for name, grid in local.items()]}
+
+    def wb_strike_why(self, world, q):
+        import peoples
+        eng = self.history_of(world, q)
+        eng.at(whole(q.get("year"), 0, eng.end, "The year"))
+        found = [e for e in eng.events if e["subjects"] == [q.get("id")] and e["year"] == q["year"]]
+        return {"lines": [peoples._say(c) for c in found[-1]["because"]] if found else []}
+
+    def wb_extras(self, q):
+        """The user's own materials, as resources_sim takes them.
+
+        shortcut: no oil, gas or shale in a history. They come from the continental drift rerun (fossils.past_climates),
+        which adds 7 s to a run; coal is already in today's ground. Pass `past` to resources_sim.extras if that gets quick."""
+        import resources_sim
+        custom = sound_custom(q.get("custom"))[0]
+        if not custom:
+            return {}, custom
+        scene, faults = self.scenes[q["scene"]], self.told_faults(q)
+        def run():
+            return resources_sim.extras((*scene, Tectonics(scene[0]), faults), faults, custom)
+        key = hashlib.sha1(json.dumps([faults, custom], sort_keys=True).encode()).hexdigest()
+        return self.recall(self.memo, ("extras", q["scene"], key), run, 2), custom
+
+    def wb_tool(self, world, q):
+        """"Why?" and "Why not yet?" for one thing a cell does."""
+        import tech
+        eng = self.history_of(world, q)
+        year = whole(q.get("year"), 0, eng.end, "The year")
+        g = eng.at(year)["grid"]
+        cell = whole(q.get("cell"), 0, g["w"] * g["h"] - 1, "The place")
+        if q.get("function") not in tech.FUNCTIONS or all(m.name != "technology" for m in eng.modules):
+            raise ValueError(BAD_REQUEST)
+        held = int(np.asarray(eng.at(year)["tools"][tech.FUNCTIONS.index(q["function"])]).flat[cell])
+        return {"why": tech.why(eng, year, cell, q["function"]) if held else [],
+                "not": tech.why_not(eng, year, cell, q["function"])}
+
+    def wb_worked(self, world, q):
+        """Where each material is worked by q["year"]: taken out of the ground, or made into tools."""
+        import tech
+        eng = self.history_of(world, q)
+        year = whole(q.get("year"), 0, eng.end, "The year")
+        env = eng.at(year)
+        if "substances" not in env:
+            return {"materials": [], "cells": []}
+        subs = list(env["substances"])
+        left = np.asarray(env["stocks"]).reshape(len(subs), -1)
+        worked = left < .995
+        t = next((m for m in eng.modules if m.name == "technology"), None)
+        if t:
+            tools = np.array(env["tools"]).reshape(len(tech.FUNCTIONS), -1)
+            _, _, free = tech.heads(env)
+            _, _, made = t.open_ways(env, tools, free)
+            for n, way in enumerate(tech.WAYS):
+                at = np.flatnonzero((tools[tech.FUNCTIONS.index(way["fn"])] == n + 1) & (made[n] >= 0))
+                worked[made[n][at], at] = True
+        out = {"materials": [[k, env["substances"][k]["name"]] for n, k in enumerate(subs) if worked[n].any()], "cells": []}
+        if q.get("show") in subs:
+            n = subs.index(q["show"])
+            out["cells"] = [[int(c), round(float(left[n][c]), 2)] for c in np.flatnonzero(worked[n])]
+        return out
 
     def wb_run(self, world, q):
         """The moments from year q["from"] to q["to"]. The page asks for a few centuries at a time, so it can say
@@ -5209,9 +5897,42 @@ class App:
                   for y in range(first - first % FRAME_YEARS, to + 1, FRAME_YEARS)]
         g = eng.fixed["grid"]
         now = eng.at(to)
-        notes = {row["id"]: row["note"] for row in peoples.summary(now)["groups"]}
+        notes = {row["id"]: row["note"] for row in peoples.group_rows(now)}
         area = [float(x * y) for x, y in zip(g["km_x"], np.broadcast_to(g["km_y"], len(g["km_x"])))]
-        return {"frames": frames, "to": to, "end": eng.end, "step": FRAME_YEARS, "notes": notes,
+        struck = []
+        if any(m.name == "hazards" for m in eng.modules):
+            from hazards import WHAT
+            kinds, mine = {v: k for k, v in WHAT.items()}, world.data["settings"].get("hazards.events") or {}
+            struck = [[e["subjects"][0], kinds[e["what"]], e["year"], int(e["places"][0]),
+                       bool((mine.get(e["subjects"][0]) or {}).get("yours")),
+                       bool((mine.get(e["subjects"][0]) or {}).get("lock"))]
+                      for e in eng.events if e["module"] == "hazards" and e["subjects"]
+                      and first - FRAME_YEARS < e["year"] <= to]
+        # What has not changed since the moment before is left out: the page keeps it. It asks for the years in order,
+        # and a moment reads the same however the years were split into requests.
+        kept = eng.__dict__.setdefault("sent", {})
+        early = frames[0]["year"] - FRAME_YEARS
+        if early >= 0 and early not in kept:
+            f = frame(eng.at(early), early, world.data)
+            kept[early] = {k: f[k] for k in ("lands", "polities", "routes") if k in f}
+        for f in frames:
+            full, before = {k: f[k] for k in ("lands", "polities", "routes") if k in f}, kept.get(f["year"] - FRAME_YEARS, {})
+            kept[f["year"]] = full
+            for k, v in full.items():
+                if before.get(k) == v:
+                    del f[k]
+        said = renamed(now)
+        happened = [[e["id"], e["year"], said(e["what"]), happening(e["what"]), int(e["places"][0]) if e["places"] else None]
+                    for e in eng.events if e["module"] == "politics" and first - FRAME_YEARS < e["year"] <= to]
+        ice, more = next((m for m in eng.modules if m.name == "ice"), None), {}
+        if ice:         # years before today of year 0, and the land bridges there can be, by what they join
+            sides = lambda b: [[round(ice.shelf.masses[i][k], 1) for k in ("lat", "lon", "km2")] for i in b["sides"]]
+            more = {"ago": round(eng.at(0)["ice"]["now"]["years_before"]),
+                    "bridges": [[b["level"], b["lat"], b["lon"], sides(b)] for b in ice.shelf.bridges if b["level"] <= 0]}
+        if "paths" in now:
+            more["paths"] = [[k, p["group"], now["names"].get(p["group"]) or now["groups"].get(p["group"], {}).get("name", p["group"]), p["kind"], p["year"], p["cells"], p["how"],
+                              bool(world.data["overrides"].get(k, {}).get("paths"))] for k, p in now["paths"].items()]
+        return {**more, "frames": frames, "to": to, "end": eng.end, "step": FRAME_YEARS, "notes": notes, "strikes": struck, "happened": happened,
                 "grid": {"w": g["w"], "h": g["h"], "lat": list(g["lat"]), "km2": area},
                 "media": [peoples.medium(x["kind"]) for x in world.data["settings"]["population.peoples"]]}
 
@@ -5233,7 +5954,7 @@ class App:
             gid, group = groups.get((i, int(env["band"][i].flat[cell])), (None, None))
             gid, group = (gid, group) if gid else next(((k, v) for k, v in env["groups"].items() if v["kind"] == i))
             here.append({"kind": i, "id": gid, "name": names.get(gid) or group["name"], "species": group["species"],
-                         "n": round(n), "how": peoples.DOING[int(env["farming"][i].flat[cell])],
+                         "n": round(n), "how": peoples.doing(int(env["farming"][i].flat[cell]), peoples.medium(group["body"])),
                          "start": group["start"], "why": peoples.why_not(eng, year, i, cell)})
             unit = peoples.FOUND * peoples.scale(group["body"])
             if n and not any(t.get("cell") == cell and t.get("kind") == i for t in env["settlements"].values()):
@@ -5243,12 +5964,130 @@ class App:
         events = [told(e) for e in eng.events if str(cell) in e["places"] and e["year"] <= year
                   and not gone.intersection(e["subjects"])]
         j, i = divmod(cell, g["w"])
-        out = {"cell": cell, "lat": g["lat"][j], "lon": g["lon"][i], "year": year, "peoples": here, "events": events[-6:]}
+        out = {"cell": cell, "lat": g["lat"][j], "lon": g["lon"][i], "year": year, "peoples": here, "events": events[-6:],
+               **ground_of(eng, env, cell)}
+        if "territory" in env:
+            n = int(env["territory"][j, i])
+            out["polity"] = next(([k, unit_name(env, k)] for k, p in env["polities"].items() if p.get("n") == n), None)
         if town:
+            out["trade"] = trade_words(env, sid)
             out["town"] = {"why": peoples.why_here(town), "shrank": peoples.why_shrank(town),
                            "lead": why_lives(town), "changes": why_changed(town),
                            "founded": town.get("founded"), "type": town.get("type", "settlement")}
         return out
+
+    def wb_lands(self, world, q):
+        """Polities, leagues, neighbours under strain and trade routes as they stand in q["year"]."""
+        import politics
+        import trade
+        eng = self.history_of(world, q)
+        year = whole(q.get("year"), 0, eng.end, "The year")
+        env = eng.at(year)
+        said, name = renamed(env), lambda uid: unit_name(env, uid)
+        towns, polities, relations = env["settlements"], env.get("polities", {}), env.get("relations", {})
+        leagues = env.get("leagues", {})
+        live = {k: t for k, t in towns.items() if t.get("people", 0) > 0 and t.get("left") is None}
+
+        def pair(key, r):
+            a, b = key.split("|")
+            return {"key": key, "a": a, "b": b, "names": [name(a), name(b)], "why": politics.pressures(r), "chance": r.get("chance", 0),
+                    "force": r.get("force"), "war": r.get("last_war"), "truce": r.get("truce_until", 0) if r.get("truce_until", 0) > year else 0}
+
+        pairs = [pair(k, r) for k, r in relations.items() if "|" in k]
+        out = {"year": year, "polities": [], "leagues": [], "routes": []}
+        owner = {s: k for k, p in polities.items() for s in p.get("settlements", [])}
+        history = {}
+        for e in eng.events:
+            if e["module"] == "politics" and e["year"] <= year:
+                for s in e["subjects"]:
+                    history.setdefault(s, []).append(e)
+        for k, p in polities.items():
+            mine = sorted((s for s in p.get("settlements", []) if s in live), key=lambda s: -live[s]["people"])
+            out["polities"].append({
+                "id": k, "n": p.get("n", 0), "name": name(k), "people": round(p.get("people", 0)), "founded": p.get("founded"),
+                "settlements": [[s, name(s), round(live[s]["people"]), live[s]["cell"]] for s in mine],
+                "leagues": [name(i) for i, g in leagues.items() if k in g.get("members", [])],
+                "allies": sorted({name(m) for g in leagues.values() if k in g.get("members", []) for m in g["members"] if m != k}),
+                "rivals": sorted((r for r in pairs if k in (r["a"], r["b"]) and (r["chance"] >= .02 or r["force"] or r["war"])),
+                                 key=lambda r: -r["chance"]),
+                "why": [[e["id"], e["year"], said(e["what"])] for e in history.get(k, [])[-8:]]})
+        out["polities"].sort(key=lambda p: (-p["people"], p["id"]))
+        out["leagues"] = [{"id": k, "name": name(k), "members": g.get("members", []), "reason": g.get("reason"),
+                           "founded": g.get("founded"), "why": [[e["id"], e["year"], said(e["what"])] for e in history.get(k, [])[-4:]]}
+                          for k, g in leagues.items()]
+        out["quiet"] = sorted((r for r in pairs if r["chance"] >= .02 and r["war"] != year), key=lambda r: -r["chance"])[:20]
+        out["decided"] = [r for r in pairs if r["force"]]
+        if "territory" in env:
+            out["none"] = politics.why_none(env)
+        out["units"] = [[k, name(k)] for k in polities] + sorted(([s, name(s)] for s in live if s not in owner), key=lambda u: u[1])
+        out["towns"] = sorted(([s, name(s)] for s in live), key=lambda u: u[1])
+        if "routes" in env:
+            top = sorted(env["routes"].items(), key=lambda r: -r[1]["traffic"])
+            for k, r in top[:40]:
+                why = [said(x) for x in trade.why(eng, year, k)] if r["cost"] else ["You put this route here."]
+                out["routes"].append({"id": k, "names": [name(r["a"]), name(r["b"])], "traffic": round(r["traffic"], 1),
+                                      "cell": r["cells"][0], "why": why})
+            out["more_routes"] = max(len(top) - 40, 0)
+        return out
+
+    def wb_path(self, world, q):
+        """"How did they get here?", "Why did they leave?" and "What did they bring?": one way, by q["id"] or by people
+        and place (q["kind"], q["cell"]), with the ways that led to where it began."""
+        import peoples
+        eng = self.history_of(world, q)
+        year = whole(q.get("year"), 0, eng.end, "The year")
+        env = eng.at(year)
+        paths = env.get("paths")
+        if paths is None:
+            return {"chain": []}
+        pid = q.get("id")
+        if pid not in paths and q.get("cell") is None:
+            return {"chain": []}
+        if pid not in paths:
+            g = env["grid"]
+            cell = whole(q.get("cell"), 0, g["w"] * g["h"] - 1, "The place")
+            kind = whole(q.get("kind", 0), 0, MOST_PEOPLES - 1, "The people")
+            region = next(m for m in eng.modules if m.name == "paths").region[cell]
+            mine = [k for k, p in paths.items() if p["kind"] == kind and cell in p["cells"]]
+            pid = env["trod"]["found"].get(f"{kind}:{region}")
+            if pid not in paths:
+                pid = max(mine, key=lambda k: paths[k]["year"], default=None)
+        chain = []
+        while pid in paths and pid not in [c["id"] for c in chain] and len(chain) < 40:
+            p = paths[pid]
+            chain.append({"id": pid, "year": p["year"], "how": p["how"], "cells": p["cells"], "kind": p["kind"],
+                          "why": [peoples._say(c) for c in p["why"]], "brought": p["brought"], "people": p["people"],
+                          "yours": bool(world.data["overrides"].get(pid, {}).get("paths"))})
+            pid = p.get("after")
+        return {"chain": chain}
+
+    def wb_happened(self, world, q):
+        """Why one politics event happened and what came of it."""
+        import peoples
+        eng = self.history_of(world, q)
+        year = whole(q.get("year"), 0, eng.end, "The year")
+        eng.at(min(year + 100, eng.end))
+        e = next((e for e in eng.events if e["id"] == q.get("id") and e["year"] == year), None)
+        if e is None:
+            return {"why": [], "came": ["This no longer happens in the history."], "pair": None}
+        env = eng.at(year)
+        said = renamed(env)
+        import politics
+        results = ("people lost", "people fled")
+        kind = "war" if "by conquest" in e["what"] else "other" if e["what"].endswith(" ended") else happening(e["what"])
+        why = [[head, [[said(words), much, number] for words, much, number in rows]] for head, rows in
+               politics.groups(kind, [c for c in e["because"] if c["factor"] not in results])]
+        came = [said(peoples._say(c)) for c in e["because"] if c["factor"] in results]
+        who = set(e["subjects"])
+        came += [said(f"Year {o['year']:,}: {o['what']}.") for o in eng.events
+                 if o["module"] == "politics" and o["id"] != e["id"] and year <= o["year"] <= year + 100 and who & set(o["subjects"])][:6]
+        if happening(e["what"]) in ("war", "unrest"):
+            theirs = {s for k in who for s in env["polities"].get(k, {}).get("settlements", [k])}
+            came += [f"Year {o['year']:,}: {o['what']}." for o in eng.events
+                     if o["module"] == "settlements" and year < o["year"] <= year + 100 and theirs & set(o["subjects"])
+                     and any(c["factor"] == "war or unrest" for c in o["because"])][:6]
+        units = [s for s in e["subjects"] if not s.startswith("league")]
+        return {"why": why, "came": came or ["Nothing more was noted."], "pair": units if len(units) == 2 else None}
 
     def wb_cells(self, world, q):
         """The cells of the history's grid that a region covers."""
@@ -5427,7 +6266,15 @@ class App:
             planet["kind"] = world_line(planet, 1 - float(np.average(land.mean(1), weights=weight)))
         elif planet.get("life_rules") == "adapted":
             planet["creatures"] = living_by(planet, gen.get("age", 4.5))
-        keys = ("liquid_present", "rain_word", "gravity", "mean_temp", "liquid", "seas", "biomes", "warnings", "because", "weather", "creatures", "kind", "inputs")
+        sky = planet.get("sky_system")
+        if sky and sky["rings"]:
+            worst = max(max(row) for row in sky["rings"]["shade"]["lost"])
+            sky["rings"]["cools_c"] = -ring_cooling(worst, planet["mean_temp"])
+        if sky and gen.get("surprise"):
+            moons, rings, why = sky_draw(gen["seed"], planet)
+            if (gen.get("moons") or [], gen.get("rings") or None) == (moons, rings):
+                planet["because"]["moons"] = why
+        keys = ("moons", "sky_system", "moon_heat", "liquid_present", "rain_word", "gravity", "mean_temp", "liquid", "seas", "biomes", "warnings", "because", "weather", "creatures", "kind", "inputs", "pressure", "colours")
         shown = {"biome_colours": biome_colours(planet), "lowland": ground_stops(planet)[0][1]} | {k: planet[k] for k in keys if k in planet}
         line = living(planet)
         if line:
@@ -5456,7 +6303,7 @@ class App:
         if not isinstance(change, dict) or len(change) != 1 or next(iter(change)) not in WHATIF:
             raise ValueError("Move one planet setting.")
         (key, value), = change.items()
-        if key != "liquid":
+        if key not in ("liquid", "moons", "rings"):      # those three are checked by planet_world
             value = clamp(key, value)
         given = dict(self.gen, **{key: value})
         if key == "star_mass":
@@ -5520,6 +6367,10 @@ class App:
             weight = np.broadcast_to(np.cos(np.radians(90 - (np.arange(n.H) + .5) * 180 / n.H))[:, None], n.land_hi.shape)
             found = material_map(n, sim, elev, flows, Tectonics(n), used, 0)
             ships = "ocean" if getattr(n, "rains", True) else "none"
+            import causes, hazards
+            self.step = "Working out the hazards"
+            struck = causes.hazard_summary(hazards.hazards((n, sim, elev, flows, Tectonics(n), used),
+                                                           age=planet["age"], seed=gen.get("seed", 0)))
             main = pairs
             if main is None:
                 trips = travel_map(n, sim, elev, flows, ships=ships, count=16)
@@ -5541,7 +6392,7 @@ class App:
                                float(np.isin(flows["map"][n.land_hi], (5, 6)).mean()) if n.land_hi.any() else 0.),
                     "materials": {m["name"]: (m["share"], m.get("because", []), m["by_way"]) for m in found["materials"]},
                     "around": found["around"],
-                    "ways": own["because"],
+                    "ways": own["because"], "hazards": struck,
                     "pairs": main, "trips": [journey(m) for m in main], "price": own["trip"].price, "ground": own["trip"].ground}
         return self.recall(self.sides, key, make, 6)
 
@@ -6634,7 +7485,7 @@ h2{font-size:13px;margin:14px 0 6px}h2:first-child{margin-top:0}
 .tools{display:flex;gap:6px;margin-bottom:8px}.tools button{flex:1;padding:6px 4px}
 #mine{width:min(460px,92vw);border:1px solid var(--line);border-radius:9px;color:var(--ink)}#mine::backdrop{background:#1c344a99}#mine h3{font-size:13px;margin:14px 0 4px}#mine label{display:block;margin:7px 0;font-size:13px}#mine small{display:block}#mine input[type=text]{width:100%;box-sizing:border-box}#mine input[type=number]{width:100px}#mine select{max-width:100%}#mine output{margin-left:6px}#mine .way{display:flex;gap:8px;align-items:center}#mine .way label{flex:1}#mine .range{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:7px 0;font-size:13px}#mine .range>span:first-child{width:130px}#mine .range small{width:100%}#mineErr{color:var(--bad)}
 #mine button:hover,#mine select:hover,#mine label:hover,#mine input:hover,#mPane .tools button:hover:not(:disabled),#mText .tools button:hover,#mList .pickl:hover,#mList .grpb:hover{color:#e5484d;border-color:#e5484d;accent-color:#e5484d}#mine .main:hover{background:#e5484d;color:#fff}#mList .pickl:hover{outline-color:#e5484d}
-#shapePane button:hover:not(:disabled),#shapePane label.mut:hover,#shapePane select:hover,#shapePane input:hover,#sizeRow input:hover{color:#e5484d;border-color:#e5484d;accent-color:#e5484d}#shapePane .main:hover:not(:disabled){background:#e5484d;color:#fff}
+#hzPane button:hover:not(:disabled),[data-v=haz]:hover:not(:disabled){color:#e5484d;border-color:#e5484d}#shapePane button:hover:not(:disabled),#shapePane label.mut:hover,#shapePane select:hover,#shapePane input:hover,#sizeRow input:hover{color:#e5484d;border-color:#e5484d;accent-color:#e5484d}#shapePane .main:hover:not(:disabled){background:#e5484d;color:#fff}
 .tgrid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:6px}.tgrid button{padding:6px 2px;font-size:13px}.tgrid i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
 .on2{background:#e2efed;border-color:var(--acc);font-weight:600}
 label.r{display:flex;align-items:center;gap:8px;margin:6px 0}label.r input[type=range]{flex:1;min-width:0}
@@ -6662,8 +7513,11 @@ label.r:has(input.box){flex-wrap:wrap;row-gap:2px}label.r:has(input.box) span{wi
 #start .rand{display:grid;gap:9px;justify-items:center;margin-bottom:8px}#start .rand b{font-size:23px}#start select{padding:7px 8px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink);font-size:14px}
 #start input[type=number]{width:130px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink)}
 #start.over{background:#1c344af5}#start summary{cursor:pointer}#start summary:hover,#pInfo summary:hover,#view3d:hover:not(:disabled),#rGo:hover{color:#e5484d}
+body.wb header>#view3d#view3d{display:inline-block!important}
+.gTip{position:absolute;z-index:3;max-width:260px;white-space:pre-line;pointer-events:none;padding:6px 10px;border-radius:8px;background:rgba(12,15,22,.88);border:1px solid #ffffff1f;color:#cfd5e2;font-size:12px}
+.gTip[hidden]{display:none}
 #gMore{display:grid;grid-template-columns:1fr 1fr;gap:0 16px;max-width:560px;text-align:left}#gMore label.r span{width:120px}#gMore select,#gMore input{color:var(--ink);min-width:0;flex:1}
-#pInfo p{margin:5px 0}.sure{font-size:11.5px;color:var(--mut);border:1px solid var(--line);border-radius:4px;padding:0 5px;white-space:nowrap}#pInfo .warn{color:var(--warn)}#tlKind summary:hover,#lKind summary:hover,#tlPlace summary:hover{color:#e5484d;cursor:pointer}#tlKind button.link:hover,#tlPlace button.link:hover{color:#e5484d}#pInfo button:hover{color:#e5484d;border-color:#e5484d}
+#pInfo p{margin:5px 0}#pInfo details details{margin-left:8px}#pInfo input[type=number]{width:90px}.sure{font-size:11.5px;color:var(--mut);border:1px solid var(--line);border-radius:4px;padding:0 5px;white-space:nowrap}#pInfo .warn{color:var(--warn)}#tlKind summary:hover,#lKind summary:hover,#tlPlace summary:hover{color:#e5484d;cursor:pointer}#tlKind button.link:hover,#tlPlace button.link:hover{color:#e5484d}#pInfo button:hover{color:#e5484d;border-color:#e5484d}
 #start p{max-width:430px;margin:0;color:#d4dfe6}#start h1{font-size:23px;margin:0}
 #map{visibility:hidden}#driftImg{position:absolute;inset:0;background:var(--sea) repeat-x center;touch-action:none;cursor:grab}
 #stage:has(#driftImg:not([hidden])) :is(#map,#over,#zoom){visibility:hidden}
@@ -6699,7 +7553,7 @@ ul.help{margin:4px 0;padding-left:17px;color:var(--mut);font-size:12.5px}ul.help
 #tlBar #tlMarks button:hover{background:#e5484d;border-color:#e5484d}
 #wi{width:min(1100px,96vw);max-height:92vh;border:1px solid var(--line);border-radius:9px;color:var(--ink)}#wi::backdrop{background:#1c344a99}#wiForm{display:flex;flex-wrap:wrap;gap:8px;align-items:center}#wiForm input[type=number]{width:100px;padding:4px 6px;border:1px solid var(--line);border-radius:5px}#wiForm select{padding:5px 6px;border:1px solid var(--line);border-radius:5px;background:#fff}
 #wiMaps{display:flex;gap:10px;flex-wrap:wrap}#wiMaps figure{flex:1 1 340px;margin:6px 0}#wiMaps img{width:100%;display:block;border-radius:6px;background:var(--sea)}#wiMaps figcaption{font-size:12.5px;color:var(--mut)}#wiOut h3{font-size:13px;margin:12px 0 4px}#wiOut ul{margin:0;padding-left:18px}#wiOut li{margin:3px 0}
-#wi button:hover:not(:disabled),#wi select:hover,#wi input:hover,#wi label:hover,#pInfo button:hover:not(:disabled),#tWhy summary:hover{color:#e5484d;border-color:#e5484d;accent-color:#e5484d}#wi .main:hover:not(:disabled){background:#e5484d;color:#fff}
+#wi button:hover:not(:disabled),#wi select:hover,#wi input:hover,#wi label:hover,#pInfo button:hover:not(:disabled),#pInfo select:hover,#pInfo input:hover,#pInfo label.mut:hover,#tWhy summary:hover{color:#e5484d;border-color:#e5484d;accent-color:#e5484d}#wi .main:hover:not(:disabled){background:#e5484d;color:#fff}
 #worlds{width:min(430px,92vw);border:1px solid var(--line);border-radius:9px;color:var(--ink)}#worlds::backdrop{background:#1c344a99}#worldsForm{display:flex;gap:6px}#worldName{flex:1;padding:6px 8px;border:1px solid var(--line);border-radius:6px}
 #worldsList{list-style:none;padding:0;max-height:40vh;overflow:auto}#worldsList li{display:flex;gap:6px;align-items:center;margin:4px 0}#worldsList span{flex:1;overflow-wrap:anywhere}
 #worldsB:hover,#wbBtn:hover:not(:disabled),#worlds button:hover:not(:disabled){color:#e5484d;border-color:#e5484d}
@@ -6739,7 +7593,13 @@ body.tl header>:not(img,b,.gap,#view3d,#tlBtn,#wbBtn,#worldsB,#worlds),body.tl :
 <form id="worldsForm"><input id="worldName" maxlength="60" required placeholder="Name of this world" aria-label="Name of this world"> <button id="worldSave" class="main">Save</button></form>
 <ul id="worldsList"></ul><form method="dialog"><button>Close</button></form></dialog>
 <dialog id="mine" aria-labelledby="mineT"><h2 id="mineT"></h2><form id="mineForm" novalidate><div id="mineBody"></div><p id="mineErr" role="alert"></p><div class="tools"><button class="main">Save</button><button type="button" id="mineNo">Cancel</button></div></form></dialog>
-<aside id="left"><div id="mPane" hidden><h2 id="mTitle"></h2>
+<aside id="left"><div id="hzPane" hidden><h2>Natural hazards</h2>
+<div class="kind" id="hzList" role="group" aria-label="Hazard"></div>
+<div class="tools" role="group" aria-label="Colour the map by"><button data-hzby="rate">How often</button><button data-hzby="strength">How strong</button></div>
+<div id="hzWhy"></div>
+<p class="mut">Point at the map, or click it. With the keyboard the arrow keys move the mark. A model’s estimate, not a forecast.</p>
+<div id="hzSpot" aria-live="polite"></div><div id="hzNever"></div></div>
+<div id="mPane" hidden><h2 id="mTitle"></h2>
 <div class="kind" id="mLay" role="group" aria-label="Layer"></div>
 <p class="mut" id="mLayT"></p>
 <h2 id="mPickT"></h2><p class="mut">Tick as many as you like. Double-click one to see only that one.</p>
@@ -6945,7 +7805,7 @@ let zone,priority="climate",stale=false,built=null,traceDue=false,handed=false,f
 let spike=null,auto=null,natal=null,wTool="climate",sTool="land",lasso=null,push=null,pic=null; // auto: land the program added. natal: the terrain before it raised mountains
 let W=0,H=0,land,paint,mount,world=null,result=null,view="paint",tool="paint",sel=0,undo=[],scale=1,imgs={},mark=null,mouse=null,busy=0,dirty=false;
 const map=$("#map"),over=$("#over"),mc=map.getContext("2d");let oc=over.getContext("2d");
-const VIEWS=[["paint","My painting"],["natural","Natural climate"],["climate","Final climate"],["biomes","Biomes"],["sat","Satellite"],["terrain","Terrain"],["water","Rivers"],["travel","Travel"],["mat","Materials"],["nat","Resources"],["rain","Rain"],["temp","Temperature"],["species","Species"]];
+const VIEWS=[["paint","My painting"],["natural","Natural climate"],["climate","Final climate"],["biomes","Biomes"],["sat","Satellite"],["terrain","Terrain"],["water","Rivers"],["travel","Travel"],["mat","Materials"],["nat","Resources"],["rain","Rain"],["temp","Temperature"],["haz","Hazards"],["species","Species"]];
 const enc=u=>{let s="";for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode.apply(null,u.subarray(i,i+32768));return btoa(s)};
 const enc16=a=>enc(new Uint8Array(a.buffer,a.byteOffset,a.byteLength)),decU16=s=>new Uint16Array(dec(s).buffer);
 const dec=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0)), dec16=s=>new Int16Array(dec(s).buffer);
@@ -6964,7 +7824,7 @@ function keptKey(path,q){if(!tl)return null;
  if(path.startsWith("timeline/"))return q.id===tl.id?KV+path+JSON.stringify(q):null;
  return path==="satellite"&&tl.m&&q.scene===tl.m.scene?KV+path+tl.id+"|"+tl.m.t+JSON.stringify({...q,scene:0}):null}
 async function api(path,q){
- if(mine.length&&(path==="materials"||path==="nature"||path==="wb"&&q.op==="facts"))q={...q,custom:mine};
+ if(mine.length&&(path==="materials"||path==="nature"||path==="wb"&&["facts","run","spot","tool","worked","cells"].includes(q.op)))q={...q,custom:mine};
  const key=keptKey(path,q),old=key&&await keptGet(key);
  if(old){if(path==="timeline/moment")old.scene=-1;return old}          // -1: this run of the program has not built it
  let j;try{j=await ask(path,q)}
@@ -6991,7 +7851,7 @@ VIEWS.forEach(([k,n])=>{const b=document.createElement("button");b.textContent=n
 const TIP={paint:"",sea:"Turns land into water. Any size works: a lake, an inland sea or a new coast. Large water makes the land around it milder and wetter.",dry:"Turns water into flat land.",unpaint:"Removes painted climates only.",mount:"Builds up natural ridges. Hold still or go over a spot again to make it higher, up to the peak height.",lower:"Wears land down, all the way to sea level if you keep going.",unmount:"Flattens the terrain. Climates and marked areas stay.",avoid:"Marks land where nothing may rise above about 1,000 m.",low:"Marks land that should stay below about 200 m.",unzone:"Removes “No mountains” and “Keep low” marks only.",erase:"Removes climates, mountains and marks."};
 function setTool(t){tool=t;$$("[data-tool]").forEach(b=>b.classList.toggle("on2",b.dataset.tool===t));$("#hRow").hidden=t!=="mount";$("#sRow").hidden=t!=="mount"&&t!=="lower";$("#toolT").textContent=TIP[t];$("#toolT").hidden=!TIP[t];moveMode=null;
  refresh();if(t==="paint")fresh()}
-function setView(v){view=v;if(!mouse)$("#info").textContent="";tAdding=false;driftHide();refresh();if(v==="sat")loadSat();if(v==="travel")loadTravel();if(picking())loadPick();if(v==="natural"||v==="species")fresh()}
+function setView(v){view=v;if(!mouse)$("#info").textContent="";tAdding=false;driftHide();refresh();if(v==="sat")loadSat();if(v==="travel")loadTravel();if(v==="haz"){if(result)delete result.hazFail;loadHaz()}if(picking())loadPick();if(v==="natural"||v==="species")fresh()}
 // Terrain strokes only mark the climate as out of date. It is worked out again when it is needed.
 async function fresh(){if(stale&&W&&!busy)await makeWorld()}
 function setPriority(p){if(busy)return;priority=p;if(W&&(zone.some(v=>v)||hasTerrain())){stale=true;dirty=true;dropResult()}refresh();if(tool==="paint"&&mode==="paint")fresh()}
@@ -7012,13 +7872,13 @@ function refresh(){
  $("#swap").disabled=!W;$("#addH").disabled=!world;$("#hPane").hidden=mode!=="paint"||!himp||(base||terrain()).mount!==himp.ref;$$("[data-move]").forEach(b=>{b.disabled=!ready;b.classList.toggle("on2",b.dataset.move===moveMode);b.setAttribute("aria-pressed",b.dataset.move===moveMode)});$("#sPane").hidden=view!=="sat"||!result;$("#sandWhy").replaceChildren(...(result?.sand?.[mSeed]?.because||[]).map(t=>make("p",t,"mut")));waterUI();travelUI();$("#saveP").disabled=!W;$("#solve").disabled=!ready;$("#dRun").disabled=!ready;$("#exp").disabled=!ready;[...$("#exp").options].forEach(o=>o.disabled=!!o.value&&o.value!=="height"&&o.value!=="bw"&&!result);$("#undo").disabled=!undo.length;$("#clear").disabled=!W;
  $$("#tabs button").forEach(b=>{b.setAttribute("aria-selected",b.dataset.v===view);b.disabled=tl&&/^(paint|species)$/.test(b.dataset.v)?true:b.dataset.v==="paint"?!W:/natural|species/.test(b.dataset.v)?!world:!result;
   if(b.dataset.v==="paint")b.textContent=mode==="fault"?"My faults":mode==="wish"?"My sketch":mode==="shape"?"Black and white":"My painting";if(b.dataset.v==="natural")b.textContent=mode==="fault"?"Without mountains":"Natural climate"});
- $$("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.mode===mode&&!extra()));$("#goMat").setAttribute("aria-pressed",view==="mat");$("#goNat").setAttribute("aria-pressed",view==="nat");$("#goMat").disabled=$("#goNat").disabled=!ready;$("#goTravel").setAttribute("aria-pressed",view==="travel");$("#goTravel").disabled=!ready;const trek=extra()&&!!result||view==="species";pickUI();lifeUI();$("#paintPane").hidden=mode!=="paint"||trek;$("#faultPane").hidden=mode!=="fault"||trek;$("#wishPane").hidden=mode!=="wish"||trek;$("#shapePane").hidden=mode!=="shape"||trek;
+ $$("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.mode===mode&&!extra()));$("#goMat").setAttribute("aria-pressed",view==="mat");$("#goNat").setAttribute("aria-pressed",view==="nat");$("#goMat").disabled=$("#goNat").disabled=!ready;$("#goTravel").setAttribute("aria-pressed",view==="travel");$("#goTravel").disabled=!ready;const trek=extra()&&!!result||view==="species";pickUI();hzUI();lifeUI();$("#paintPane").hidden=mode!=="paint"||trek;$("#faultPane").hidden=mode!=="fault"||trek;$("#wishPane").hidden=mode!=="wish"||trek;$("#shapePane").hidden=mode!=="shape"||trek;
  $("#solve").textContent=mode==="fault"?"Raise mountains":mode==="wish"?"Find my world":mode==="shape"?"Save silhouette":"Build my world";faultUI();sketchUI();
  $$("[data-pri]").forEach(b=>{b.classList.toggle("on2",b.dataset.pri===priority);b.setAttribute("aria-pressed",b.dataset.pri===priority)});
  $("#priT").textContent=priority==="climate"?"Your climates win. The terrain changes to fit them: ground is raised, lowered or carved away where needed.":"Your terrain and marked areas win. The program may add mountains, but never lowers yours.";
  $$("[data-tool]").forEach(b=>b.classList.toggle("on2",b.dataset.tool===tool&&!moveMode));
  $$("#list .cls").forEach((b,i)=>{b.classList.toggle("on",i===sel&&(mode==="wish"?wTool==="climate":tool==="paint")&&!moveMode);b.classList.toggle("no",ready&&mode!=="wish"&&world.never[i])});
- $$("input[type=range]:not(#tlT)").forEach(r=>{if(r.box&&r.box!==document.activeElement)r.box.value=r.value;const o=r.box?r.box.nextElementSibling:r.nextElementSibling;if(o)o.textContent=r.id==="size"?sizeText():/^s(Follow|Isles|Coast)$/.test(r.id)?r.value+"%":r.id==="warming"?(r.value>0?"+":"")+r.value+" °C":r.id==="tilt"?r.value+"°":r.id==="mh"?(+r.value).toLocaleString()+" m":r.id==="ms"?r.value+"%":r.id==="fSpeed"?r.value+" cm/yr":r.id==="hc"||r.id==="hh"?(+r.value).toLocaleString()+" m":r.id==="hw"||r.id==="wMargin"?(+r.value).toLocaleString()+" km":r.id==="hTop"?(+r.value).toLocaleString()+" m":r.id==="wd"||r.id==="td"?r.value+" of 10":r.id==="sMon"?MONTHS[r.value]:r.id==="sIce"?(+r.value?Math.abs(r.value)+(r.value>0?"° more":"° less"):"Normal"):r.id==="mBack"?(+r.value?r.value*10+" Myr":"Off"):r.id==="dt"?(dBack&&+r.value?"-":"")+r.value+" Myr from now":r.value});
+ $$("input[type=range]:not(#tlT,#geoviewer3d-overlay input)").forEach(r=>{if(r.box&&r.box!==document.activeElement)r.box.value=r.value;const o=r.box?r.box.nextElementSibling:r.nextElementSibling;if(o)o.textContent=r.id==="size"?sizeText():/^s(Follow|Isles|Coast)$/.test(r.id)?r.value+"%":r.id==="warming"?(r.value>0?"+":"")+r.value+" °C":r.id==="tilt"?r.value+"°":r.id==="mh"?(+r.value).toLocaleString()+" m":r.id==="ms"?r.value+"%":r.id==="fSpeed"?r.value+" cm/yr":r.id==="hc"||r.id==="hh"?(+r.value).toLocaleString()+" m":r.id==="hw"||r.id==="wMargin"?(+r.value).toLocaleString()+" km":r.id==="hTop"?(+r.value).toLocaleString()+" m":r.id==="wd"||r.id==="td"?r.value+" of 10":r.id==="sMon"?MONTHS[r.value]:r.id==="sIce"?(+r.value?Math.abs(r.value)+(r.value>0?"° more":"° less"):"Normal"):r.id==="mBack"?(+r.value?r.value*10+" Myr":"Off"):r.id==="dt"?(dBack&&+r.value?"-":"")+r.value+" Myr from now":r.value});
  draw()}
 let dpr=1,z=1,ox=0,oy=0,sw=1,sh=1;
 const round=()=>!!world&&world.lonspan>340,wx=x=>round()?((x%W)+W)%W:x;
@@ -7038,14 +7898,8 @@ function drawNow(){if(!W||map.width!==W)return;
  if(tl?.movie){$("#key").hidden=true;if(!tl.play&&tlHeld())viewLegend();drawOver();return}
  const key=$("#key");key.hidden=true;if(!$("#driftImg").hidden)return;
  if(view==="sat"&&!imgs.sat){drawOver();return}
- const pic=imgs[view]||(view==="water"||picking()?imgs.terrain:view==="travel"?imgs.biomes:null);
- if(pic){mc.drawImage(pic,0,0);
-  if((view==="water"||extra())&&veil)mc.drawImage(veil,0,0);
-  if(picking()&&data()){mc.drawImage(veil,0,0);mc.drawImage(pickMap(),0,0);pickLegend()}
-  if(wet&&(view==="water"||$("#wAll").checked&&view!=="sat"))mc.drawImage(wet,0,0);
-  if(view==="water")legend([...(result.water.rivers.length?[[riverColour(),result.water.liquid?`River of ${result.water.liquid}`:"River"],[`repeating-linear-gradient(90deg,${riverColour()} 0 4px,#fff 4px 7px)`,"Often dry"]]:pNow&&!pNow.rain_word?[["transparent","No rivers or lakes: nothing here is liquid"]]:[]),...result.water.names.map(n=>[`rgb(${(result.water.colours||WC)[n.id]})`,`${n.name}, ${n.share<.1?"under 0.1":n.share}% of land`])]);
-  if(view==="travel"&&tLast())legend([[TC.land,"On foot, with pack animals or carts"],[TC.river,"By river boat"],...($("#tShips").value==="none"?[]:[[TC.sea,"By ship (arrows: mostly one way)"]]),...($("#tCur").checked?[[SC[1],"Current carrying warm water away from the equator"],[SC[-1],"Current carrying cold water towards it"],[SC[0],"Current along the equator or the latitude"]]:[])]);
-  viewLegend()}
+ const pic=imgs[view]||(view==="water"||view==="haz"||picking()?imgs.terrain:view==="travel"?imgs.biomes:null);
+ if(pic){composite(mc,pic);mapLegend()}
  else if(bw()){const im=mc.createImageData(W,H),d=new Uint32Array(im.data.buffer);const s=$("#sRough").checked&&sk.drawn;for(let i=0;i<d.length;i++)d[i]=s&&s[i]?(land[i]?0xff4ab0e8:0xff123a5c):land[i]?0xffffffff:0xff000000;mc.putImageData(im,0,0)}
  else{const im=mc.createImageData(W,H),d=im.data,ring=round(),el=i=>mount[i],lit=-.05,show=view==="paint"&&tool==="paint"&&world&&mode==="paint",wish=mode==="wish",pt=wish||mode==="paint";
   for(let i=0,p=0;i<W*H;i++,p+=4){let r=28,g=52,b=74;
@@ -7059,8 +7913,64 @@ function drawNow(){if(!W||map.width!==W)return;
   if(show)legend([["rgb(168,214,178)",C[sel].code+" happens here naturally"],["rgb(214,212,202)","May be possible with mountains or high ground"],["rgb(100,100,102)","Impossible, painting is blocked"]]);
   if(wish&&view==="paint"&&auto)legend([["rgb(176,186,180)","Land the program added"]])}
  drawOver()}
+// The key under the map for the view's picture; the 3D globe shows the same one.
+function mapLegend(){if(picking()&&data())pickLegend();
+  if(view==="water")legend([...(result.water.rivers.length?[[riverColour(),result.water.liquid?`River of ${result.water.liquid}`:"River"],[`repeating-linear-gradient(90deg,${riverColour()} 0 4px,#fff 4px 7px)`,"Often dry"]]:pNow&&!pNow.rain_word?[["transparent","No rivers or lakes: nothing here is liquid"]]:[]),...result.water.names.map(n=>[`rgb(${(result.water.colours||WC)[n.id]})`,`${n.name}, ${n.share<.1?"under 0.1":n.share}% of land`])]);
+  if(view==="travel"&&tLast())legend([[TC.land,"On foot, with pack animals or carts"],[TC.river,"By river boat"],...($("#tShips").value==="none"?[]:[[TC.sea,"By ship (arrows: mostly one way)"]]),...($("#tCur").checked?[[SC[1],"Current carrying warm water away from the equator"],[SC[-1],"Current carrying cold water towards it"],[SC[0],"Current along the equator or the latitude"]]:[])]);
+  viewLegend()}
+function mapKey(v){const el=$("#key"),was=[el.innerHTML,el.hidden],keep=view;view=v;el.innerHTML="";
+ try{mapLegend();return[...el.children]}finally{view=keep;[el.innerHTML,el.hidden]=was}}
 const bw=()=>mode==="shape"&&view==="paint";
+// ---- natural hazards (hazards.py): one map at a time, of how often or how strong ----
+let hzKey="quake",hzBy="rate";
+const hzData=()=>result?.haz?.[hzKey];
+// The last step's words say what the colours are; [from, words, colour], the most often first.
+const HZ_OFTEN=[[10,"10 or more a year","#3d0a45"],[1,"1 to 10 a year","#7b1450"],[.1,"once in 1 to 10 years","#b4233c"],[.01,"once in 10 to 100 years","#e2612b"],[.001,"once in 100 to 1,000 years","#f2a43c"],[0,"rarer than once in 1,000 years","#fbe08a"]];
+const HZ_STRONG=["#fbe08a","#e2612b","#b4233c","#3d0a45"];
+const hzNum=v=>v>=100?Math.round(v).toLocaleString():+v.toPrecision(2)+"";
+const hzEvery=r=>!(r>0)?"none here":r>=1?`about ${hzNum(r)} a year`:`about once in ${hzNum(1/r)} years`;
+function hzRange(d){if(d.range)return d.range;let lo=Infinity,hi=0;for(const v of d.strength)if(v>0){if(v<lo)lo=v;if(v>hi)hi=v}return d.range=[lo===Infinity?0:lo,hi]}
+async function getHaz(){const r=result,key=hzKey;r.haz=r.haz||{};if(r.haz[key])return;if(stale)await newWorld();r.matF=r.matF||await matFaults();
+ const j=await api("hazards",{scene:r.scene,faults:r.matF,key,age:tl?.m?.t}),grid=s=>new Float32Array(dec(s).buffer);
+ j.rate=grid(j.rate);j.strength=grid(j.strength);j.local=j.local.map(([n,s])=>[n,grid(s)]);r.haz[key]=j}
+async function loadHaz(){if(!result||busy)return;if(hzData()){refresh();return}const r=result,key=hzKey;await work("Working out the hazards",async()=>{try{await getHaz()}catch(e){r.hazFail=key;throw e}})}
+const hzCell=(d,x,y)=>{const la=world.lat[Math.min(H-1,Math.max(0,y|0))];let a=0,b=d.h-1;while(b-a>1){const m=(a+b)>>1;if(d.lat[m]>la)a=m;else b=m}
+ return(Math.abs(d.lat[a]-la)<=Math.abs(d.lat[b]-la)?a:b)*d.w+Math.min(d.w-1,Math.max(0,Math.floor(x*d.w/W)))};
+function hzPicture(){const d=hzData(),k=`${hzBy} ${W} ${H}`;if(d.pic&&d.picKey===k)return d.pic;
+ const c=d.pic=document.createElement("canvas");c.width=W;c.height=H;d.picKey=k;const g=c.getContext("2d"),im=g.createImageData(W,H),px=new Uint32Array(im.data.buffer),[lo,hi]=hzRange(d);
+ const code=s=>{const[r,gr,b]=hex(s);return(r|gr<<8|b<<16|215<<24)>>>0},often=HZ_OFTEN.map(q=>code(q[2])),strong=HZ_STRONG.map(code),row=[],col=[];
+ for(let y=0;y<H;y++)row[y]=hzCell(d,0,y);for(let x=0;x<W;x++)col[x]=Math.min(d.w-1,Math.floor(x*d.w/W));
+ for(let y=0,i=0;y<H;y++)for(let x=0;x<W;x++,i++){const c0=row[y]+col[x],r=d.rate[c0];if(!(r>0))continue;
+  px[i]=hzBy==="rate"?often[HZ_OFTEN.findIndex(q=>r>=q[0])]:strong[Math.min(3,Math.floor(4*(d.strength[c0]-lo)/(hi-lo||1)))]}
+ g.putImageData(im,0,0);return c}
+function hzLegend(){const d=hzData();if(!d)return;const[lo,hi]=hzRange(d),step=(hi-lo)/4;
+ if(!d.can)return legend([["transparent",`${esc(d.name)}: none on this world. ${esc(d.reason)}`]]);
+ const bins=hzBy==="rate"?HZ_OFTEN.filter((q,n)=>d.rate.some(r=>r>0&&r>=q[0]&&!(n&&r>=HZ_OFTEN[n-1][0]))).map(q=>[q[2],q[1]])
+  :HZ_STRONG.map((c,n)=>[c,step?`${hzNum(lo+n*step)} to ${hzNum(lo+(n+1)*step)}`:hzNum(hi)]);
+ legend([["transparent",`<b>${esc(d.name)}</b>: ${hzBy==="rate"?"how often ("+esc(d.what)+")":"how strong ("+esc(d.unit)+")"}`],...bins,["transparent",hzBy==="rate"?`Strongest: ${hzNum(hi)} (${esc(d.unit)})`:"No colour: none there"]])}
+function hzLines(d,i){return d.local.map(([n,g])=>`${n[0].toUpperCase()+n.slice(1)}: ${hzNum(g[i])}`)}
+function hzTip(x,y,head){const d=hzData(),i=hzCell(d,x,y);if(!d.can)return`${head}<br><b>${esc(d.name)}</b>: none. ${esc(d.reason)}`;
+ return`${head} · <b>${esc(d.name)}</b>: ${hzEvery(d.rate[i])}${d.rate[i]>0?` · ${esc(d.unit)}: ${hzNum(d.strength[i])}`:""}<br>${hzLines(d,i).slice(0,2).map(esc).join(" · ")}${d.local.length?" · ":""}<span class="sure">${esc(d.sure)}</span>`}
+function hzSpot(){const d=hzData(),box=$("#hzSpot");if(!d||!mark||!d.can)return box.replaceChildren();
+ const x=Math.min(W-1,mark[0]*W|0),y=Math.min(H-1,mark[1]*H|0),i=hzCell(d,x,y),la=world.lat[y],lo=(mark[0]-.5)*world.lonspan;
+ box.replaceChildren(make("h2",`At ${Math.abs(la).toFixed(0)}°${la<0?"S":"N"} ${Math.abs(lo).toFixed(0)}°${lo<0?"W":"E"}`),
+  make("p",`${d.name}: ${hzEvery(d.rate[i])}.`+(d.rate[i]>0?` ${d.unit[0].toUpperCase()+d.unit.slice(1)}: ${hzNum(d.strength[i])}.`:"")),...hzLines(d,i).map(t=>make("p",t,"mut")),make("p","How sure: "+d.sure+".","mut"))}
+function hzUI(){const on=view==="haz"&&!!result;$("#hzPane").hidden=!on;if(!on)return;const d=hzData(),any=d||Object.values(result.haz||{})[0];
+ if(!d&&!busy&&result.hazFail!==hzKey)setTimeout(loadHaz);
+ const had=document.activeElement?.dataset?.hz;
+ $("#hzList").replaceChildren(...(any?.keys||[]).map(([k,n,can])=>{const b=make("button",can?n:n+" (none here)",k===hzKey?"on2":null,()=>{hzKey=k;delete result.hazFail;refresh();loadHaz()});b.dataset.hz=k;b.setAttribute("aria-pressed",k===hzKey);return b}));
+ if(had)$(`#hzList [data-hz=${had}]`)?.focus();
+ $$("[data-hzby]").forEach(b=>{b.classList.toggle("on2",b.dataset.hzby===hzBy);b.setAttribute("aria-pressed",b.dataset.hzby===hzBy)});
+ $("#hzWhy").replaceChildren(...(d?[make("p",d.can?`Mapped: ${d.what}. How sure: ${d.sure}.`:`None on this world: ${d.reason}`),...(d.can?d.because.map(t=>make("p",t,"mut")):[])]:[make("p","Reading…","mut")]));
+ $("#hzNever").replaceChildren(...(d?.never.length?[make("h2","Cannot happen here"),...d.never.map(([n,why])=>make("p",`${n}: ${why}`,"mut"))]:[]));hzSpot()}
+$$("[data-hzby]").forEach(b=>b.onclick=()=>{hzBy=b.dataset.hzby;refresh()});
+function composite(g,pic){g.drawImage(pic,0,0);
+ if((view==="water"||extra())&&veil)g.drawImage(veil,0,0);
+ if(view==="haz"&&hzData())g.drawImage(hzPicture(),0,0);
+ if(picking()&&data()){g.drawImage(veil,0,0);g.drawImage(pickMap(),0,0)}
+ if(wet&&(view==="water"||$("#wAll").checked&&view!=="sat"))g.drawImage(wet,0,0)}
 function viewLegend(){
+ if(view==="haz")hzLegend();
  if(view==="terrain")legend([[`rgb(${pNow?.lowland||[112,150,98]})`,"Lowland"],["rgb(186,146,98)","2,000 m"],["rgb(150,138,134)","4,000 m"],["#fff","Above 5,500 m"]]);
  if(view==="biomes")legend(B.filter((b,i)=>result.biomes.has(i)).map(([n,c])=>[`rgb(${c})`,n]));
  if(view==="rain")legend(pNow&&!pNow.rain_word?[["rgb(247,236,206)","No rain: nothing here is liquid"]]:[["rgb(226,214,160)",`250 mm of ${pNow?.rain_word||"rain"} a year`],["rgb(170,208,158)","500 mm"],["rgb(92,178,168)","1,000 mm"],["rgb(40,116,168)","2,000 mm"]]);
@@ -7165,7 +8075,7 @@ function stroke(a,b){if(mode==="shape"&&sTool==="push"){pushStroke(a,b);dirty=tr
 const touch=new Map;let pan=null,pinch=null,space=false;
 function startPan(e,tap){over.setPointerCapture(e.pointerId);pan={x:e.clientX,y:e.clientY,ox,oy,tap,moved:false};over.style.cursor="grabbing"}
 function abandon(){lasso=push=null;if(down){down=false;const u=undo.pop();if(u)unsnap(u)}mv=null;if(tDrag){stops=tDrag.before;tDrag=null}if(drag){if(drag.t==="new"){draft.pts.pop();if(!draft.pts.length)draft=null}else if(drag.moved)faults=drag.before.faults;drag=null}pan=null;refresh()}
-function endPan(){const p=pan;pan=null;over.style.cursor="";if(p&&!p.moved&&p.place&&!(view==="nat"&&pk().home))return tlPlace(p.place);if(p&&!p.moved&&(p.home||p.place)){const q=p.home||p.place,y=q[1]/H;if(y>=0&&y<=1)homePick((((q[0]%W)+W)%W)/W,Math.min(.9999,y));return}if(p&&!p.moved&&p.at)return addStop(p.at);if(p&&!p.moved&&p.tap)say(p.tap,3000)}
+function endPan(){const p=pan;pan=null;over.style.cursor="";if(p&&!p.moved&&p.place&&!(view==="nat"&&pk().home))return tlPlace(p.place);if(p&&!p.moved&&(p.home||p.place)){const q=p.home||p.place,y=q[1]/H;if(y>=0&&y<=1)homePick((((q[0]%W)+W)%W)/W,Math.min(.9999,y));return}if(p&&!p.moved&&p.at)return addStop(p.at);if(p&&!p.moved&&p.pick){const y=p.pick[1]/H;if(y>=0&&y<1){mark=[((p.pick[0]/W)%1+1)%1,y];drawOver();if(view==="haz")hzSpot()}}if(p&&!p.moved&&p.tap)say(p.tap,3000)}
 over.addEventListener("wheel",e=>{e.preventDefault();if(!W||busy)return;const r=over.getBoundingClientRect(),d=e.deltaY*(e.deltaMode===1?30:1);zoomTo(z*Math.exp(-Math.max(-120,Math.min(120,d))*(e.ctrlKey?.01:.002)),e.clientX-r.left,e.clientY-r.top);mouse=pos(e);drawOver()},{passive:false});
 over.oncontextmenu=e=>e.preventDefault();
 $("#zIn").onclick=()=>zoomTo(z*1.5);$("#zOut").onclick=()=>zoomTo(z/1.5);$("#zFit").onclick=()=>fitView();function fitView(){ox=NaN;z=1;scale=fit();place();drawOver()}
@@ -7178,7 +8088,7 @@ over.onpointerdown=e=>{if(!world||busy)return;
  if(tl){startPan(e);pan.place=pos(e);return}
  if(view==="travel"&&result){tDown(e);return}
  if(view==="nat"&&pk().home){startPan(e);pan.home=pos(e);return}
- if(view!=="paint"){startPan(e,mode==="fault"?"Switch to “My faults” to edit the lines.":"Switch to “My painting” to change the map.");return}
+ if(view!=="paint"){startPan(e,mode==="fault"?"Switch to “My faults” to edit the lines.":"Switch to “My painting” to change the map.");pan.pick=pos(e);return}
  if(moveMode)return moveDown(e);
  if(mode==="fault")return fDown(e); if(sketching())return sketchDown(e); over.setPointerCapture(e.pointerId);snap();if(shores()){makeGrain();land=land.slice();if(fland)fland=fland.slice()}if(sculpts()){makeGrain();cov=new Float32Array(W*H);crest=new Float32Array(W*H);}down=true;blocked=placed=0;last=point(e);stroke(last,last);
  clearInterval(holdT);if(sculpts())holdT=setInterval(()=>{if(down)stroke(last,last);else clearInterval(holdT)},70)};
@@ -7201,7 +8111,8 @@ function info(){const el=$("#info");if(!mouse||!world){return}
  const x=Math.floor(wx(mouse[0])),y=Math.floor(mouse[1]);if(x<0||y<0||x>=W||y>=H)return;
  if(bw()){el.textContent=`Pixel ${x}, ${y} of ${W} × ${H} · ${land[y*W+x]?"land":"sea"}`;return}
  if(mode==="wish"&&view==="paint"){const k=paint[y*W+x],n=k<C.length?C[k]:null;el.innerHTML=n?`<b>${n.code} ${n.name}</b> · needs ${n.need}`:land[y*W+x]?auto&&auto[y*W+x]?"Land the program added, any climate":"Land, any climate":"Sea"+(wTool==="climate"?`<br>${C[sel].code} needs ${C[sel].need}`:"");return}const la=world.lat[y],i=y*W+x,lt=Math.abs(la).toFixed(1)+"°"+(la>=0?"N":"S");
- const done=result&&["climate","biomes","sat","terrain","water","travel","mat","nat","rain","temp"].includes(view);
+ const done=result&&["climate","biomes","sat","terrain","water","travel","mat","nat","rain","temp","haz"].includes(view);
+ if(view==="haz"&&hzData()){el.innerHTML=hzTip(x,y,lt+((result.land||land)[i]?"":", sea"));return}
  if(!(done&&result.land||land)[i]){if(view==="nat"&&data()&&picked().some(m=>m.sea)){el.innerHTML=pickAt(x,y,lt+", sea",true);return}el.innerHTML=lt+", sea"+(done?currentAt(i):"")+(view==="travel"?travelAt(x,mouse[1]):"");return}
  const g=done?result.g:mode==="fault"?world.bare:world.g,c=cellOf[i];let k=done?result.final[c]:g.k[c];if(k<0){el.innerHTML=lt+", coast";return}
  let s=`${lt} · ${done?"Final":mode==="fault"?"Without mountains the":"Natural"} climate${!done&&mode==="fault"?" is":""} <b>${C[k].code} ${C[k].name}</b> · coldest month ${g.tmin[c]} °C, hottest ${g.tmax[c]} °C · ${rainSays(g.rain[c])} a year`;
@@ -7242,6 +8153,8 @@ $("#clear").onclick=async()=>{snap();if(sketching()){land=new Uint8Array(W*H);is
 addEventListener("keydown",e=>{if(view==="species"||tl)return;
  if((e.ctrlKey||e.metaKey)&&e.key==="z"&&!busy&&!/number/.test(e.target.type)){e.preventDefault();$(view==="travel"?"#tUndo":mode==="fault"?"#fUndo":"#undo").click();return}
  if(picking())return;
+ if(view==="haz"){const d=hzData(),move={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];if(!d||!move||/INPUT|SELECT|TEXTAREA/.test(e.target.tagName))return;e.preventDefault();
+  const was=mark||[.5,.5],step=e.shiftKey?5:1;mark=[((was[0]+move[0]*step/d.w)%1+1)%1,Math.max(0,Math.min(.999,was[1]+move[1]*step/d.h))];mouse=[mark[0]*W,mark[1]*H];info();drawOver();hzSpot();return}
  if(view==="travel"){if(busy||/INPUT|SELECT|BUTTON/.test(e.target.tagName))return;if(e.key==="Escape"){if(tAdding)tDone();else{tOn=-1;refresh()}}else if(/Delete|Backspace/.test(e.key)&&stops[tOn]){e.preventDefault();$("#tDel").click()}return}
  if(mode==="fault"&&!busy&&!/INPUT|SELECT|BUTTON/.test(e.target.tagName)||mode==="fault"&&draft&&!busy){if(e.key==="Enter"&&draft){e.preventDefault();finish()}else if(e.key==="Escape"){draft=null;pSel=fSel=-1;refresh()}else if(/Delete|Backspace/.test(e.key)&&!draft){e.preventDefault();removeSel()}}});
 
@@ -7482,13 +8395,16 @@ const lifeBox=()=>{const r=$("#life").getBoundingClientRect(),k=Math.max(.01,Mat
 function lifeUI(){const on=view==="species"&&!!world;$("#life").hidden=$("#lPane").hidden=$("#lTreeBox").hidden=!on;if(!tl){$("#fw").hidden=!on;if(on){fwSeat($("#lTreeBox"));fwDraw()}}if(!on){lifeStop();return}
  kSeat($("#lTree"));
  $("#lOwn").hidden=!!specs.length;$("#lDel").disabled=!specs[lSel];$("#lRun").disabled=!specs.length;$("#lPlay").disabled=!life;
- const c=$("#life"),{r,k,x,y}=lifeBox(),d=Math.max(1,devicePixelRatio||1);c.width=Math.round(r.width*d);c.height=Math.round(r.height*d);const g=c.getContext("2d");g.setTransform(d,0,0,d,0,0);g.drawImage(lifePicture(1440,720,4/k),x,y,360*k,180*k)}
+ const c=$("#life"),{r,k,x,y}=lifeBox(),d=Math.max(1,devicePixelRatio||1);c.width=Math.round(r.width*d);c.height=Math.round(r.height*d);const g=c.getContext("2d");g.setTransform(d,0,0,d,0,0);g.drawImage(lifePicture(1440,720,4/k),x,y,360*k,180*k);
+ if(mark&&world){const[lat,lon]=lonLatOf(...mark);for(const[colour,width]of[["#fff",5],["#111",2]]){g.strokeStyle=colour;g.lineWidth=width;g.beginPath();g.arc(x+(lon+180)*k,y+(90-lat)*k,12,0,7);g.stroke()}}}
 new ResizeObserver(()=>{if(!$("#life").hidden)lifeUI()}).observe($("#stage"));
 function lifeAt(e){const{r,k,x,y}=lifeBox(),lon=(e.clientX-r.left-x)/k-180,lat=90-(e.clientY-r.top-y)/k;return Math.abs(lon)<180&&Math.abs(lat)<90?[lat,lon]:null}
-$("#life").onclick=e=>{const at=lifeAt(e),s=specs[lSel];if(!at)return;if(fwPicking){fwPicking=false;fwSpot=at.map(v=>Math.round(v*10)/10);$("#fwLat").blur();fwDraw();return}if(!s){say("Make a species first: press “New species”.",4000);return}s.lat=Math.round(at[0]*10)/10;s.lon=Math.round(at[1]*10)/10;s.start=+$("#lt").value;
+$("#life").onclick=e=>{const at=lifeAt(e),s=specs[lSel];if(!at)return;if(world){mark=mapSpot(...at);lifeUI()}if(fwPicking){fwPicking=false;fwSpot=at.map(v=>Math.round(v*10)/10);$("#fwLat").blur();fwDraw();return}if(!s){say("Make a species first: press “New species”.",4000);return}s.lat=Math.round(at[0]*10)/10;s.lon=Math.round(at[1]*10)/10;s.start=+$("#lt").value;
  // Keep showing this time's ground, so the next click lands on what is on screen.
  lBase=life?life.bg[$("#lt").value/5]:lBase;const base=lBase;lifeEdited();lBase=base;lifeForm()};
-$("#life").onpointermove=e=>{const at=lifeAt(e);if(!at){$("#info").textContent="";return}const cell=Math.floor((90-at[0])/2)*180+Math.floor((at[1]+180)/2),here=life?Object.entries(life.out.steps[$("#lt").value/5].ranges).filter(([id,q])=>q.includes(cell)&&lifeShown($("#lt").value/5,id)).map(([id])=>life.out.tree[id].name):[];
+// The species living at a place at the time shown.
+function lifeHere(lat,lon){const cell=Math.floor((90-lat)/2)*180+Math.floor((lon+180)/2);return life?Object.entries(life.out.steps[$("#lt").value/5].ranges).filter(([id,q])=>q.includes(cell)&&lifeShown($("#lt").value/5,id)).map(([id])=>life.out.tree[id].name):[]}
+$("#life").onpointermove=e=>{const at=lifeAt(e);if(!at){$("#info").textContent="";return}const here=lifeHere(...at);
  $("#info").textContent=`${Math.abs(at[0]).toFixed(0)}°${at[0]<0?"S":"N"} ${Math.abs(at[1]).toFixed(0)}°${at[1]<0?"W":"E"}${here.length?" · "+here.join(", "):""}`};
 $("#life").onpointerleave=()=>$("#info").textContent="";
 function lifeTree(){const big=$("#kBig").open&&!tl;if($("#kBig").open&&!tl&&!life)$("#kBigInfo").textContent="Press “Run the history” to see it.";kSeat($("#lTree"));if(!life){fwDraw();return}
@@ -7830,7 +8746,7 @@ async function tlPlay(from,to){const T=tl;if(!T)return;const button=$("#tlPlay")
   const load=()=>filmLoad().catch(e=>{failed=e});load();
   for(let was=performance.now();mine()&&!failed&&T.T<=stop;){const now=await new Promise(requestAnimationFrame),dt=Math.max(0,now-was);was=now;if(!mine())break;
    if(!filmReady(T.T)){if(!started)$("#tlWhen").textContent="Preparing the movie…";if(!T.film.loading)load();continue}
-   if(!started){started=true;tlBlank();began=performance.now();glide(began,1,0);T.movie=true;$("#key").hidden=true;if(window.GeoViewer3D?.isOpen()&&filmGlobe())await window.GeoViewer3D.open(T.film.color,T.film.high,()=>$("#tlPlay").click());was=performance.now()}
+   if(!started){started=true;tlBlank();began=performance.now();glide(began,1,0);T.movie=true;$("#key").hidden=true;if(window.GeoViewer3D?.isOpen()&&filmGlobe())await openGlobe(T.film.color,T.film.high,globeOpts(false));was=performance.now()}
    else{times.push(dt);if(T.T>=stop)break;
     if(now>=held){let next=GeoMovie.advance(T.film.head,T.T,Math.min(dt,100)/1000,+$("#tlSpeed").value);
      if(T.T<T.now-1e-6&&next>=T.now){next=T.now;held=now+HOLD}      // rest on today before going on
@@ -8044,12 +8960,65 @@ $("#rKind").addEventListener("change",surpriseTexts);surpriseTexts();
 // What follows from the planet's numbers, and what does not add up.
 function showPlanet(p){pNow=p;const box=$("#pInfo"),held=box.contains(document.activeElement)&&document.activeElement.dataset.life;box.hidden=!p;B.forEach((b,i)=>{b[0]=p?p.biomes[i]:BNAMES[i];b[1]=p?.biome_colours?.[i]||BCOL[i]});if(!p){box.innerHTML="";return}
  box.innerHTML=`<h2>This planet</h2>${p.kind?`<p>${p.kind}</p>`:""}<p>Gravity ${p.gravity.toFixed(2)} g · about ${Math.round(p.mean_temp)} °C · ${p.seas[0].toLowerCase()}</p>`
-  +lifeSays(p)+(gen?`<p><button data-whatif>What changes if...</button>${planetBack.length?" <button data-unplanet>Undo planet change</button>":""}</p>`:"")+p.warnings.map((w,i)=>`<p class="warn">${w.problem} ${w.fix}</p><button data-fix="${i}">Apply this fix</button>`).join("")
+  +lifeSays(p)+(gen?skySays(p):"")+(gen?`<p><button data-whatif>What changes if...</button>${planetBack.length?" <button data-unplanet>Undo planet change</button>":""}</p>`:"")+p.warnings.map((w,i)=>`<p class="warn">${w.problem} ${w.fix}</p><button data-fix="${i}">Apply this fix</button>`).join("")
   +`<details><summary>Weather and life</summary>${[...p.weather,...p.creatures].map(w=>`<p><b>${w.name}.</b> ${w.because}</p>`).join("")}</details><details><summary>Why it is like this</summary>${Object.values(p.because).map(t=>`<p>${t}</p>`).join("")}<p>The climate maps follow its temperature (from 220 °C colder to 2000 °C warmer than Earth), tilt and size. Its day length only counts in the lines above.</p></details>`;
- $$("[data-fix]").forEach(b=>b.onclick=()=>generate({...gen,...p.warnings[b.dataset.fix].change}));
+ // a fix that only touches the sky keeps the hand-made ground; any other makes the world again
+ $$("[data-fix]").forEach(b=>b.onclick=()=>{const c=p.warnings[b.dataset.fix].change;if(gen&&Object.keys(c).every(k=>k==="moons"||k==="rings"||k==="rotation_hours"))return skyTo(c);generate({...(gen?.surprise&&{moons:[],rings:false}),...gen,...c})});
+ skyWire(box);
  $$("[data-life]").forEach(b=>b.onclick=()=>changeLife(b.dataset.life));
  $$("[data-whatif]").forEach(b=>b.onclick=wiOpen);$$("[data-unplanet]").forEach(b=>b.onclick=undoPlanet);
  if(held)(box.querySelector(`[data-life="${held}"]`)||box.querySelector("[data-life]"))?.focus()}
+// ---- moons and rings: closed until asked for ----
+let skyOpen=new Set;
+const MOON_F={mass:["Mass (Moon = 1)",1],distance:["Distance (Moon = 1)",1],eccentricity:["Out of round (0 to 0.99)",.0549],tilt:["Orbit tilt (°)",5.14],density:["Density (Moon = 1)",1]},
+ RING_F={inner:["Inner edge (planet radii)",1.2],outer:["Outer edge (planet radii)",2.3],depth:["Thickness (optical depth)",.5]};
+const g3=v=>+(+v).toPrecision(3);
+const skyMore=(key,head,body)=>`<details data-sky="${key}"${skyOpen.has(key)?" open":""}><summary>${head}</summary>${body}</details>`;
+const skyLine=(text,why,sure,key)=>`<p>${text} <span class="sure">${sure}</span></p>`+skyMore(key,"Why?",`<p class="mut">${why}</p>`);
+const skyFields=(spec,now)=>Object.entries(spec).map(([k,[label,d]])=>`<label class="r"><span>${label}</span><input type="number" step="any" name="${k}" value="${g3(now[k]??d)}" data-was="${g3(now[k]??d)}"></label>`).join("");
+// the next moon added: small, and inside the others, where there is room
+const newMoon=list=>({mass:.2,distance:g3(list.length?Math.min(...list.map(m=>m.distance??1))*.4:.6)});
+function skySays(p){const list=gen.moons||[],ms=p.moons||[],s=p.sky_system,ring=s?.rings,n=list.length;let out="";
+ if(p.because.moons)out+=`<p class="mut">${p.because.moons}</p>`;
+ if(s){const t=s.tide,why=s.because,sure=s.sure;
+  out+=skyLine(t?`Tides in open sea: ${g3(t.usual_m)} m, ${g3(t.neap_m)} to ${g3(t.spring_m)} m over the month`:"No tides move here",why.tide,sure.tide,"tide")
+   +skyLine(!ms.length?"No moons":ms.length===1?`A month lasts ${g3(ms[0].month_days)} days`:`Months last ${ms.map(m=>g3(m.month_days)).join(", ")} days`,ms.map(m=>`${m.name}: ${m.because.month_days} ${m.because.phases_days}`).join("<br>")||"Nothing circles the planet, so there is no month.",ms[0]?.sure.month_days||"known on Earth","month");
+  const total=ms.filter(m=>m.eclipse.startsWith("total")).reduce((a,m)=>a+m.eclipses_per_year,0);
+  out+=skyLine(!ms.length?"No moon eclipses":total?`About ${g3(total)} total solar eclipses a year somewhere`:"No total solar eclipses",ms.map(m=>`${m.name}: ${m.because.eclipses_per_year}`).join("<br>")||"There is no moon to cover the star.",ms[0]?.sure.eclipses_per_year||"known on Earth","eclipse")
+   +skyLine(`Moons warm the ground by ${g3(p.moon_heat||0)} W/m²`,why.heat+" That heat counts for life under the surface.",sure.heat,"heat")
+   +skyLine(!s.day_ms_per_century?"The day is not changing":`The day grows ${g3(Math.abs(s.day_ms_per_century))} ms ${s.day_ms_per_century>0?"longer":"shorter"} a century`,why.day,sure.day,"day")
+   +skyLine(s.tilt_steady?"The tilt is steady":"The tilt can wander over millions of years",why.tilt_steady,sure.tilt_steady,"tilt");
+  if(n>1)out+=skyLine(s.stable?"The moons keep their orbits":"The moons disturb each other",[why.stable,...s.resonances.map(r=>r.because)].join(" "),sure.stable,"stable")}
+ out+=list.map((m,i)=>{const q=ms.find(x=>x.name===`Moon ${i+1}`),against=m.direction==="against";
+  return skyMore("m"+i,`Moon ${i+1}${q?` · ${g3(q.month_days)} days`:" · torn apart or lost"}`,
+   (q?`<p class="mut">${g3(2*q.radius_km)} km wide, ${g3(q.size_deg)}° in the sky. Tide ${g3(q.tide_range_m)} m. Moves ${g3(Math.abs(q.drift_cm_yr))} cm a year ${q.drift_cm_yr<0?"inwards":"outwards"}${q.ends?`, ${q.ends.what} in ${q.ends.billion_years} billion years`:""}.</p>`
+     +skyMore("mw"+i,"Why?",`<p class="mut">${["size_deg","rises_every_hours","tide_range_m","heat_w_m2","drift_cm_yr","limits"].map(k=>`${q.because[k]} <span class="sure">${q.sure[k]}</span>`).join("<br>")}</p>`):"")
+   +`<form data-moon="${i}">${skyFields(MOON_F,m)}<label class="r"><span>Goes round</span><select name="direction"><option value="with">with the spin</option><option value="against"${against?" selected":""}>against the spin</option></select></label>
+    <div class="tools"><button>Change</button><button type="button" data-copy="${i}">Copy</button><button type="button" data-remove="${i}">Remove</button></div></form>`)}).join("");
+ out+=`<div class="tools"><button data-moonadd>Add a moon</button><button data-earthmoon>Give it Earth's Moon</button></div>
+  <label class="mut"><input type="checkbox" data-rings${gen.rings?" checked":""}> Rings</label>`;
+ if(ring){const w=ring.cools_c;out+=skyLine(w>=.5?`Ring shadow: winters up to ${Math.round(w)} °C colder`:"The ring casts next to no shadow",ring.because+" The climate maps include it.",ring.sure,"ring")}
+ if(gen.rings)out+=skyMore("ringsize","Ring size",`<form data-ringform>${skyFields(RING_F,gen.rings===true?{}:gen.rings)}<div class="tools"><button>Change</button></div></form>`);
+ return skyMore("sky",`Moons and rings · ${n||"no"} moon${n===1?"":"s"}${gen.rings?", rings":""}`,out)}
+function skyWire(box){if(!gen)return;const list=()=>(gen.moons||[]).map(m=>({...m}));
+ box.querySelectorAll("[data-sky]").forEach(d=>d.ontoggle=()=>d.open?skyOpen.add(d.dataset.sky):skyOpen.delete(d.dataset.sky));
+ const on=(sel,fn)=>box.querySelectorAll(sel).forEach(b=>b.onclick=()=>skyTo({moons:fn(b,list())}));
+ on("[data-moonadd]",(b,l)=>[...l,newMoon(l)]);on("[data-earthmoon]",(b,l)=>[...l,{}]);
+ on("[data-copy]",(b,l)=>{const m=l[b.dataset.copy];return[...l,{...m,distance:g3((m.distance??1)*.4)}]});
+ on("[data-remove]",(b,l)=>l.filter((m,i)=>i!==+b.dataset.remove));
+ // only the fields that were changed are set; the rest stay exactly as they are
+ const typed=f=>Object.fromEntries([...f.elements].filter(e=>e.type==="number"&&e.value!==""&&e.value!==e.dataset.was).map(e=>[e.name,+e.value]));
+ box.querySelectorAll("form[data-moon]").forEach(f=>f.onsubmit=e=>{e.preventDefault();const l=list(),i=+f.dataset.moon;l[i]={...l[i],...typed(f),direction:f.elements.direction.value};skyTo({moons:l})});
+ box.querySelectorAll("form[data-ringform]").forEach(f=>f.onsubmit=e=>{e.preventDefault();skyTo({rings:{...(gen.rings===true?{}:gen.rings),...typed(f)}})});
+ const c=box.querySelector("[data-rings]");if(c)c.onchange=()=>skyTo({rings:c.checked})}
+// A change of moons or rings goes the way a kept "What changes if..." does, so it can be undone the same way.
+async function skyTo(change){if(busy||!gen){showPlanet(pNow);return}const next={...gen,...change};
+ // a plain Earth carries no rules of life; changed, it follows the same default as a new world
+ if(!Object.keys(gen).some(k=>!["seed","kind","plates","land","age","mountains"].includes(k)))next.life_rules="adapted";
+ if(tl)tlClose();if(tl)return;const at=document.activeElement,keep=["moonadd","earthmoon","rings"].find(k=>k in(at?.dataset||{}));
+ planetBack.push({gen,coast:null,after:null,land:land.slice(),mount:mount.slice(),paint:paint.slice()});skyOpen.add("sky");
+ if(await planetTo(next,null))lifeBack=[];else planetBack.pop();
+ showPlanet(pNow);$(keep?`#pInfo [data-${keep}]`:'#pInfo [data-sky="sky"]>summary')?.focus()}
 // Life that fits the world: the line about it, and the buttons that work it out anew. Only the life changes.
 let lifeBack=[];
 function lifeSays(p){if(!gen)return"";const l=p.living,adapted=gen.life_rules==="adapted",b=(k,t)=>`<button data-life="${k}">${t}</button>`;
@@ -8069,21 +9038,24 @@ function askNumber(){const t=prompt("Which world? Type a number from 1 to 999999
 $("#gClose").onclick=()=>{genOpen=false;refresh()};
 
 // "What changes if...": one setting moved, shown beside the world as it is. Only "Keep this change" alters anything.
-const WI={radius:["Size (Earth = 1), moves gravity",.3,3,.05],density:["Density (Earth = 1), moves gravity",.4,2,.05],pressure:["Air pressure (Earth = 1)",0,5,.05],rotation_hours:["Day length (hours)",4,240,1],tilt:["Axial tilt (°)",0,90,.5],star_mass:["Star mass (Sun = 1)",.2,1.6,.01],distance:["Distance from the star",.2,3,.01],water_level:["Sea level (m)",-3000,3000,100],liquid:["Liquid"]};
+const WI={radius:["Size (Earth = 1), moves gravity",.3,3,.05],density:["Density (Earth = 1), moves gravity",.4,2,.05],pressure:["Air pressure (Earth = 1)",0,5,.05],rotation_hours:["Day length (hours)",4,240,1],tilt:["Axial tilt (°)",0,90,.5],star_mass:["Star mass (Sun = 1)",.2,1.6,.01],distance:["Distance from the star",.2,3,.01],water_level:["Sea level (m)",-3000,3000,100],liquid:["Liquid"],moons:["Moons"],rings:["Rings"]};
+// what there is to choose from for the settings that are not a number: [words, value sent]
+function wiChoices(k){if(k==="liquid")return PL.liquid.map(v=>[v,v]);const l=gen.moons||[];
+ if(k==="rings")return(gen.rings?[["no rings",false],["wide rings",{inner:1.2,outer:2.3,depth:1.5}]]:[["rings",true],["thick rings",{inner:1.2,outer:2.3,depth:1.5}]]).map(([t,v])=>[t,JSON.stringify(v)]);
+ return[["one more moon",[...l,newMoon(l)]],["Earth's Moon only",[{}]],...(l.length?[["one moon fewer",l.slice(0,-1)],["no moons",[]],["all a quarter nearer",l.map(m=>({...m,distance:g3((m.distance??1)*.75)}))],["all twice as heavy",l.map(m=>({...m,mass:g3((m.mass??1)*2)}))]]:[])].map(([t,v])=>[t,JSON.stringify(v)])}
 let wiTried=null,planetBack=[];
 $("#wiKey").innerHTML=Object.entries(WI).map(([k,v])=>`<option value="${k}">${v[0]}</option>`).join("");
-$("#wiLiq").innerHTML=PL.liquid.map(v=>`<option>${v}</option>`).join("");
 const wiStale=()=>{wiTried=null;$("#wiKeep").hidden=$("#wiMaps").hidden=true;$("#wiOut").replaceChildren();$("#wiStatus").textContent=""};
-function wiPick(){const k=$("#wiKey").value,liquid=k==="liquid",now=liquid?pNow.liquid:pNow.inputs[k];$("#wiRange").hidden=$("#wiNum").hidden=liquid;$("#wiLiq").hidden=!liquid;
- if(liquid)$("#wiLiq").value=now;else{const[,lo,hi,step]=WI[k],r=$("#wiRange");r.step="any";r.min=Math.min(lo,now);r.max=Math.max(hi,now);r.step=step;setR(r,now);$("#wiNum").value=+now.toPrecision(4)}
- $("#wiNow").textContent="Now: "+(liquid?now:+now.toPrecision(4));wiStale()}
+function wiPick(){const k=$("#wiKey").value,liquid=k==="liquid",pick=liquid||k==="moons"||k==="rings",now=liquid?pNow.liquid:k==="moons"?`${(gen.moons||[]).length} moons`:k==="rings"?gen.rings?"rings":"no rings":pNow.inputs[k];$("#wiRange").hidden=$("#wiNum").hidden=pick;$("#wiLiq").hidden=!pick;
+ if(pick){$("#wiLiq").replaceChildren(...wiChoices(k).map(([t,v])=>new Option(t,v)));if(liquid)$("#wiLiq").value=now}else{const[,lo,hi,step]=WI[k],r=$("#wiRange");r.step="any";r.min=Math.min(lo,now);r.max=Math.max(hi,now);r.step=step;setR(r,now);$("#wiNum").value=+now.toPrecision(4)}
+ $("#wiNow").textContent="Now: "+(pick?now:+now.toPrecision(4));wiStale()}
 function wiOpen(){if(busy||!gen||!pNow)return;if(tl)tlClose();if(tl)return;wiPick();$("#wi").showModal();$("#wiKey").focus()}
 $("#wiKey").onchange=wiPick;$("#wiLiq").onchange=wiStale;$("#wiRange").oninput=e=>{$("#wiNum").value=+(+e.target.value).toPrecision(4);wiStale()};$("#wiNum").oninput=e=>{if(e.target.value!=="")$("#wiRange").value=e.target.value;wiStale()};
 $("#wiClose").onclick=()=>$("#wi").close();$("#wi").onkeydown=e=>e.stopPropagation();
-$("#wiForm").onsubmit=async e=>{e.preventDefault();if(busy)return;const k=$("#wiKey").value,v=k==="liquid"?$("#wiLiq").value:$("#wiNum").value;if(v===""){$("#wiStatus").textContent="Type a value first.";return}wiStale();
+$("#wiForm").onsubmit=async e=>{e.preventDefault();if(busy)return;const k=$("#wiKey").value,pick=/^(liquid|moons|rings)$/.test(k),v=pick?$("#wiLiq").value:$("#wiNum").value,said=pick?$("#wiLiq").selectedOptions[0]?.text:v;if(v===""){$("#wiStatus").textContent="Type a value first.";return}wiStale();
  const was=JSON.stringify(gen),from=enc(fland||land);$("#wiGo").disabled=true;$("#wiStatus").textContent="Working out both worlds. This can take a minute in the browser.";
- await work("Working out both worlds",async()=>{try{const j=await api("whatif",{change:{[k]:k==="liquid"?v:+v},land:from,faults,islands:$("#isl").checked,zones:zonesNow(),terrain:enc16(mount)});wiTried={...j,was,from};
-  $("#wiA").src="data:image/png;base64,"+j.before;$("#wiB").src="data:image/png;base64,"+j.after;$("#wiCap").textContent=`With the change: ${j.title.toLowerCase()} ${v}`;$("#wiMaps").hidden=$("#wiKeep").hidden=false;
+ await work("Working out both worlds",async()=>{try{const j=await api("whatif",{change:{[k]:k==="liquid"?v:pick?JSON.parse(v):+v},land:from,faults,islands:$("#isl").checked,zones:zonesNow(),terrain:enc16(mount)});wiTried={...j,was,from};
+  $("#wiA").src="data:image/png;base64,"+j.before;$("#wiB").src="data:image/png;base64,"+j.after;$("#wiCap").textContent=`With the change: ${j.title.toLowerCase()} ${said}`;$("#wiMaps").hidden=$("#wiKeep").hidden=false;
   $("#wiOut").replaceChildren(...j.chain.flatMap(c=>{const list=make("ul");list.append(...c.lines.map(t=>make("li",t)));return[make("h3",c.title),list]}));$("#wiStatus").textContent="Nothing has been changed yet."}
   catch(x){$("#wiStatus").textContent=x.message}});$("#wiGo").disabled=false};
 // The planet settings `next`, on the coast `coast` when the sea moved. Fault lines and hand-made ground stay.
@@ -8108,15 +9080,83 @@ function toGlobe(src,fill){const c=document.createElement("canvas");c.width=2048
  return c}
 const loadViewer=()=>window.GeoViewer3D?Promise.resolve():new Promise((ok,no)=>{const s=document.createElement("script");s.src="static/viewer3d.js";s.onload=ok;s.onerror=()=>{s.remove();no(Error("The 3D globe could not be loaded."))};document.head.append(s)});
 function groundPicture(){const c=document.createElement("canvas");c.width=W;c.height=H;const g=c.getContext("2d"),im=g.createImageData(W,H),d=im.data;for(let i=0,p=0;i<W*H;i++,p+=4){d[p]=d[p+1]=d[p+2]=land[i]?Math.max(1,mount[i]/9000*255):0;d[p+3]=255}g.putImageData(im,0,0);return c}
+// ---- what the 3D globe is told about this world ----
+// The map's columns and rows as a place on the planet, and back (null: the map does not reach there).
+const spanOf=()=>world.lonspan>340?360:world.lonspan,lonLatOf=(x,y)=>[latAt(y),(x-.5)*spanOf()];
+function mapSpot(lat,lon){const x=lon/spanOf()+.5,L=world.lat;if(x<0||x>=1||lat>L[0]+.5||lat<L[L.length-1]-.5)return null;let r=0;while(r<L.length-1&&Math.abs(L[r+1]-lat)<=Math.abs(L[r]-lat))r++;return[x,(r+.5)/L.length]}
+const inWb=()=>document.body.classList.contains("wb"),globeEl=q=>document.querySelector("#geoviewer3d-overlay "+q);
+// The words the flat map shows for the pointer at this place, as map v.
+function mapSays(x,y,v){const keep=[view,mouse],el=$("#info"),was=el.innerHTML;view=v;mouse=[x*W,y*H];el.textContent="";
+ try{info();return el.innerText.split(/\n|\s·\s/).map(t=>t.trim()).map(t=>t.replace(/^[\d.]+°[NS](, |$)/,"")).filter(Boolean)}finally{[view,mouse]=keep;el.innerHTML=was}}
+function seaPicture(){const c=document.createElement("canvas");c.width=W;c.height=H;const g=c.getContext("2d"),im=g.createImageData(W,H),d=im.data;for(let i=0,p=0;i<W*H;i++,p+=4){d[p]=d[p+1]=d[p+2]=land[i]?0:255;d[p+3]=255}g.putImageData(im,0,0);return c}
+// One of the page's maps as a picture, without changing what is on screen.
+function mapPicture(v){const c=document.createElement("canvas");c.width=W;c.height=H;const g=c.getContext("2d"),keep=[view,oc,scale,z,mark,mouse,tSel,tPlan,tOn];let drawn=false;
+ try{view=v;mark=mouse=null;const pic=imgs[v]||(v==="water"||v==="haz"||picking()?imgs.terrain:v==="travel"?imgs.biomes:null);
+  if(pic){composite(g,pic);oc=g;scale=.9;z=1;tSel=tOn=-1;tPlan=null;
+   if(result?.water&&(v==="water"||$("#wAll").checked))drawRivers();if(v==="travel")drawTravel();if(picking()&&data()){if($("#mTrav").checked)drawTravel(true);drawSpots()}}
+  else{drawn=true;drawNow();g.drawImage(map,0,0)}}
+ finally{[view,oc,scale,z,mark,mouse,tSel,tPlan,tOn]=keep;if(drawn)drawNow()}
+ return toGlobe(c,"#1c344a")}
+// Worked out only when its button is first pressed.
+async function globeMap(v){if(v==="species")return lifePicture(2048,1024);
+ if(v==="haz")await getHaz();
+ if(v==="mat"||v==="nat"){const keep=view;view=v;const wait=getPick();view=keep;await wait}
+ if(v==="travel"||(v==="mat"||v==="nat")&&$("#mTrav").checked)await getTravel();
+ return mapPicture(v)}
+const GLOBE_MAPS=["paint","natural","climate","biomes","terrain","water","travel","mat","nat","rain","temp","haz","species"];
+function globeLayers(){const names=Object.fromEntries(VIEWS);
+ return GLOBE_MAPS.filter(v=>tl?imgs[v]||v==="water"&&wet:v==="species"?life:result||v==="paint"||v==="natural").map(v=>({id:v,label:names[v],image:()=>globeMap(v),key:()=>mapKey(v)}))}
+// Marks as pins: the picked place, travel places, the place asked about for food, where species start.
+function globePins(){if(inWb())return GeoWorld.globe().pins;
+ const at=(x,y,label)=>{const[lat,lon]=lonLatOf(x,y);return{lat,lon,label}},out=[];
+ if(view==="travel")stops.forEach(q=>out.push(at(q.x,q.y,q.name)));
+ if(view==="nat"&&homeAt)out.push(at(...homeAt,"Asked about"));
+ if(view==="species")specs.forEach(q=>out.push({lat:q.lat,lon:q.lon,label:q.name+" starts here"}));
+ if(mark)out.push({...at(...mark,"Picked place"),picked:true});
+ return out}
+// still: false while the movie runs, when coasts and places move and only the planet's own look holds.
+function globeOpts(still){const m=tl?.m,p=pNow,sky=p?.colours?.sky,molten=m?.molten>=.5;
+ const o={onPlay:tl?()=>$("#tlPlay").click():null,liquid:molten?"lava":p&&p.liquid_present===false?"none":p?.liquid||"water",
+  pressure:m?.atmosphere.pressure??p?.pressure??1,air:gen?.atmosphere,tilt:+$("#tilt").value,onPick:globePick,pins:[],borders:[],layers:[]};
+ if(sky)o.atmosphere="#"+sky.map(v=>Math.round(v).toString(16).padStart(2,"0")).join("");
+ // in planet radii, as the globe draws them
+ const km=6371*(p?.inputs?.radius||1);o.rings=p?.sky_system?.rings||null;
+ o.moons=(p?.moons||[]).map(m=>({name:m.name,radius:m.radius_km/km,distance:m.distance*384400/km,tilt:m.tilt}));
+ if(still){o.base=result&&view!=="species"?"Satellite":"This map";o.seaMask=toGlobe(seaPicture(),"#fff");o.layers=globeLayers();o.pins=globePins();if(inWb())o.borders=GeoWorld.globe().borders}
+ return o}
+// A click on the globe: the same facts as the flat map gives, each said once, and the same place stays picked there.
+async function globePick(q){const at=mapSpot(q.lat,q.lon);if(!at)return["The map does not reach here."];
+ const v=globeEl('.gv3d-layers [aria-pressed="true"]')?.dataset.layer||view,dry=((!tl&&result?.land)||land)[(at[1]*H|0)*W+(at[0]*W|0)];
+ const says=v==="species"?dry?[]:["sea"]:mapSays(...at,v),high=dry&&q.height&&!says.some(t=>/ground|high/.test(t))?[`ground ${q.height.toLocaleString()} m`]:[];
+ if(inWb()){const more=await GeoWorld.globe().pick(q.lat,q.lon),name=q.pin?.label,town=q.pin?.people!==undefined||more.some(t=>/: [\d,]+ people$/.test(t));
+  // a settlement on the shore is on the coast, not in the sea; its own name is already the title
+  return[...new Set([...(town?[]:high),...says.map(t=>town&&t==="sea"?"coast":t),...more.map(t=>name&&t.startsWith(name+": ")?t.slice(name.length+2):t)])]}
+ mark=at;draw();if(view==="species")lifeUI();window.GeoViewer3D.setOptions({pins:globePins()});
+ if(tl){if(tl.play||!tl.m)return["Pause to see this place at that time."];tl.at=at;await tlPlaceLoad();const out=[];
+  for(const e of $("#tlPlace").children){if(e.textContent.startsWith("How this terrain"))break;if(e.tagName==="P"){const[first,...names]=[...e.childNodes].map(n=>n.textContent.trim());out.push([first,names.join(", ")].filter(Boolean).join(" "))}else if(e.tagName==="DETAILS")out.push(e.firstChild.textContent)}
+  if(!dry&&!out.some(t=>/\bsea\b/i.test(t)))out.unshift("sea");return[...high,...out]}
+ says.push(...high);
+ if(v==="species"&&life){const here=lifeHere(q.lat,q.lon);says.push(here.length?"Lives here: "+here.join(", "):"No larger life here at this time.")}
+ return says}
+// The pointer resting on the globe reads the place, as on the flat map.
+function globeHover(canvas){if(canvas.dataset.tip)return;canvas.dataset.tip=1;const tip=make("div",null,"gTip");tip.hidden=true;globeEl("").append(tip);
+ canvas.addEventListener("pointerleave",()=>tip.hidden=true);canvas.addEventListener("pointerdown",()=>tip.hidden=true);
+ canvas.addEventListener("pointermove",e=>{const q=/([\d.]+)° ([NS]), ([\d.]+)° ([EW])/.exec(globeEl('[data-hud="latlon"]').textContent);tip.hidden=true;if(!q||e.buttons||e.pointerType==="touch"||tl?.play||!world)return;
+  const lat=q[1]*(q[2]==="S"?-1:1),lon=q[3]*(q[4]==="W"?-1:1),at=mapSpot(lat,lon);if(!at)return;const v=globeEl('.gv3d-layers [aria-pressed="true"]')?.dataset.layer||view;
+  const lines=v==="species"?lifeHere(lat,lon):[...mapSays(...at,v),...(inWb()?GeoWorld.globe().names(lat,lon):[])];if(!lines.length)return;
+  const r=canvas.getBoundingClientRect();tip.textContent=lines.slice(0,4).join("\n");tip.hidden=false;tip.style.left=Math.min(e.clientX-r.left+14,r.width-tip.offsetWidth-8)+"px";tip.style.top=Math.min(e.clientY-r.top+14,r.height-tip.offsetHeight-8)+"px"})}
+async function openGlobe(colour,high,opts){const fresh=!window.GeoViewer3D.isOpen();await window.GeoViewer3D.open(colour,high,opts);const c=globeEl("canvas");if(!c)return;globeHover(c);
+ if(fresh){c.focus();const p=opts.pins.find(p=>p.picked);if(p)window.GeoViewer3D.flyTo(p.lat,p.lon)}}
 $("#view3d").onclick=async()=>{
  // While the movie runs, the globe shows its frames and nothing has to be made.
- if(tl?.movie&&(tl.play||tlHeld())){await loadViewer();if(filmGlobe()){if(!tl.play)tlPaint(tl.film.color.getContext("2d"),1440,720,2);await window.GeoViewer3D.open(tl.film.color,tl.film.high,()=>$("#tlPlay").click())}return}
+ if(tl?.movie&&(tl.play||tlHeld())){await loadViewer();if(filmGlobe()){if(!tl.play)tlPaint(tl.film.color.getContext("2d"),1440,720,2);await openGlobe(tl.film.color,tl.film.high,globeOpts(!tl.play))}return}
  work("Preparing the globe",async()=>{await follow(true);if(stale||!world)await newWorld();await loadViewer();let colour=map,high;
- if(view==="species"){const n=$("#lt").value/5;high=new Image;if(life){high.src="data:image/png;base64,"+life.out.heights[n];await high.decode()}else high=toGlobe(groundPicture(),"#000");await window.GeoViewer3D.open(lifePicture(2048,1024),high);return}
+ if(view==="species"){const n=$("#lt").value/5;high=new Image;if(life){high.src="data:image/png;base64,"+life.out.heights[n];await high.decode()}else high=toGlobe(groundPicture(),"#000");await openGlobe(lifePicture(2048,1024),high,globeOpts(true));return}
  if(result){colour=await satPicture({when:"year",clouds:false,ice:0,seed:mSeed});high=new Image;high.src="data:image/png;base64,"+result.height16;await high.decode()}else{drawNow();high=groundPicture()}
  const skin=toGlobe(colour,"#1c344a");if(tl)tlPaint(skin.getContext("2d"),skin.width,skin.height,2);
  if(tl?.play&&tl.movie)return;          // Play was pressed while this was loading: the globe already shows the movie
- await window.GeoViewer3D.open(skin,toGlobe(high,"#000"),tl?()=>$("#tlPlay").click():null)})};
+ const opts=globeOpts(true);if(window.GeoWorld&&inWb())await GeoWorld.globe().live(skin,opts);
+ await openGlobe(skin,toGlobe(high,"#000"),opts)})};
 function newMap(p){if(sure())work("Making an empty map",async()=>{setMap(await api("map",{blank:p}));wishDefaults(true);dirty=false;preset(p==="mercator"?"85,-85,mercator":"90,-90,equirectangular");if(mode==="paint")setTool("dry");await newWorld();
  say({paint:"An empty map. Draw some land first, then paint climates on it.",fault:"An empty map. Faults need land to work on, so draw some in “Draw land” first.",wish:"Pick a climate on the left and draw it anywhere.",shape:"Draw your land in white."}[mode],6000)})}
 $("#new").onchange=e=>{const v=e.target.value;e.target.value="";if(!v||busy)return;v==="random"?(genOpen=true,refresh()):v==="number"?askNumber():newMap(v)};$$("[data-new]").forEach(b=>b.onclick=()=>newMap(b.dataset.new));
@@ -8387,7 +9427,7 @@ function travelPicture(){const c=document.createElement("canvas");c.width=W;c.he
 
 // ---- material distribution ----
 // The page sends the faults that made this world: the user's own, or else the ones that fit the terrain or the coastline.
-let mSeed=0,mSpot=null,mShown="",mDrawn=null;const picking=()=>view==="mat"||view==="nat",extra=()=>view==="travel"||picking();
+let mSeed=0,mSpot=null,mShown="",mDrawn=null;const picking=()=>view==="mat"||view==="nat",extra=()=>view==="travel"||view==="haz"||picking();
 // Materials and natural resources share one panel. on: what is ticked, lay: the layer, kinds: rock types or plant cover instead, mix: how several are shown (null: decide by their number).
 const picks={mat:{on:new Set(["copper"]),lay:1,kinds:false,mix:null},nat:{on:new Set(["forest"]),lay:0,kinds:false,mix:null}},pk=()=>picks[view];
 const KIND={mat:{title:"Material distribution",pick:"Materials",kinds:"Rock types",dep:"Show single deposits",file:"material map",busy:"Looking into the past of the plates and their rocks",kindsT:"The rock at the surface. It decides which materials can form.",none:"No material is well placed here",
@@ -8625,7 +9665,7 @@ def answer(app, path, body):
                "/api/drift/climate": app.drift_climate, "/api/species": app.species,
                "/api/timeline": app.timeline, "/api/timeline/moment": app.moment, "/api/timeline/place": app.place, "/api/timeline/frames": app.frames,
                "/api/wb": app.wb, "/api/domestic": app.domestic, "/api/evolved": app.evolved,
-               "/api/homeland": app.homeland}.get(path)
+               "/api/homeland": app.homeland, "/api/hazards": app.hazards}.get(path)
     if job is None:
         return 404, {}
     try:

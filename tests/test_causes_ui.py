@@ -41,7 +41,7 @@ def tried(world, change):
 
 def test_double_gravity_tells_a_chain_and_keeps_nothing(world):
     out, chain = tried(world, {"radius": 2})
-    assert list(chain) == ["Planet", "Climate on the map", "Rivers and lakes", "Ground and resources", "Travel", "Life"]
+    assert list(chain) == ["Planet", "Climate on the map", "Rivers and lakes", "Ground and resources", "Travel", "Natural hazards", "Life"]
     assert "gravity goes from 1.00 to 2.00 g" in chain["Planet"][0]
     assert any("climbing takes 2.00 times" in t for t in chain["Travel"])
     assert out["gen"]["radius"] == 2 and out["before"] != out["after"] and out["coast"] is None

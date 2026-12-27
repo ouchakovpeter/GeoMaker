@@ -19,6 +19,8 @@ import math
 
 import numpy as np
 
+import moons as sky_moons
+
 # name: (Earth's value, lowest, highest). Guards: the ends are only there to keep the arithmetic finite, not to be realistic.
 INPUTS = {
     "radius": (1., .001, 1000.),         # Earth radii
@@ -465,11 +467,12 @@ def inner_heat(p, age=4.5):
     """(from its own inside, from the star's tides), W/m2 through the ground. Radioactive and leftover heat go with
     mass over area (density x radius; the Moon's measured .016 to .021 fits, Langseth et al. 1976) and have halved about
     every 2.5 billion years (assumption from Turcotte & Schubert, Geodynamics). Tides: Jackson, Greenberg & Barnes 2008,
-    ApJ 681:1631, for a slightly oval orbit (eccentricity .01, Q' 500, both assumed)."""
+    ApJ 681:1631, for a slightly oval orbit (eccentricity .01, Q' 500, both assumed). Moons given to world() add their
+    own tides, from their own eccentricities (moons.py, "moon_heat")."""
     i = p["inputs"]
     own = EARTH_HEAT * i["density"] * i["radius"] * 2 ** ((4.5 - age) / 2.5)
     tides = 3e-10 * i["star_mass"] ** 2.5 * i["radius"] ** 3 * i["distance"] ** -7.5
-    return own, min(tides, 100.)                                # guard: far past this the orbit would not last
+    return own, min(tides + p.get("moon_heat", 0.), 100.)       # guard: far past this the orbit would not last
 
 
 def plate_haste(p, age=4.5):
@@ -801,13 +804,16 @@ def world(preset=None, life_rules=None, life_seed=0, **chosen):
     Each warning is {"problem", "fix", "change": settings that would fix it}. Impossible worlds are still built.
     `life_rules` is one of LIFE_RULES, "strict" when left out. "adapted" derives the kind of life from the conditions
     (a chosen `life` other than "none" is not used) and adds "life_rules", "life_seed", "habitats", "surface_life" and
-    "lifeless". `life_seed` draws which of the working homes hold life (settle()); another seed, another way."""
+    "lifeless". `life_seed` draws which of the working homes hold life (settle()); another seed, another way.
+    `moons` (a list, see moons.py; [{}] is Earth's Moon) and `rings` (True or a dict) add "moons", "sky_system" and
+    "moon_heat"; left out, nothing about the world changes."""
     if life_rules not in (None, *LIFE_RULES):
         raise ValueError(f"life_rules must be one of: {', '.join(LIFE_RULES)}")
     adapted = life_rules == "adapted"
     if preset is not None and preset not in PRESETS:
         raise ValueError(f"unknown preset: {preset}")
     given = dict(PRESETS.get(preset, {}), **{k: v for k, v in chosen.items() if v is not None})
+    moons, rings = given.pop("moons", None), given.pop("rings", None)
     kinds = {}
     for key, table, default in (("liquid", LIQUIDS, "water"), ("life", LIVES, "carbon"),
                                 ("atmosphere", ATMOSPHERES, "oxygen")):
@@ -894,6 +900,12 @@ def world(preset=None, life_rules=None, life_seed=0, **chosen):
                           f"{'a star like the Sun' if star else 'its star'}.", distance=d, **star)
         else:
             warn(problem, "The air alone traps too much heat: lower the pressure.", pressure=air / 4 if air <= 100 else 1.)
+
+    if moons is not None or rings is not None:        # before the homes of life: the tides warm the ground
+        added = sky_moons.system(dict(p, liquid_present=present), moons, rings)
+        warnings += added.pop("warnings")
+        p.update(added)
+        p["inputs"].update({k: v for k, v in (("moons", moons), ("rings", rings)) if v is not None})
 
     homes, surface = [], True
     if adapted and life != "none":

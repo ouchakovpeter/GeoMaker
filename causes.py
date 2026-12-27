@@ -3,6 +3,9 @@
 Every number comes from the two planet dicts (planet.planet or planet.world) or from the same rules the maps are drawn
 with, so nothing here is written for a particular preset.
 """
+import numpy as np
+
+import moons as sky_moons
 from geomaker import TILT_WARMING, World
 from planet import plate_haste
 
@@ -155,4 +158,58 @@ def what_changes(before, after):
     if a["star_mass"] != b["star_mass"]:
         tell(cause("star_mass") or cause("brightness"),
              f"its light is {'bluer' if b['star_mass'] > a['star_mass'] else 'redder'}", "sky, sea and plant colours shift")
+    if "sky_system" in before or "sky_system" in after:      # worlds with no word on moons read as they always did
+        out += sky_moons.what_changes(before, after)
     return out
+
+
+# -- natural hazards (hazards.py) ---------------------------------------------------------------------------------------
+def figure(v):
+    return f"{v:,.0f}" if abs(v) >= 100 or v == int(v) else f"{v:.2g}"
+
+
+def hazard_says(c):
+    """One cause from hazards.py as a plain line."""
+    name = c["factor"][0].upper() + c["factor"][1:]
+    if c["needed"] == 1 and c["unit"] == "":
+        return f"{name}: {'yes' if c['value'] else 'no'}."
+    if c["unit"] == "share":
+        return f"{name}: {c['value']:.0%}."
+    return f"{name}: {figure(c['value'])} {c['unit']}".strip() + "."
+
+
+def hazard_summary(h):
+    """What one world's hazard maps (hazards.hazards) come to, to set two worlds side by side."""
+    weight = np.cos(np.radians(h["grid"]["lat"]))[:, None] + 0 * h["land"]
+    out = {}
+    for key, e in h["hazards"].items():
+        out[key] = {"name": e["name"], "can": e["can"], "reason": e["reason"], "because": e["because"],
+                    "rate": float((e["rate"] * weight).sum() / weight.sum()), "most": float(e["strength"].max()),
+                    "unit": e["unit"]}
+    return out
+
+
+def hazard_changes(a, b):
+    """Plain lines: which hazards appear, go, or change in how often or how strong, and what changed behind it."""
+    lines = []
+    for key, old in a.items():
+        new, name = b[key], old["name"]
+        if old["can"] != new["can"]:
+            lines.append(f"{name}: none any more. {new['reason']}" if old["can"] else
+                         f"{name}: they now happen. Before: {old['reason']}")
+            continue
+        if not new["can"]:
+            continue
+        said = []
+        often = new["rate"] / old["rate"] if old["rate"] else 1.
+        if abs(often - 1) >= .15:
+            said.append(f"{often:.2g} times as often over the whole planet" if often > 1 else
+                        f"{1 - often:.0%} rarer over the whole planet")
+        if abs(new["most"] - old["most"]) > .1 * max(old["most"], new["most"]):
+            said.append(f"at strongest {figure(new['most'])} instead of {figure(old['most'])} ({new['unit']})")
+        if not said:
+            continue
+        moved = [f"{y['factor']} {figure(y['value'])} instead of {figure(x['value'])} {y['unit']}".strip()
+                 for x, y in zip(old["because"], new["because"]) if figure(x["value"]) != figure(y["value"])][:2]
+        lines.append(f"{name}: {', '.join(said)}" + (f", with {' and '.join(moved)}" if moved else "") + ".")
+    return lines

@@ -120,6 +120,7 @@ def test_a_slow_still_picture_never_replaces_the_movie(tmp_path):
     script.write_text(f"""let opened=0,job,tl,stale=false,world=1,view="map",result=null,map=0,mSeed=0;
 const button={{}},$=()=>button,window={{GeoViewer3D:{{open:async()=>{{opened++}}}}}};
 const work=(_,f)=>job=f,follow=async()=>{{}},loadViewer=follow,drawNow=()=>{{}},groundPicture=()=>0,tlPaint=drawNow,toGlobe=()=>({{getContext:()=>0}});
+const openGlobe=()=>window.GeoViewer3D.open(),globeOpts=()=>({{}}),filmGlobe=()=>false;
 {handler}
 (async()=>{{const out=[];for(const playing of [false,true]){{opened=0;tl={{play:false,movie:false}};await button.onclick();
  tl.play=tl.movie=playing;await job();out.push(opened)}}console.log(JSON.stringify(out))}})()""", encoding="utf-8")
