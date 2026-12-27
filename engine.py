@@ -92,12 +92,15 @@ def _plain(value):
     return json.loads(json.dumps(value, allow_nan=False, default=lambda a: a.tolist()))
 
 
+_ATOMS = frozenset((int, float, str, bool, type(None)))         # what nothing can change in place
+
+
 def _copy(value):
     """A deep copy of a state (dicts, lists, arrays and plain values), several times quicker than copy.deepcopy."""
-    if isinstance(value, dict):
-        return {k: _copy(v) for k, v in value.items()}
+    if isinstance(value, dict):         # most entries are atoms: not worth a call each
+        return {k: v if type(v) in _ATOMS else _copy(v) for k, v in value.items()}
     if isinstance(value, list):
-        return [_copy(v) for v in value]
+        return [v if type(v) in _ATOMS else _copy(v) for v in value]
     return value.copy() if isinstance(value, np.ndarray) else value
 
 
@@ -118,7 +121,7 @@ class _ReadOnly(Mapping):
 
     def __getitem__(self, key):
         value = self._of[key]
-        return value if type(value) in (int, float, str, bool, type(None)) else _frozen(value)
+        return value if type(value) in _ATOMS else _frozen(value)
 
     def get(self, key, default=None):                   # the page asks thousands of entries a frame
         return self[key] if key in self._of else default
@@ -155,6 +158,13 @@ class View:
     def get(self, name, default=None):
         self._may_see(name)
         return self[name] if name in self.run.state or name in self.engine.fixed else default
+
+    def read(self, name):
+        """A state as it lies, not wrapped, for a step that looks at thousands of its entries and changes none: making a
+        read-only view of each is slow. None if nobody writes it."""
+        self._may_see(name)
+        value = self.run.state.get(name)
+        return self.engine.fixed.get(name) if value is None else value
 
     def __setitem__(self, name, value):
         if name not in self.module.writes:
@@ -207,9 +217,12 @@ class View:
         eid = f"sim_{self.module.name}_{self.year}_{n}"
         if self.run.record:
             lazy = isinstance(because, Causes)
-            event = _plain({"id": eid, "year": self.year, "what": what, "subjects": list(subjects), "places": list(places),
-                            "by": "simulated", "module": self.module.name, "rule": rule,
-                            "because": [] if lazy else because})
+            event = {"id": eid, "year": self.year, "what": what, "subjects": list(subjects), "places": list(places),
+                     "by": "simulated", "module": self.module.name, "rule": rule, "because": [] if lazy else because}
+            # a lazy event made of plain words is already what _plain would give back
+            if not (lazy and type(self.year) is int and type(what) is str and type(rule) is str
+                    and all(type(x) is str for x in event["subjects"]) and all(type(x) is str for x in event["places"])):
+                event = _plain(event)
             wb._check_event(self.engine, event)
             if lazy:
                 event["because"] = because

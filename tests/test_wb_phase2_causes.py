@@ -108,7 +108,7 @@ class SyntheticEnv(Module):
             state["animals"] = {"meat": np.ones((H, W)), "milk": np.ones((H, W))}
         else:
             state["animals"] = self.animals
-        state["resources"] = {"fish": zero}
+        state["resources"] = {"fish": zero, "forest": land * 1.}
         state["materials"] = {}
         state["ways"] = {}
 

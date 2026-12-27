@@ -152,3 +152,19 @@ def test_ways_spots_and_plain_words_for_the_map(made):
     spot = ok(made[0], {"op": "spot", "world": made[2], **made[1], "year": 1000, "id": sid})["town"]
     assert spot["lead"].startswith("It is here") and spot["lead"].count(".") == 1
     assert spot["changes"][0]["what"].endswith("founded") and all(c["why"].endswith(".") for c in spot["changes"])
+
+
+def test_sample_earth_humans_start_in_africa_and_small_bodies_are_not_picked_first(made):
+    app, ctx, _ = made
+    empty = ok(app, {"op": "new"})["world"]
+    humans = ok(app, {"op": "kinds", "world": empty, **ctx})["kinds"][0]
+    assert -15 < humans["start"]["lat"] < 20 and 25 < humans["start"]["lon"] < 52, humans["start"]
+    assert "Africa" in humans["start"]["because"] and not humans["small"]
+
+
+def test_the_page_is_told_each_picked_kinds_own_start(made):
+    app, ctx, _ = made
+    empty = ok(app, {"op": "new"})["world"]
+    kind = ok(app, {"op": "kinds", "world": empty, **ctx})["kinds"][0]["kind"]
+    a, b = ok(app, {"op": "starts", "world": empty, "peoples": [{"kind": kind}, {"kind": kind}], **ctx})["starts"]
+    assert a["cell"] != b["cell"] and "its own place" in b["because"]
