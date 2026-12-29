@@ -1,0 +1,1580 @@
+/* GeoMaker diorama: the flat map as a small painted model on a table
+ * Plain JS, no build step. Three.js comes from viewer3d.js, so load that file first.
+ *
+ * window.GeoDiorama
+ *   open(world)       shows the model; resolves when it can be used
+ *   setLabels(list)   change the labels of the open model
+ *   close(), isOpen()
+ *
+ * world
+ *   w, h, land, metres   the map: its size, 1 where there is land, and the height of the ground in metres
+ *   biome                index into BIOMES in geomaker.py for every cell, 255 where it is not known
+ *   lat                  latitude of every row, for the snow line. Without it: no snow line by latitude
+ *   wrap                 true when the left and right edges join
+ *   liquid               "water" | "methane" | "ammonia" | "sulfuric acid" | "lava" | "none"
+ *   colours              one [r, g, b] per biome, for worlds whose ground does not look like Earth's
+ *   leaf                 [r, g, b] of the plants, when they are not green
+ *   trees                false where nothing grows
+ *   snow                 false where peaks stay bare
+ *   rivers               [{x, y, v}]   places as 0..1 of the map, v is how much water flows there
+ *   lakes                1 for every cell with a lake
+ *   trails               function returning (a promise of) [{x, y}]: shows the "Trails" button
+ *   labels               [{x, y, label, people, picked, color}]
+ *   where(place)         the words for a place without a name, such as its latitude and longitude
+ *   onPick(place)        place = {x, y (0..1), height (metres), liquid (bool), label}. Returns, or resolves to, lines
+ *   name                 what this view is called on the screen
+ *   quality              "high" | "medium" | "low". Without it: starts high and steps down when frames come slowly
+ *
+ * How the land is made: the map becomes one smooth field of layer numbers (0 at the shore, 1 at the first step). Every
+ * triangle of a fine grid is cut where that field passes a whole number. Each piece lies flat on its layer, and each cut
+ * becomes a wall. So the steps are real geometry with clean edges, and light and shadow do the rest.
+ */
+(function (global) {
+  "use strict";
+
+  const OVERLAY_ID = "geodiorama-overlay";
+  const STYLE_ID = "geodiorama-styles";
+
+  const SIZE = 100;               // width of the model; every other length is in the same unit
+  const LAYERS = 15;              // steps from the shore to the highest ground
+  const STEP = 0.4;               // height of one step at the normal setting
+  const BEACH = 0.3;              // the sand lies this share of a step above the water
+  const FIELD = 1024;             // columns of the smooth field
+  const COARSE = 48;              // grid cells along one tile, seen from far away and
+  const FINE = 144;               // from close by
+  const TILES = 16;               // tiles across the model
+  const BLOCK = 3.4;              // how deep the block under the sea goes
+  const LIGHT = [-0.6, 0.74, -0.24]; // from the west and a little north, as hills are shaded on maps
+  const FOV = 32;
+  const TILT = 0.8;              // radians from straight down
+  const MAX_TILT = 1.3;
+  const NEAREST = 9;
+
+  const PALETTE = [
+    "#2f9440", "#57a836", "#c9b935", "#f3c866", "#bdbf45", "#a9ae40", "#4fa843",
+    "#62b13f", "#74aa42", "#86a04a", "#43905a", "#b7b684", "#fff4e8",
+  ];
+  // trees of each biome: how much of the ground they cover, the kinds (0 round, 1 pointed, 2 flat-topped), their colour, size
+  const TREES = [
+    [0.96, [0], "#2c8a3a", 1.1], [0.7, [0], "#4a9a34", 1], [0.14, [2, 2, 0], "#8a9a2c", 1], null,
+    [0.03, [0], "#8f9c3a", 0.7], [0.24, [0], "#7d9238", 0.7], [0.62, [0], "#3f9640", 1], [0.66, [0], "#4a9f3b", 1],
+    [0.6, [0, 1], "#4d9340", 1], [0.45, [1], "#5a8542", 1], [0.78, [1], "#2f7a50", 1.05], null, null,
+  ];
+  const LOOK = {
+    sand: "#f7d684", rock: "#bd8152", rock2: "#a56c45", mesa: "#d28a52", mesa2: "#bd7443", snow: "#fff5ea", soil: "#9a6238",
+  };
+  const SEAS = { // deep, open, shallow, foam
+    water: ["#1a7fdb", "#2499ee", "#6fd0f7", "#f2fcff"],
+    methane: ["#a5682c", "#c07f3a", "#dca25a", "#f6dcae"],
+    ammonia: ["#86a468", "#9dba7c", "#c3d8a2", "#f3f9e2"],
+    "sulfuric acid": ["#bb9836", "#d2b04b", "#e8cf7c", "#fbf2cc"],
+    lava: ["#c4330f", "#e4541a", "#ff9a35", "#ffe79a"],
+    none: ["#a98a69", "#b59775", "#c4a783", "#c4a783"],
+  };
+  const QUALITY = {
+    high: { ratio: 2, shadow: 2048, fine: true, trees: 1 },
+    medium: { ratio: 1.25, shadow: 1024, fine: true, trees: 0.7 },
+    low: { ratio: 1, shadow: 0, fine: false, trees: 0.4 },
+  };
+
+  let state = null;
+  let token = 0;
+
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const mix = (a, b, t) => a + (b - a) * t;
+  const smooth = (a, b, v) => {
+    const t = clamp((v - a) / (b - a), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  const calm = () => Boolean(global.matchMedia && global.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const frame = () => new Promise((ok) => requestAnimationFrame(ok));
+
+  // -- noise: the same place always gives the same number --------------------------------------------------------
+
+  function hash(x, y) {
+    let h = Math.imul(x, 374761393) + Math.imul(y, 668265263);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+
+  function noise(x, y) {
+    const i = Math.floor(x), j = Math.floor(y);
+    let f = x - i, g = y - j;
+    f = f * f * (3 - 2 * f);
+    g = g * g * (3 - 2 * g);
+    const a = hash(i, j), b = hash(i + 1, j), c = hash(i, j + 1), d = hash(i + 1, j + 1);
+    return a + (b - a) * f + (c - a) * g + (a - b - c + d) * f * g;
+  }
+
+  // -- from the map to smooth fields -----------------------------------------------------------------------------
+
+  // Each pass takes 1-2-1 averages along the rows, then along the columns.
+  function soften(a, w, h, passes) {
+    const line = new Float32Array(Math.max(w, h));
+    for (let n = 0; n < passes; n++) {
+      for (let y = 0, o = 0; y < h; y++, o += w) {
+        for (let x = 0; x < w; x++) line[x] = (a[o + Math.max(0, x - 1)] + 2 * a[o + x] + a[o + Math.min(w - 1, x + 1)]) / 4;
+        a.set(line.subarray(0, w), o);
+      }
+      for (let x = 0; x < w; x++) {
+        for (let y = 0; y < h; y++) line[y] = (a[Math.max(0, y - 1) * w + x] + 2 * a[y * w + x] + a[Math.min(h - 1, y + 1) * w + x]) / 4;
+        for (let y = 0; y < h; y++) a[y * w + x] = line[y];
+      }
+    }
+    return a;
+  }
+
+  // Running averages over 2r + 1 cells: the time taken does not grow with r.
+  function spread(a, w, h, r) {
+    const out = new Float32Array(a.length);
+    const run = (from, to, start, step, n) => {
+      let sum = 0;
+      for (let i = -r; i <= r; i++) sum += from[start + clamp(i, 0, n - 1) * step];
+      for (let i = 0; i < n; i++) {
+        to[start + i * step] = sum / (2 * r + 1);
+        sum += from[start + Math.min(n - 1, i + r + 1) * step] - from[start + Math.max(0, i - r) * step];
+      }
+    };
+    for (let y = 0; y < h; y++) run(a, out, y * w, 1, w);
+    const back = new Float32Array(a.length);
+    for (let x = 0; x < w; x++) run(out, back, x, w, h);
+    return back;
+  }
+
+  // Distance in cells to the nearest cell where `on` holds (Felzenszwalb and Huttenlocher's two passes).
+  function distance(on, w, h) {
+    const n = Math.max(w, h), far = 1e9;
+    const f = new Float64Array(n), v = new Int32Array(n), z = new Float64Array(n + 1), out = new Float64Array(w * h);
+    for (let i = 0; i < out.length; i++) out[i] = on[i] ? 0 : far;
+    const line = (start, step, len) => {
+      for (let q = 0; q < len; q++) f[q] = out[start + q * step];
+      let k = 0;
+      v[0] = 0;
+      z[0] = -Infinity;
+      z[1] = Infinity;
+      for (let q = 1; q < len; q++) {
+        let s;
+        do s = (f[q] + q * q - f[v[k]] - v[k] * v[k]) / (2 * q - 2 * v[k]);
+        while (s <= z[k] && --k >= 0);
+        k++;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = Infinity;
+      }
+      k = 0;
+      for (let q = 0; q < len; q++) {
+        while (z[k + 1] < q) k++;
+        out[start + q * step] = (q - v[k]) * (q - v[k]) + f[v[k]];
+      }
+    };
+    for (let x = 0; x < w; x++) line(x, w, h);
+    for (let y = 0; y < h; y++) line(y * w, 1, w);
+    return Float32Array.from(out, Math.sqrt);
+  }
+
+  // Everything the model needs to know about the ground, at one size whatever the size of the map.
+  function readGround(world) {
+    const { w, h, land, metres } = world;
+    const fw = FIELD, fh = Math.max(64, Math.round((FIELD * h) / w)), n = fw * fh;
+    const cover = new Float32Array(n), high = new Float32Array(n);
+    let top = 0, dryCells = 0;
+    for (let y = 0; y < fh; y++) {
+      const y0 = Math.floor((y * h) / fh), y1 = Math.max(y0 + 1, Math.floor(((y + 1) * h) / fh));
+      for (let x = 0; x < fw; x++) {
+        const x0 = Math.floor((x * w) / fw), x1 = Math.max(x0 + 1, Math.floor(((x + 1) * w) / fw));
+        let on = 0, e = 0, all = 0;
+        for (let j = y0; j < y1; j++) for (let i = x0; i < x1; i++) {
+          const p = j * w + i;
+          all++;
+          if (land[p]) { on++; e += metres[p]; }
+        }
+        const p = y * fw + x;
+        cover[p] = on / all;
+        high[p] = on ? e / on : 0;
+        if (on) dryCells++;
+        top = Math.max(top, high[p]);
+      }
+    }
+    // below 0 in the sea, above 0 on land, 0 along the shore
+    const isLand = Uint8Array.from(cover, (c) => (c >= 0.5 ? 1 : 0)), isSea = isLand.map((v) => 1 - v);
+    const toLand = distance(isLand, fw, fh), toSea = distance(isSea, fw, fh);
+    const dist = new Float32Array(n);
+    for (let i = 0; i < n; i++) dist[i] = clamp(isLand[i] ? toSea[i] - 0.5 : 0.5 - toLand[i], -400, 400);
+    soften(dist, fw, fh, 3);
+    for (let i = 0; i < n; i++) if (isLand[i]) dist[i] = Math.max(dist[i], 1.6); // small islands survive the smoothing
+    soften(dist, fw, fh, 1);
+
+    // heights run on under the sea, so that the shore does not pull the land down
+    const some = Float32Array.from(cover), sum = high.map((e, i) => e * cover[i]);
+    const wideOn = spread(some, fw, fh, 6), wideSum = spread(sum, fw, fh, 6);
+    const tall = clamp(top, 2600, 9000), rise = new Float32Array(n);
+    const layerOf = (e) => LAYERS * Math.pow(clamp(e / tall, 0, 1), 0.72);
+    for (let i = 0; i < n; i++) rise[i] = layerOf(isLand[i] ? high[i] : wideOn[i] > 1e-4 ? wideSum[i] / wideOn[i] : 0);
+    // mountains here are narrow ribs a few cells wide: broader ones leave room for steps to be seen
+    const near = spread(spread(rise, fw, fh, 4), fw, fh, 4), broad = spread(spread(rise, fw, fh, 10), fw, fh, 10);
+    for (let i = 0; i < n; i++) rise[i] = 0.2 * rise[i] + 0.5 * near[i] + 0.62 * broad[i];
+    soften(rise, fw, fh, 5);
+    return { fw, fh, dist, rise, layerOf, empty: !dryCells, deep: (SIZE * h) / w, aspect: h / w };
+  }
+
+  // Which biome each place shows: the commonest one around it, so that borders are round and clean.
+  function readBiomes(world, ground) {
+    const bw = FIELD / 2, bh = ground.fh >> 1, n = bw * bh, count = PALETTE.length;
+    const best = new Float32Array(n), out = new Uint8Array(n);
+    const layers = Array.from({ length: count }, () => null);
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+      const k = world.biome[Math.floor(((y + 0.5) * world.h) / bh) * world.w + Math.floor(((x + 0.5) * world.w) / bw)];
+      if (k < count) (layers[k] = layers[k] || new Float32Array(n))[y * bw + x] = 1;
+    }
+    for (let k = 0; k < count; k++) {
+      if (!layers[k]) continue;
+      const near = spread(spread(layers[k], bw, bh, 2), bw, bh, 2), wide = spread(layers[k], bw, bh, 14);
+      for (let i = 0; i < n; i++) {
+        const v = near[i] + 0.001 * wide[i];            // far from known ground the wide average decides
+        if (v > best[i]) { best[i] = v; out[i] = k; }
+      }
+    }
+    return { bw, bh, index: out };
+  }
+
+  // Layer numbers where bare rock and snow begin.
+  function readLines(world, ground, biomes) {
+    const { bw, bh, index } = biomes, snow = new Float32Array(bw * bh), rock = new Float32Array(bw * bh);
+    for (let y = 0; y < bh; y++) {
+      const la = world.lat ? Math.abs(world.lat[clamp(Math.floor(((y + 0.5) * world.lat.length) / bh), 0, world.lat.length - 1)]) : 40;
+      const line = Math.max(600, 3500 - 2700 * Math.pow(Math.min(la, 75) / 60, 1.4));
+      for (let x = 0; x < bw; x++) {
+        const k = index[y * bw + x], dry = k === 3 || k === 4 ? 1.25 : k === 11 ? 0.6 : 1;
+        snow[y * bw + x] = k === 12 ? 0 : world.snow === false ? 31 : 2 + ground.layerOf(line * dry);
+        rock[y * bw + x] = k === 12 ? 0 : 2.4 + ground.layerOf(Math.max(420, line * 0.4 * dry));
+      }
+    }
+    return { snow: spread(snow, bw, bh, 3), rock: spread(rock, bw, bh, 3) };
+  }
+
+  // The field of layer numbers at a place (0..1 across and down). Below 0 is sea. `fine` adds detail seen up close.
+  const at = { q: 0, d: 0 };
+  function layerAt(g, u, v, fine) {
+    const a = u * 64, b = v * 64 * g.aspect;
+    let wx = (noise(a, b) - 0.5) * 9 + (noise(a * 3.1 + 7, b * 3.1) - 0.5) * 4;
+    let wy = (noise(a + 40, b + 9) - 0.5) * 9 + (noise(a * 3.1, b * 3.1 + 70) - 0.5) * 4;
+    if (fine) {
+      wx += (noise(a * 11, b * 11 + 5) - 0.5) * 1.1;
+      wy += (noise(a * 11 + 31, b * 11) - 0.5) * 1.1;
+    }
+    // a cubic spline through 4 x 4 cells: smooth in height and in slope
+    const X = u * g.fw - 0.5 + wx, Y = v * g.fh - 0.5 + wy, i = Math.floor(X), j = Math.floor(Y), f = X - i, e = Y - j;
+    const f2 = f * f, f3 = f2 * f, e2 = e * e, e3 = e2 * e;
+    const w0 = (1 - 3 * f + 3 * f2 - f3) / 6, w1 = (4 - 6 * f2 + 3 * f3) / 6, w2 = (1 + 3 * f + 3 * f2 - 3 * f3) / 6, w3 = f3 / 6;
+    const x0 = clamp(i - 1, 0, g.fw - 1), x1 = clamp(i, 0, g.fw - 1), x2 = clamp(i + 1, 0, g.fw - 1), x3 = clamp(i + 2, 0, g.fw - 1);
+    let d = 0, r = 0;
+    for (let k = 0; k < 4; k++) {
+      const o = clamp(j - 1 + k, 0, g.fh - 1) * g.fw;
+      const t = k === 0 ? (1 - 3 * e + 3 * e2 - e3) / 6 : k === 1 ? (4 - 6 * e2 + 3 * e3) / 6 : k === 2 ? (1 + 3 * e + 3 * e2 - 3 * e3) / 6 : e3 / 6;
+      d += t * (w0 * g.dist[o + x0] + w1 * g.dist[o + x1] + w2 * g.dist[o + x2] + w3 * g.dist[o + x3]);
+      r += t * (w0 * g.rise[o + x0] + w1 * g.rise[o + x1] + w2 * g.rise[o + x2] + w3 * g.rise[o + x3]);
+    }
+    at.d = d;
+    if (d <= 0) return (at.q = Math.max(d * 0.5, -3));
+    const s = noise(a * 0.5 + 11, b * 0.5 + 3), beach = 1.2 + 7 * s * s * s;
+    // gentle swells, so that a plain has a few steps too
+    let hill = 2.6 * noise(a * 0.55 + 90, b * 0.55) + 0.5 * noise(a * 2.6, b * 2.6 + 50) - 0.8;
+    if (fine) hill += (noise(a * 9 + 13, b * 9) - 0.5) * 0.1;
+    const mountain = r * (0.8 + 0.4 * noise(a * 0.8 + 3, b * 0.8 + 21)) * smooth(beach * 0.5, beach + 4, d);
+    // flat ground stays clear of a whole number, where the edge of a step would be
+    return (at.q = Math.min(1, d / beach) + Math.max(0.06 * smooth(beach, beach + 3, d), smooth(beach * 0.8, beach + 9, d) * hill + mountain));
+  }
+
+  const heightOf = (layer) => (layer < 0 ? 0 : layer < 1 ? BEACH : Math.floor(layer)); // in steps
+
+  // -- cutting the land into layers ------------------------------------------------------------------------------
+
+  // One big buffer that every tile is written into and copied out of.
+  const buffer = { size: 0, n: 0, pos: null, nor: null, info: null };
+  function room(more) {
+    if (buffer.n + more <= buffer.size) return;
+    const size = Math.max(60000, buffer.size * 2, buffer.n + more);
+    const grow = (Type, old, k) => {
+      const a = new Type(size * k);
+      if (old) a.set(old);
+      return a;
+    };
+    buffer.pos = grow(Float32Array, buffer.pos, 3);
+    buffer.nor = grow(Int8Array, buffer.nor, 4);
+    buffer.info = grow(Float32Array, buffer.info, 2);
+    buffer.size = size;
+  }
+
+  // info: on a flat piece the layer number and its slope (so the shader knows how far the next edge is);
+  // on a wall how far up it is and the layer it holds up. The fourth part of the normal is 0 on flat pieces, 1 on walls.
+  function put(x, y, z, nx, ny, nz, wall, a, b) {
+    const i = buffer.n++;
+    buffer.pos[i * 3] = x;
+    buffer.pos[i * 3 + 1] = y;
+    buffer.pos[i * 3 + 2] = z;
+    buffer.nor[i * 4] = nx * 127;
+    buffer.nor[i * 4 + 1] = ny * 127;
+    buffer.nor[i * 4 + 2] = nz * 127;
+    buffer.nor[i * 4 + 3] = wall * 127;
+    buffer.info[i * 2] = a;
+    buffer.info[i * 2 + 1] = b;
+  }
+
+  // points are [x, z, layer number, slope east, slope south], five numbers each
+  function flat(poly, n, layer) {
+    const y = heightOf(layer);
+    room((n - 2) * 3);
+    const one = (k) => put(poly[k], y, poly[k + 1], 0, 1, 0, 0, poly[k + 2], Math.hypot(poly[k + 3], poly[k + 4]));
+    for (let i = 1; i < n - 1; i++) {
+      one(0);
+      one(i * 5);
+      one(i * 5 + 5);
+    }
+  }
+
+  function wall(a, b, layer) {
+    const low = layer ? heightOf(layer - 1) : -BEACH * 2, high = heightOf(layer);
+    const out = (p) => {
+      const s = Math.hypot(p[3], p[4]) || 1e-6;
+      return [-p[3] / s, -p[4] / s, Math.min(0.075, 0.3 / s)];   // the foot stands out a little: a soft slant
+    };
+    let p = a, q = b, np = out(p), nq = out(q);
+    // walk so that the outside is on the right hand
+    if ((q[0] - p[0]) * (np[1] + nq[1]) - (q[1] - p[1]) * (np[0] + nq[0]) > 0) [p, q, np, nq] = [q, p, nq, np];
+    room(6);
+    const up = 0.42;
+    const topP = () => put(p[0], high, p[1], np[0], up, np[1], 1, 1, layer), topQ = () => put(q[0], high, q[1], nq[0], up, nq[1], 1, 1, layer);
+    const footP = () => put(p[0] + np[0] * np[2], low, p[1] + np[1] * np[2], np[0], up, np[1], 1, 0, layer);
+    const footQ = () => put(q[0] + nq[0] * nq[2], low, q[1] + nq[1] * nq[2], nq[0], up, nq[1], 1, 0, layer);
+    topP(); topQ(); footP();
+    footP(); topQ(); footQ();
+  }
+
+  const polyA = new Float64Array(60), polyB = new Float64Array(60), polyC = new Float64Array(60);
+  const cutA = new Float64Array(5), cutB = new Float64Array(5);
+  function cutTriangle(g, a, b, c) {
+    const qa = g[a + 2], qb = g[b + 2], qc = g[c + 2], lo = Math.min(qa, qb, qc), hi = Math.max(qa, qb, qc);
+    if (hi <= 0) return;
+    let rest = polyA, spare = polyB, n = 3;
+    for (let k = 0; k < 5; k++) {
+      rest[k] = g[a + k];
+      rest[5 + k] = g[b + k];
+      rest[10 + k] = g[c + k];
+    }
+    for (let level = Math.max(0, Math.floor(lo) + 1); level <= hi && n > 2; level++) {
+      const under = polyC;
+      let nu = 0, no = 0, cuts = 0;
+      for (let i = 0; i < n; i++) {
+        const p = i * 5, q = ((i + 1) % n) * 5, vp = rest[p + 2], vq = rest[q + 2];
+        const to = vp < level ? under : spare, m = vp < level ? nu++ : no++;
+        for (let k = 0; k < 5; k++) to[m * 5 + k] = rest[p + k];
+        if (vp < level === vq < level) continue;
+        const t = (level - vp) / (vq - vp), cut = cuts++ ? cutB : cutA;
+        for (let k = 0; k < 5; k++) cut[k] = under[nu * 5 + k] = spare[no * 5 + k] = rest[p + k] + (rest[q + k] - rest[p + k]) * t;
+        nu++;
+        no++;
+      }
+      if (level > 0 && nu > 2) flat(under, nu, level - 1);
+      if (cuts === 2 && (cutA[0] !== cutB[0] || cutA[1] !== cutB[1])) wall(cutA.slice(), cutB.slice(), level);
+      [rest, spare] = [spare, rest];
+      n = no;
+    }
+    if (n > 2) flat(rest, n, Math.max(0, Math.floor(hi)));
+  }
+
+  // A wall straight down along the side of a tile. Between tiles it hides hairlines; round the model it is the cut earth.
+  function side(g, a, b, nx, nz, outer) {
+    let p = g.subarray(a, a + 5), last = g.subarray(b, b + 5);
+    const cuts = [], lo = Math.min(p[2], last[2]), hi = Math.max(p[2], last[2]);
+    if (hi <= 0) return;
+    for (let k = Math.max(0, Math.floor(lo) + 1); k <= hi; k++) cuts.push((k - p[2]) / (last[2] - p[2]));
+    if (p[2] > last[2]) cuts.reverse();
+    let t0 = 0;
+    for (const t1 of [...cuts, 1]) {
+      const m = mix(p[2], last[2], (t0 + t1) / 2);
+      if (m > 0 && t1 > t0) {
+        const y = heightOf(m) - (outer ? 0 : 0.05), layer = Math.floor(m), push = outer ? 0.03 : 0;
+        // the cut earth reaches down as the land rises, so a small island does not stand on a pillar
+        const low = (t) => (outer ? (-BLOCK / STEP) * smooth(0, 2.4, mix(p[2], last[2], t)) - 0.05 : y - 1);
+        const x0 = mix(p[0], last[0], t0) + nx * push, z0 = mix(p[1], last[1], t0) + nz * push;
+        const x1 = mix(p[0], last[0], t1) + nx * push, z1 = mix(p[1], last[1], t1) + nz * push;
+        const v = outer ? 2 : -1;                        // tells the shader which of the two it is
+        room(6);
+        const A = [x0, y, z0], B = [x1, y, z1], C2 = [x0, low(t0), z0], D = [x1, low(t1), z1];
+        const turn = (x1 - x0) * nz - (z1 - z0) * nx > 0;
+        for (const q of turn ? [A, C2, B, B, C2, D] : [A, B, C2, C2, B, D]) put(q[0], q[1], q[2], outer ? nx : 0, outer ? 0 : 1, outer ? nz : 0, outer ? 1 : 0, v, layer);
+      }
+      t0 = t1;
+    }
+  }
+
+  // Cuts one tile. A generator, so that a big one can be spread over several frames.
+  function* cutTile(s, tile, cells, fine) {
+    const g = s.ground, c1 = cells + 1, row = cells + 3, pad = new Float32Array(row * row);
+    // counted from the corner of the whole map, so that neighbours get the very same numbers along their border
+    const du = 1 / (s.tx * cells), dv = 1 / (s.tz * cells), U = (x) => (tile.i * cells + x) / (s.tx * cells), V = (y) => (tile.j * cells + y) / (s.tz * cells);
+    let any = false;
+    for (let y = 0; y < row; y++) {
+      for (let x = 0; x < row; x++) {
+        const q = layerAt(g, U(x - 1), V(y - 1), fine);
+        pad[y * row + x] = q;
+        if (q > 0) any = true;
+      }
+      if (y % 6 === 5) yield;
+    }
+    if (!any) return null;
+    const dx = du * SIZE, dz = dv * g.deep, grid = new Float32Array(c1 * c1 * 5);
+    for (let y = 0; y < c1; y++) for (let x = 0; x < c1; x++) {
+      const p = (y + 1) * row + x + 1, o = (y * c1 + x) * 5;
+      grid[o] = (U(x) - 0.5) * SIZE;
+      grid[o + 1] = (V(y) - 0.5) * g.deep;
+      grid[o + 2] = pad[p];
+      grid[o + 3] = (pad[p + 1] - pad[p - 1]) / (2 * dx);
+      grid[o + 4] = (pad[p + row] - pad[p - row]) / (2 * dz);
+    }
+    yield;
+    buffer.n = 0;
+    for (let y = 0; y < cells; y++) {
+      for (let x = 0; x < cells; x++) {
+        const a = (y * c1 + x) * 5, b = a + 5, c = a + c1 * 5, d = c + 5;
+        // the shorter fold: ridges stay straight instead of turning into saw teeth
+        if (Math.abs(grid[a + 2] - grid[d + 2]) < Math.abs(grid[b + 2] - grid[c + 2])) {
+          cutTriangle(grid, a, c, d);
+          cutTriangle(grid, a, d, b);
+        } else {
+          cutTriangle(grid, a, c, b);
+          cutTriangle(grid, b, c, d);
+        }
+      }
+      if (y % 8 === 7) yield;
+    }
+    for (let k = 0; k < cells; k++) {
+      const south = cells * c1;
+      side(grid, k * 5, (k + 1) * 5, 0, -1, tile.j === 0);
+      side(grid, (south + k) * 5, (south + k + 1) * 5, 0, 1, tile.j === s.tz - 1);
+      side(grid, k * c1 * 5, (k + 1) * c1 * 5, -1, 0, tile.i === 0);
+      side(grid, (k * c1 + cells) * 5, ((k + 1) * c1 + cells) * 5, 1, 0, tile.i === s.tx - 1);
+    }
+    const n = buffer.n, T = s.THREE, geo = new T.BufferGeometry();
+    geo.setAttribute("position", new T.BufferAttribute(buffer.pos.slice(0, n * 3), 3));
+    geo.setAttribute("normal", new T.BufferAttribute(buffer.nor.slice(0, n * 4), 4, true));
+    geo.setAttribute("aInfo", new T.BufferAttribute(buffer.info.slice(0, n * 2), 2));
+    geo.computeBoundingSphere();
+    return geo;
+  }
+
+  // -- the look --------------------------------------------------------------------------------------------------
+
+  const GLSL_NOISE = `
+float h21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }`;
+
+  // Lambert light and shadows are Three.js's own; only the colour under them is ours.
+  function paint(material, uniforms, vertexHead, vertexBody, fragmentHead, fragmentBody) {
+    material.onBeforeCompile = (shader) => {
+      Object.assign(shader.uniforms, uniforms);
+      shader.vertexShader = vertexHead + shader.vertexShader.replace("#include <begin_vertex>", "#include <begin_vertex>\n" + vertexBody);
+      shader.fragmentShader = fragmentHead + "\n" + shader.fragmentShader.replace("#include <color_fragment>", fragmentBody);
+    };
+    material.customProgramCacheKey = () => "geodiorama" + fragmentBody.length;
+    return material;
+  }
+
+  function landMaterial(s) {
+    return paint(
+      new s.THREE.MeshLambertMaterial({ shadowSide: s.THREE.DoubleSide }),
+      s.uniforms,
+      "attribute vec2 aInfo; varying vec2 vInfo; varying vec3 vAt; varying float vWall;\n",
+      "vInfo = aInfo; vAt = position; vWall = max(step(0.1, length(normal.xz)), step(aInfo.x, -0.5));",
+      `uniform sampler2D uBiome, uLines, uInk; uniform vec3 uTop[13]; uniform vec3 uSand, uRock, uRock2, uMesa, uMesa2, uSnow, uSoil, uRiver;
+uniform vec2 uModel, uCells; uniform float uTrails;
+varying vec2 vInfo; varying vec3 vAt; varying float vWall;
+${GLSL_NOISE}
+// the biome with the most weight among the four nearest cells: a clean curved border at any zoom
+float biomeAt(vec2 uv) {
+  vec2 p = uv * uCells - 0.5, i = floor(p), f = p - i; ivec2 hi = ivec2(uCells) - 1;
+  vec4 k = vec4(texelFetch(uBiome, clamp(ivec2(i), ivec2(0), hi), 0).r, texelFetch(uBiome, clamp(ivec2(i) + ivec2(1, 0), ivec2(0), hi), 0).r,
+    texelFetch(uBiome, clamp(ivec2(i) + ivec2(0, 1), ivec2(0), hi), 0).r, texelFetch(uBiome, clamp(ivec2(i) + ivec2(1, 1), ivec2(0), hi), 0).r) * 255.0;
+  vec4 w = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+  float best = 0.0, out1 = k.x;
+  for (int n = 0; n < 4; n++) { float t = dot(w, vec4(equal(k, vec4(k[n])))); if (t > best) { best = t; out1 = k[n]; } }
+  return out1;
+}`,
+      `
+vec2 uv = vAt.xz / uModel + 0.5;
+float px = length(fwidth(vAt.xz)) * 0.7;
+float layer = vWall > 0.5 ? floor(vInfo.y + 0.5) : (vAt.y < 0.9 ? 0.0 : floor(vAt.y + 0.5));
+vec2 wob = vec2(vn(vAt.xz * 1.7), vn(vAt.xz * 1.7 + 19.0)) - 0.5;
+int kind = int(biomeAt(uv + wob * 0.016) + 0.5);
+vec2 line = texture2D(uLines, uv).rg * 32.0 + (vn(vAt.xz * 0.45) - 0.5) * 1.2;
+float hilly = 1.0 + 0.018 * min(layer, 8.0);
+vec3 ground = uTop[kind] * hilly;
+vec3 stone = kind == 3 || kind == 4 || kind == 2 ? mix(uMesa, uMesa2, mod(layer, 2.0)) : mix(uRock, uRock2, mod(layer, 2.0));
+bool snowy = layer >= line.r, rocky = layer >= line.g;
+vec3 top = layer < 0.5 ? (kind == 12 ? uTop[12] : uSand) : snowy ? uSnow : rocky ? stone * hilly : ground;
+top *= 0.965 + 0.07 * vn(vAt.xz * 2.3) ;
+vec3 col = top;
+float ink = 0.0;
+if (vWall > 0.5) {
+  vec3 earth = snowy ? mix(uSnow, uRock, 0.24) : mix(top * 0.66, uSoil, rocky ? 0.25 : 0.42);
+  if (vInfo.x < -0.5) earth = mix(top, earth, 0.22);    // between tiles
+  else if (vInfo.x > 1.5) {                                  // the cut side of the model: bands of earth
+    float band = vAt.y * 0.9 + 0.7 * vn(vAt.xz * 0.5);
+    earth = mix(uSoil, uRock, 0.35 + 0.35 * sin(floor(band) * 2.4)) * (vAt.y > layer - 0.7 ? 0.9 : 0.78);
+  } else earth *= 0.72 + 0.34 * vInfo.x;
+  col = earth;
+} else {
+  float slope = max(vInfo.y, 0.001), part = vInfo.x - floor(vInfo.x + 0.0001);
+  float toFoot = (1.0 - part) / slope, toLip = part / slope;
+  // light gathers less where a wall rises, and the lip catches a little more of it
+  col *= mix(0.66, 1.0, smoothstep(0.0, 0.34, toFoot)) * mix(0.8, 1.0, smoothstep(0.0, max(0.05, px * 1.4), toFoot));
+  col *= 1.0 + 0.1 * (1.0 - smoothstep(0.03, max(0.075, px * 1.5), toLip));
+}
+vec3 marks = texture2D(uInk, uv).rgb;
+float aa = clamp(px * 0.35, 0.04, 0.25);
+float wet = layer > line.g ? 0.0 : max(marks.r, marks.b);   // rivers begin below the bare rock
+col = mix(col, col * 0.62, smoothstep(0.24 - aa, 0.24 + aa, wet) * 0.7);
+col = mix(col, uRiver * (vWall > 0.5 ? 1.12 : 1.0), smoothstep(0.46 - aa, 0.46 + aa, wet));
+if (uTrails > 0.0 && vWall < 0.5) {
+  col = mix(col, vec3(1.0, 0.93, 0.78), smoothstep(0.2 - aa, 0.2 + aa, marks.g) * uTrails * 0.85);
+  col = mix(col, vec3(0.47, 0.13, 0.06), smoothstep(0.52 - aa, 0.52 + aa, marks.g) * uTrails);
+}
+diffuseColor.rgb = col;`
+    );
+  }
+
+  function seaMaterial(s) {
+    return paint(
+      new s.THREE.MeshLambertMaterial(),
+      s.uniforms,
+      "varying vec3 vAt;\n",
+      "vAt = position;",
+      `uniform sampler2D uShore, uInk; uniform vec3 uDeep, uOpen, uShallow, uFoam; uniform vec2 uModel; uniform float uTime, uFlow, uTrails; varying vec3 vAt;
+${GLSL_NOISE}`,
+      `
+vec2 uv = vAt.xz / uModel + 0.5;
+float off = -texture2D(uShore, uv).r * 0.0977;          // distance to the shore in model units
+float slow = uTime * 0.05;
+float big = vn(vAt.xz * 0.11 + slow * 0.4) * 0.6 + vn(vAt.xz * 0.27 - slow * 0.5) * 0.4;
+float far = off + (big - 0.5) * 3.2;
+vec3 col = mix(uOpen, uDeep, smoothstep(2.5, 9.0, far));
+col = mix(uShallow, col, smoothstep(0.1, 2.3, off + (vn(vAt.xz * 0.9) - 0.5) * 0.9));
+// brush strokes of lighter water, drifting slowly
+float stroke = vn(vec2(vAt.x * 0.22 + slow * 1.4, vAt.z * 0.75 + 3.0 * vn(vAt.xz * 0.16)));
+col = mix(col, mix(uOpen, uShallow, 0.5), smoothstep(0.55, 0.95, stroke) * 0.4);
+float wob = vn(vAt.xz * 2.4 + slow) * 0.24;
+float px = length(fwidth(vAt.xz)) * 0.7;
+float edge = 1.0 - smoothstep(0.1, 0.1 + max(0.05, px), off - wob * 0.5);
+float t = fract(uTime * 0.09 + vn(vAt.xz * 0.14) * 1.6);
+float ring = off - 0.2 - t * 0.95 - wob;
+float wave = (1.0 - smoothstep(0.02, 0.05 + px, abs(ring))) * (1.0 - t) * smoothstep(0.0, 0.18, t) * smoothstep(0.3, 0.55, vn(vAt.xz * 1.1 + 5.0));
+col = mix(col, uFoam, clamp(edge * 0.8 + wave * 0.75, 0.0, 1.0) * uFlow);
+if (uTrails > 0.0) { float m = texture2D(uInk, uv).g; col = mix(col, uFoam, smoothstep(0.4, 0.6, m) * uTrails * 0.8); }
+diffuseColor.rgb = col;`
+    );
+  }
+
+  function buildScene(s) {
+    const T = s.THREE, world = s.world, g = s.ground;
+    const sea = SEAS[world.liquid] || SEAS.water;
+    const hex = (c) => new T.Color(c), rgb = (c) => new T.Color().setRGB(c[0] / 255, c[1] / 255, c[2] / 255, T.SRGBColorSpace);
+    const tops = PALETTE.map(hex);
+    const look = Object.fromEntries(Object.entries(LOOK).map(([k, v]) => [k, hex(v)]));
+    if (world.colours) {
+      world.colours.forEach((c, i) => tops[i] && tops[i].copy(rgb(c)));
+      const bare = tops[4].clone(), white = hex("#ffffff");
+      Object.assign(look, {
+        sand: bare.clone().lerp(white, 0.22), rock: bare.clone().multiplyScalar(0.72), rock2: bare.clone().multiplyScalar(0.6),
+        mesa: bare.clone().multiplyScalar(0.84), mesa2: bare.clone().multiplyScalar(0.7), snow: tops[12].clone().lerp(white, 0.35), soil: bare.clone().multiplyScalar(0.42),
+      });
+    }
+    if (world.leaf) {
+      [0, 1, 5, 6, 7, 8, 9, 10].forEach((i) => tops[i].lerp(rgb(world.leaf), 0.7));
+    }
+    const tex = (data, w, h, format, type, filter) => {
+      const t = new T.DataTexture(data, w, h, format, type);
+      t.minFilter = t.magFilter = filter;
+      t.needsUpdate = true;
+      s.junk.push(t);
+      return t;
+    };
+    const half = (a) => Uint16Array.from(a, (v) => T.DataUtils.toHalfFloat(v));
+    const { bw, bh, index } = s.biomes, lines = new Uint8Array(bw * bh * 4);
+    for (let i = 0; i < bw * bh; i++) {
+      lines[i * 4] = clamp(s.lines.snow[i] * 8, 0, 255);
+      lines[i * 4 + 1] = clamp(s.lines.rock[i] * 8, 0, 255);
+    }
+    // the shore as the land is really cut, crinkles and all
+    const shore = new Float32Array(g.fw * g.fh);
+    for (let y = 0, i = 0; y < g.fh; y++) for (let x = 0; x < g.fw; x++, i++) {
+      layerAt(g, (x + 0.5) / g.fw, (y + 0.5) / g.fh, false);
+      shore[i] = at.d;
+    }
+    s.uniforms = {
+      uBiome: { value: tex(index, bw, bh, T.RedFormat, T.UnsignedByteType, T.NearestFilter) },
+      uLines: { value: tex(lines, bw, bh, T.RGBAFormat, T.UnsignedByteType, T.LinearFilter) },
+      uShore: { value: tex(half(shore), g.fw, g.fh, T.RedFormat, T.HalfFloatType, T.LinearFilter) },
+      uInk: { value: null },
+      uTop: { value: tops },
+      uSand: { value: look.sand }, uRock: { value: look.rock }, uRock2: { value: look.rock2 }, uMesa: { value: look.mesa },
+      uMesa2: { value: look.mesa2 }, uSnow: { value: look.snow }, uSoil: { value: look.soil },
+      uRiver: { value: hex(sea[1]).lerp(hex(sea[2]), 0.25) },
+      uDeep: { value: hex(sea[0]) }, uOpen: { value: hex(sea[1]) }, uShallow: { value: hex(sea[2]) }, uFoam: { value: hex(sea[3]) },
+      uModel: { value: new T.Vector2(SIZE, g.deep) }, uCells: { value: new T.Vector2(bw, bh) },
+      uTime: { value: 3 }, uFlow: { value: world.liquid === "none" ? 0 : 1 }, uTrails: { value: 0 },
+    };
+    drawInk(s, null);
+
+    const sun = new T.DirectionalLight(0xffeed2, 2.45);
+    sun.shadow.bias = -0.0006;
+    sun.shadow.normalBias = 0.05;
+    s.scene.add(sun, sun.target);
+    s.sun = sun;
+    s.scene.add(new T.HemisphereLight(0xd9ecff, 0xa9825c, 1.62));
+
+    s.landMat = landMaterial(s);
+    s.seaMat = seaMaterial(s);
+    s.junk.push(s.landMat, s.seaMat);
+    const surface = new T.PlaneGeometry(SIZE, g.deep).rotateX(-Math.PI / 2);
+    const water = new T.Mesh(surface, s.seaMat);
+    water.receiveShadow = true;
+    s.scene.add(water);
+
+    // the block it all stands on: a side of water, then a thin dark foot
+    const sideMat = new T.MeshLambertMaterial({ vertexColors: true });
+    const block = new T.BoxGeometry(SIZE, BLOCK, g.deep, 1, 3, 1), tint = new Float32Array(block.attributes.position.count * 3);
+    for (let i = 0; i < tint.length / 3; i++) {
+      const c = hex(sea[1]).lerp(hex(sea[0]).multiplyScalar(0.55), clamp(0.5 - block.attributes.position.getY(i) / BLOCK, 0, 1));
+      c.toArray(tint, i * 3);
+    }
+    block.setAttribute("color", new T.BufferAttribute(tint, 3));
+    const body = new T.Mesh(block, sideMat);
+    body.position.y = -BLOCK / 2 - 0.02;
+    const footMat = new T.MeshLambertMaterial({ color: 0x4a3428 }), foot = new T.BoxGeometry(SIZE + 1.6, 1.1, g.deep + 1.6);
+    const base = new T.Mesh(foot, footMat);
+    base.position.y = -BLOCK - 0.55;
+    // its shadow on the table
+    const blot = document.createElement("canvas");
+    blot.width = blot.height = 128;
+    const c2 = blot.getContext("2d"), fade = c2.createRadialGradient(64, 64, 20, 64, 64, 64);
+    for (let i = 0; i <= 8; i++) fade.addColorStop(i / 8, `rgba(6,20,26,${(0.62 * (1 - smooth(0, 1, i / 8))).toFixed(3)})`);
+    c2.fillStyle = fade;
+    c2.fillRect(0, 0, 128, 128);
+    const blotTex = new T.CanvasTexture(blot), blotMat = new T.MeshBasicMaterial({ map: blotTex, transparent: true, depthWrite: false });
+    const table = new T.PlaneGeometry(SIZE * 1.5, g.deep * 1.75).rotateX(-Math.PI / 2), shade = new T.Mesh(table, blotMat);
+    shade.position.set(3, -BLOCK - 1.15, 3);
+    s.scene.add(body, base, shade);
+    s.junk.push(surface, sideMat, block, footMat, foot, blotTex, blotMat, table);
+
+    s.landGroup = new T.Group();
+    s.treeGroup = new T.Group();
+    s.scene.add(s.landGroup, s.treeGroup);
+  }
+
+  // Rivers (red), trails (green) and lakes (blue) as one picture. The shader cuts it at a level, so lines stay sharp.
+  function drawInk(s, trails) {
+    const T = s.THREE, world = s.world, w = Math.min(4096, s.renderer.capabilities.maxTextureSize), h = Math.round(w * s.ground.aspect), unit = w / SIZE;
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    const g = c.getContext("2d");
+    g.fillStyle = "#000";
+    g.fillRect(0, 0, w, h);
+    g.globalCompositeOperation = "lighter";
+    g.lineCap = g.lineJoin = "round";
+    if (world.lakes) {
+      const small = document.createElement("canvas");
+      small.width = world.w;
+      small.height = world.h;
+      const sg = small.getContext("2d"), im = sg.createImageData(world.w, world.h);
+      const lakes = soften(Float32Array.from(world.lakes), world.w, world.h, 2); // rounds the shores, drops the specks
+      for (let i = 0; i < lakes.length; i++) {
+        im.data[i * 4 + 2] = lakes[i] * 255;
+        im.data[i * 4 + 3] = 255;
+      }
+      sg.putImageData(im, 0, 0);
+      g.drawImage(small, 0, 0, w, h);
+    }
+    const turns = world.wrap ? [0, -w, w] : [0];
+    const biggest = (world.rivers || []).filter((r) => r.x.length > 2).sort((a, b) => b.v[b.v.length - 1] - a.v[a.v.length - 1]).slice(0, 150);
+    const least = biggest.length ? Math.log(Math.max(1e-6, biggest[biggest.length - 1].v.at(-1))) : 0;
+    const most = biggest.length ? Math.log(Math.max(1e-6, biggest[0].v.at(-1))) : 1;
+    g.strokeStyle = "#f00";
+    for (const off of turns) for (const r of biggest) {
+      const X = (i) => r.x[i] * w + off, Y = (i) => r.y[i] * h;
+      for (let i = 1; i < r.x.length; i++) {
+        const big = (Math.log(Math.max(1e-6, r.v[i])) - least) / Math.max(0.5, most - least);
+        if (big < -0.05) continue;
+        g.lineWidth = unit * mix(0.15, 0.42, clamp(big, 0, 1));
+        g.beginPath();
+        g.moveTo((X(Math.max(0, i - 2)) + X(i - 1)) / 2, (Y(Math.max(0, i - 2)) + Y(i - 1)) / 2);
+        g.quadraticCurveTo(X(i - 1), Y(i - 1), (X(i - 1) + X(i)) / 2, (Y(i - 1) + Y(i)) / 2);
+        g.stroke();
+      }
+    }
+    g.strokeStyle = "#0f0";
+    g.lineWidth = unit * 0.2;
+    g.setLineDash([unit * 0.5, unit * 0.42]);
+    g.lineCap = "butt";
+    for (const off of turns) for (const r of trails || []) {
+      g.beginPath();
+      r.x.forEach((x, i) => (i ? g.lineTo(x * w + off, r.y[i] * h) : g.moveTo(x * w + off, r.y[i] * h)));
+      g.stroke();
+    }
+    const t = new T.CanvasTexture(c);
+    t.flipY = false;
+    t.colorSpace = T.NoColorSpace;
+    t.anisotropy = Math.min(4, s.renderer.capabilities.getMaxAnisotropy());
+    if (s.uniforms.uInk.value) s.uniforms.uInk.value.dispose();
+    s.uniforms.uInk.value = t;
+  }
+
+  // -- trees -----------------------------------------------------------------------------------------------------
+
+  // Three kinds of toy tree, each one small shape with its shading painted on: dark at the foot, bright at the top.
+  function treeShapes(T) {
+    const join = (parts) => {
+      const pos = [], nor = [], col = [];
+      for (const [geo, low, high, trunk] of parts) {
+        const p = geo.index ? geo.toNonIndexed() : geo;
+        p.computeVertexNormals();
+        for (let i = 0; i < p.attributes.position.count; i++) {
+          const y = p.attributes.position.getY(i), t = clamp((y - low) / (high - low), 0, 1);
+          pos.push(p.attributes.position.getX(i), y, p.attributes.position.getZ(i));
+          nor.push(p.attributes.normal.getX(i), p.attributes.normal.getY(i), p.attributes.normal.getZ(i));
+          const v = trunk ? [0.5, 0.36, 0.3] : [mix(0.5, 1.22, t), mix(0.56, 1.16, t), mix(0.62, 0.95, t)];
+          col.push(...v);
+        }
+        geo.dispose();
+      }
+      const out = new T.BufferGeometry();
+      out.setAttribute("position", new T.Float32BufferAttribute(pos, 3));
+      out.setAttribute("normal", new T.Float32BufferAttribute(nor, 3));
+      out.setAttribute("color", new T.Float32BufferAttribute(col, 3));
+      return out;
+    };
+    const ball = (r, x, y, z, squash) => new T.IcosahedronGeometry(r, 0).scale(1, squash, 1).rotateY(x * 5 + z * 3).translate(x, y, z);
+    const cone = (r, h, y) => new T.ConeGeometry(r, h, 6, 1, true).translate(0, y + h / 2, 0);
+    const trunk = (h) => new T.CylinderGeometry(0.06, 0.08, h, 4, 1, true).translate(0, h / 2, 0);
+    return [
+      join([[ball(0.42, 0, 0.5, 0, 0.92), 0.1, 0.95], [ball(0.28, 0.26, 0.34, 0.12, 0.9), 0.1, 0.8], [ball(0.24, -0.22, 0.3, 0.18, 0.9), 0.1, 0.8]]),
+      join([[cone(0.4, 0.62, 0.12), 0.05, 0.9], [cone(0.29, 0.6, 0.55), 0.3, 1.2], [trunk(0.16), 0, 1, true]]),
+      join([[trunk(0.5), 0, 1, true], [ball(0.46, 0, 0.62, 0, 0.36), 0.42, 0.8], [ball(0.26, 0.26, 0.52, 0.1, 0.36), 0.36, 0.7]]),
+    ];
+  }
+
+  // Where trees could stand. The first ones are far apart and always shown; the rest fill in as you come closer.
+  function plantTile(s, tile) {
+    const g = s.ground, { bw, bh, index } = s.biomes, out = [];
+    const each = [[0.72, 0], [0.36, 1]], left = (tile.i / s.tx) * SIZE, up = (tile.j / s.tz) * g.deep, wide = SIZE / s.tx, deep = g.deep / s.tz;
+    for (const [gap, rank] of each) {
+      for (let y = Math.ceil(up / gap); y * gap < up + deep; y++) for (let x = Math.ceil(left / gap); x * gap < left + wide; x++) {
+        const a = hash(x + rank * 5000, y), b = hash(x, y + 9000 + rank * 5000), c = hash(x + 777, y + 333 + rank);
+        const px = (x + (a - 0.5) * 0.8) * gap, pz = (y + (b - 0.5) * 0.8) * gap, u = px / SIZE, v = pz / g.deep;
+        if (u <= 0.002 || v <= 0.002 || u >= 0.998 || v >= 0.998) continue;
+        const cell = Math.min(bh - 1, Math.floor(v * bh)) * bw + Math.min(bw - 1, Math.floor(u * bw)), kind = TREES[index[cell]];
+        if (!kind) continue;
+        // woods have edges and clearings
+        const wood = noise(px * 0.42 + 5, pz * 0.42) * 0.65 + noise(px * 1.1, pz * 1.1 + 9) * 0.35;
+        if (wood > kind[0] * 0.62 + 0.2 || c > 0.35 + kind[0]) continue;
+        const q = layerAt(g, u, v, false), layer = Math.floor(q);
+        if (q < 1.12 || layer >= s.lines.rock[cell] - 0.4) continue;
+        // only where it can stand level, for the coarse land and for the fine
+        const e = 0.17;
+        let level = Math.floor(layerAt(g, u, v, true)) === layer;
+        for (const [dx, dz] of [[e, 0], [-e, 0], [0, e], [0, -e]]) level = level && Math.floor(layerAt(g, u + dx / SIZE, v + dz / g.deep, dx > 0 || dz > 0)) === layer;
+        if (!level) continue;
+        out.push({ x: px - SIZE / 2, z: pz - g.deep / 2, layer, rank: rank + c * 0.98, turn: a * 6.28, size: kind[3] * mix(0.82, 1.25, b), kind: kind[1][Math.floor(c * 7919) % kind[1].length], biome: index[cell], tone: a });
+      }
+    }
+    return out.sort((p, q) => p.rank - q.rank);
+  }
+
+  function buildTrees(s) {
+    const T = s.THREE, shapes = treeShapes(T);
+    const mat = new T.MeshLambertMaterial({ vertexColors: true, flatShading: true });
+    s.junk.push(mat, ...shapes);
+    const leaf = s.world.leaf && new T.Color().setRGB(...s.world.leaf.map((v) => v / 255), T.SRGBColorSpace), c = new T.Color();
+    for (const tile of s.tiles) {
+      tile.trees = [0, 1, 2].map((kind) => {
+        const list = tile.plants.filter((p) => p.kind === kind);
+        if (!list.length) return null;
+        const mesh = new T.InstancedMesh(shapes[kind], mat, list.length);
+        mesh.castShadow = mesh.receiveShadow = true;
+        mesh.frustumCulled = false;                       // done by tile, in frame()
+        list.forEach((p, i) => {
+          c.set(TREES[p.biome][2]);
+          if (leaf) c.lerp(leaf, 0.75);
+          c.offsetHSL((p.tone - 0.5) * 0.045, 0, (p.tone - 0.5) * 0.07);
+          mesh.setColorAt(i, c);
+        });
+        s.treeGroup.add(mesh);
+        return { mesh, list };
+      }).filter(Boolean);
+      tile.plants = null;
+    }
+  }
+
+  // Trees get smaller and more numerous as you come closer, so that a wood stays a wood.
+  function setTrees(s, force) {
+    const close = 1 - smooth(16, 62, s.view.dist), key = [close.toFixed(2), s.height.toFixed(3), s.density, s.quality].join();
+    if (!force && key === s.treeKey) return;
+    s.treeKey = key;
+    const T = s.THREE, m = (s.scratch = s.scratch || new T.Matrix4()), size = mix(1, 0.6, close), step = STEP * s.height;
+    const shown = 2 * s.density * QUALITY[s.quality].trees * mix(0.5, 1, close);
+    for (const tile of s.tiles) for (const { mesh, list } of tile.trees) {
+      let n = 0;
+      while (n < list.length && list[n].rank < shown) {
+        const p = list[n], k = size * p.size * smooth(0, 0.16, shown - p.rank), cos = Math.cos(p.turn) * k, sin = Math.sin(p.turn) * k;
+        m.set(cos, 0, sin, p.x, 0, k * 1.12, 0, p.layer * step - 0.02, -sin, 0, cos, p.z, 0, 0, 0, 1);
+        mesh.setMatrixAt(n++, m);
+      }
+      mesh.count = n;
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+    s.shadowsDue = true;
+  }
+
+  // -- the screen ------------------------------------------------------------------------------------------------
+
+  function injectStyles() {
+    if (document.getElementById(STYLE_ID)) return;
+    const style = document.createElement("style");
+    style.id = STYLE_ID;
+    style.textContent = `
+#${OVERLAY_ID} { position: fixed; inset: 0; height: 100vh; height: 100svh; z-index: 99999; overflow: hidden; color: #f4efe6; font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  background: radial-gradient(120% 90% at 50% 34%, #6f9a97 0%, #3f6a70 38%, #22414b 72%, #162c36 100%); user-select: none; -webkit-user-select: none; }
+#${OVERLAY_ID} * { box-sizing: border-box; }
+#${OVERLAY_ID} [hidden] { display: none !important; }
+.gdio-stage { position: absolute; inset: 0; cursor: grab; touch-action: none; }
+.gdio-stage.gdio-drag { cursor: grabbing; }
+.gdio-stage canvas { display: block; width: 100%; height: 100%; outline: none; }
+.gdio-stage canvas, .gdio-labels { opacity: 0; transition: opacity .5s ease; }
+.gdio-ready .gdio-stage canvas { opacity: 1; }
+.gdio-ready .gdio-labels { opacity: 1; transition-delay: .7s; }
+.gdio-stage canvas:focus-visible { outline: 2px solid #ffd98a; outline-offset: -4px; }
+.gdio-panel { background: rgba(20, 38, 46, .82); border: 1px solid rgba(255, 255, 255, .13); border-radius: 12px; backdrop-filter: blur(10px); box-shadow: 0 6px 24px rgba(5, 16, 22, .28); }
+.gdio-title { position: absolute; top: 14px; left: 16px; padding: 7px 13px; font-weight: 600; pointer-events: none; }
+.gdio-title span { margin-left: 8px; font-weight: 400; color: #c3d0d1; }
+.gdio-side { position: absolute; top: 14px; right: 16px; display: grid; gap: 8px; }
+.gdio-bar { position: absolute; left: 50%; bottom: max(14px, env(safe-area-inset-bottom)); transform: translateX(-50%); display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 14px; padding: 9px 14px; width: max-content; max-width: calc(100% - 24px); }
+.gdio-bar > div { display: flex; align-items: center; gap: 6px; }
+.gdio-bar label { display: flex; align-items: center; gap: 8px; color: #d7dfdd; white-space: nowrap; }
+.gdio-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 36px; min-height: 36px; padding: 0 12px; border: 1px solid rgba(255, 255, 255, .15); border-radius: 9px; background: rgba(255, 255, 255, .07); color: inherit; font: inherit; font-weight: 500; white-space: nowrap; cursor: pointer; transition: background-color .14s ease, border-color .14s ease; }
+.gdio-side .gdio-btn { padding: 0; background: rgba(20, 38, 46, .82); font-size: 18px; backdrop-filter: blur(10px); }
+.gdio-btn:hover { background: #e5484d; border-color: #e5484d; color: #fff; }
+.gdio-btn[aria-pressed="true"] { background: #ffe2a6; border-color: #ffe2a6; color: #3a2616; }
+.gdio-btn[aria-pressed="true"]:hover { background: #e5484d; border-color: #e5484d; color: #fff; }
+.gdio-btn:focus-visible, .gdio-bar input:focus-visible { outline: 2px solid #ffd98a; outline-offset: 2px; }
+.gdio-btn[aria-busy="true"] { opacity: .6; cursor: progress; }
+.gdio-btn svg { width: 20px; height: 20px; }
+.gdio-bar input { width: 96px; height: 20px; margin: 0; accent-color: #ffcf73; cursor: pointer; }
+.gdio-bar input:hover { accent-color: #e5484d; }
+.gdio-seg { gap: 0 !important; }
+.gdio-seg .gdio-btn:first-child { border-radius: 9px 0 0 9px; }
+.gdio-seg .gdio-btn:last-child { border-radius: 0 9px 9px 0; border-left: 0; }
+.gdio-note { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 14px; padding: 24px; text-align: center; font-size: 15px; pointer-events: none; }
+.gdio-note p { max-width: 380px; margin: 0; padding: 12px 18px; }
+.gdio-note .gdio-btn { pointer-events: auto; background: rgba(20, 38, 46, .9); }
+.gdio-track { width: 190px; height: 6px; border-radius: 3px; background: rgba(255, 255, 255, .2); overflow: hidden; }
+.gdio-track i { display: block; width: 100%; height: 100%; background: #ffd98a; transform: scaleX(0); transform-origin: left; transition: transform .15s linear; }
+.gdio-labels { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.gdio-label { position: absolute; left: 0; top: 0; display: flex; align-items: center; gap: 5px; height: 26px; margin: -13px 0 0 -8px; padding: 0 5px; border: 0; background: none; cursor: pointer; pointer-events: auto; white-space: nowrap;
+  font: 600 15px/1 "Palatino Linotype", Palatino, "Book Antiqua", "URW Palladio L", Georgia, serif; letter-spacing: .02em; color: #4b2a1a; -webkit-text-stroke: 3.5px #fff3dc; paint-order: stroke fill; }
+.gdio-label i { flex: none; width: 9px; height: 9px; border-radius: 50%; background: #c0462c; border: 2px solid #fff3dc; }
+.gdio-label.gdio-peak { font-size: 13px; }
+.gdio-label.gdio-peak i { width: 0; height: 0; border: 5px solid transparent; border-top: 0; border-bottom: 8px solid #4b2a1a; border-radius: 0; background: none; }
+.gdio-label.gdio-town { font-size: 14px; }
+.gdio-label.gdio-picked i { width: 13px; height: 13px; background: #e5484d; }
+.gdio-label:hover, .gdio-label:focus-visible { color: #c62f35; z-index: 9; }
+.gdio-label.gdio-bare span { display: none; }
+.gdio-label.gdio-bare:hover span, .gdio-label.gdio-bare:focus-visible span { display: inline; }
+.gdio-card { position: absolute; top: 60px; left: 16px; width: min(270px, calc(100% - 84px)); max-height: 46%; overflow: auto; padding: 10px 13px; line-height: 1.5; user-select: text; -webkit-user-select: text; }
+.gdio-card h3 { margin: 0 26px 3px 0; font-size: 13.5px; }
+.gdio-card p { margin: 2px 0; color: #dbe3e1; }
+.gdio-card .gdio-btn { position: absolute; top: 5px; right: 5px; min-width: 28px; min-height: 28px; padding: 0; border: 0; background: none; font-size: 16px; }
+@media (pointer: coarse) { .gdio-btn { min-width: 44px; min-height: 44px; } .gdio-label { height: 34px; margin-top: -17px; } .gdio-bar input { height: 32px; } }
+@media (max-width: 900px) { .gdio-title span { display: none; } }
+@media (max-width: 720px) { .gdio-bar { gap: 6px 10px; padding: 8px 10px; } .gdio-bar input { width: 84px; } .gdio-btn { padding: 0 9px; } .gdio-label { font-size: 13px; } }
+@media (prefers-reduced-motion: reduce) { .gdio-stage canvas, .gdio-labels, .gdio-track i, .gdio-btn { transition: none !important; } }
+`;
+    document.head.appendChild(style);
+  }
+
+  function buildScreen(name) {
+    const root = document.createElement("div");
+    root.id = OVERLAY_ID;
+    root.setAttribute("role", "dialog");
+    root.setAttribute("aria-modal", "true");
+    root.setAttribute("aria-label", name);
+    root.innerHTML = `
+<div class="gdio-stage"></div>
+<div class="gdio-labels"></div>
+<div class="gdio-title gdio-panel"><b></b><span>Drag to move · Right-drag to turn · Scroll to zoom · Click a place</span></div>
+<div class="gdio-side">
+  <button type="button" class="gdio-btn" data-do="close" aria-label="Close" title="Close (Esc)">&times;</button>
+  <button type="button" class="gdio-btn" data-do="in" aria-label="Zoom in" title="Zoom in (+)">+</button>
+  <button type="button" class="gdio-btn" data-do="out" aria-label="Zoom out" title="Zoom out (-)">&minus;</button>
+  <button type="button" class="gdio-btn" data-do="north" aria-label="Turn north up" title="Turn north up"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l3.4 9H8.6z" fill="#ff7a6b"/><path d="M12 21l-3.4-9h6.8z" fill="#cfd8d8"/></svg></button>
+</div>
+<div class="gdio-card gdio-panel" role="status" aria-live="polite" hidden></div>
+<div class="gdio-bar gdio-panel" role="group" aria-label="View settings" hidden>
+  <div class="gdio-seg" role="group" aria-label="Look from">
+    <button type="button" class="gdio-btn" data-do="tilted" aria-pressed="true">Tilted</button><button type="button" class="gdio-btn" data-do="above" aria-pressed="false">From above</button>
+  </div>
+  <div>
+    <label>Height <input type="range" data-set="height" min="0.4" max="2" step="0.05" value="1" aria-label="Height of the layers"></label>
+    <label data-trees>Trees <input type="range" data-set="trees" min="0" max="1" step="0.05" value="1" aria-label="How many trees"></label>
+  </div>
+  <div>
+    <button type="button" class="gdio-btn" data-do="labels" aria-pressed="true">Labels</button>
+    <button type="button" class="gdio-btn" data-do="trails" aria-pressed="false">Trails</button>
+    <button type="button" class="gdio-btn" data-do="reset">Reset view</button>
+  </div>
+</div>
+<div class="gdio-note" role="status"><p class="gdio-panel"></p><div class="gdio-track"><i></i></div><button type="button" class="gdio-btn" data-do="close" hidden>Close</button></div>`;
+    root.querySelector(".gdio-title b").textContent = name;
+    document.body.appendChild(root);
+    const $ = (q) => root.querySelector(q);
+    return {
+      root, stage: $(".gdio-stage"), labels: $(".gdio-labels"), card: $(".gdio-card"), bar: $(".gdio-bar"), note: $(".gdio-note"), noteText: $(".gdio-note p"),
+      track: $(".gdio-track"), fill: $(".gdio-track i"), noteClose: $(".gdio-note button"), needle: $("[data-do=north] svg"), btn: (k) => $(`[data-do=${k}]`), set: (k) => $(`[data-set=${k}]`),
+    };
+  }
+
+  // text "" hides it. done: 0..1 shows a bar; without it there is a way out.
+  function note(s, text, done) {
+    s.dom.note.hidden = !text;
+    s.dom.noteText.textContent = text;
+    s.dom.track.hidden = done === undefined;
+    s.dom.fill.style.transform = `scaleX(${done || 0})`;
+    s.dom.noteClose.hidden = done !== undefined;
+  }
+
+  // -- looking around --------------------------------------------------------------------------------------------
+
+  // How far away the whole model just fits, for this shape of window.
+  function fitDist(s, tilt) {
+    const tan = Math.tan((s.camera.fov * Math.PI) / 360), aspect = s.camera.aspect, deep = s.ground.deep;
+    const c = Math.cos(tilt), n = Math.sin(tilt), need = (x, z) => Math.max(Math.abs(x) / (tan * aspect), Math.abs(z * c) / (tan * 0.86)) + z * n;
+    return 1.03 * Math.max(need(SIZE / 2, deep / 2), need(SIZE / 2, -deep / 2));
+  }
+
+  function home(s, tilt) {
+    // on a tall screen the whole width would be a thin strip: start closer, at the highest land
+    const part = mix(0.5, 1, smooth(0.5, 1.25, s.camera.aspect)), side = part < 0.95 && s.peaks[0] ? clamp((s.peaks[0].x - 0.5) * SIZE, -24, 24) : 0;
+    return { x: side, z: s.ground.deep * 0.12 * Math.sin(tilt), dist: fitDist(s, tilt) * part, turn: 0, tilt };
+  }
+
+  function keepIn(s) {
+    const w = s.want, half = s.ground.deep / 2;
+    w.dist = clamp(w.dist, NEAREST, fitDist(s, w.tilt) * 1.35);
+    w.x = clamp(w.x, -SIZE / 2, SIZE / 2);
+    w.z = clamp(w.z, -half, half);
+    w.tilt = clamp(w.tilt, 0, MAX_TILT);
+    s.dirty = true;
+  }
+
+  const groundAt = (s, x, z) => {
+    const u = x / SIZE + 0.5, v = z / s.ground.deep + 0.5;
+    return u < 0 || v < 0 || u > 1 || v > 1 ? -99 : heightOf(layerAt(s.ground, u, v, false)) * STEP * s.height;
+  };
+
+  function aim(s) {
+    const v = s.view, sinT = Math.sin(v.tilt), cosT = Math.cos(v.tilt), cam = s.camera;
+    const x = v.x + Math.sin(v.turn) * sinT * v.dist, z = v.z + Math.cos(v.turn) * sinT * v.dist;
+    // high ground lifts the view, so that zooming in never ends inside a mountain
+    const lift = Math.max(0, groundAt(s, v.x, v.z)) * smooth(70, 25, v.dist);
+    s.lift += (lift - s.lift) * (s.jump ? 1 : 0.12);
+    const y = Math.max(s.lift + cosT * v.dist, groundAt(s, x, z) + 1.6);
+    cam.position.set(x, y, z);
+    cam.up.set(-Math.sin(v.turn), 1e-3 + sinT, -Math.cos(v.turn));
+    cam.lookAt(v.x, s.lift, v.z);
+    cam.near = Math.max(0.3, v.dist * 0.04);
+    cam.far = v.dist * 2 + SIZE * 2;
+    cam.updateProjectionMatrix();
+    cam.updateMatrixWorld();
+    s.dom.needle.style.transform = `rotate(${(v.turn * 180) / Math.PI}deg)`;
+    return Math.abs(lift - s.lift) > 0.003;
+  }
+
+  // The place under a point of the screen, found by walking along the line of sight. null: beside the model.
+  function hit(s, cx, cy) {
+    const r = s.renderer.domElement.getBoundingClientRect(), T = s.THREE;
+    const ray = (s.ray = s.ray || new T.Raycaster()), o = ray.ray.origin, d = ray.ray.direction;
+    ray.setFromCamera(new T.Vector2(((cx - r.left) / r.width) * 2 - 1, 1 - ((cy - r.top) / r.height) * 2), s.camera);
+    if (d.y >= -1e-4) return null;
+    const top = (LAYERS + 4) * STEP * s.height, from = Math.max(0, (top - o.y) / d.y), to = -o.y / d.y;
+    let a = from, b = to;
+    for (let i = 1; i <= 160; i++) {
+      const t = mix(from, to, i / 160);
+      if (groundAt(s, o.x + d.x * t, o.z + d.z * t) >= o.y + d.y * t) { b = t; break; }
+      a = t;
+    }
+    for (let i = 0; i < 8; i++) {
+      const t = (a + b) / 2;
+      if (groundAt(s, o.x + d.x * t, o.z + d.z * t) >= o.y + d.y * t) b = t;
+      else a = t;
+    }
+    const x = (o.x + d.x * b) / SIZE + 0.5, y = (o.z + d.z * b) / s.ground.deep + 0.5;
+    return x < 0 || y < 0 || x >= 1 || y >= 1 ? null : { x, y };
+  }
+
+  function showCard(s, title, lines) {
+    const card = s.dom.card, x = document.createElement("button"), h = document.createElement("h3");
+    x.type = "button";
+    x.className = "gdio-btn";
+    x.textContent = "\u00d7";
+    x.setAttribute("aria-label", "Close place details");
+    x.onclick = () => hideCard(s);
+    h.textContent = title;
+    card.replaceChildren(x, h, ...lines.map((line) => {
+      const p = document.createElement("p");
+      p.textContent = String(line);
+      return p;
+    }));
+    card.hidden = false;
+  }
+
+  function hideCard(s) {
+    s.picked = {};
+    s.dom.card.hidden = true;
+  }
+
+  async function pick(s, place, label) {
+    const { w, h, land, metres } = s.world, i = Math.floor(place.y * h) * w + Math.floor(place.x * w), dry = Boolean(land[i]);
+    const facts = [dry ? `${Math.round(metres[i]).toLocaleString()} m` : "sea"], ticket = (s.picked = {});
+    const title = label || (s.world.where ? s.world.where(place) : "This place");
+    showCard(s, title, facts);
+    if (!s.world.onPick) return;
+    let lines;
+    try {
+      lines = await s.world.onPick({ x: place.x, y: place.y, height: dry ? metres[i] : 0, liquid: !dry, label });
+    } catch (err) {
+      lines = ["Could not look this place up: " + err.message];
+    }
+    if (state === s && s.picked === ticket && lines && lines.length) showCard(s, title, lines);
+  }
+
+  // -- labels ----------------------------------------------------------------------------------------------------
+
+  // The highest places, far apart from each other, with their true height.
+  function findPeaks(s) {
+    const { w, h, land, metres } = s.world, out = [], step = Math.max(1, Math.round(w / 350)), all = [];
+    for (let y = 0; y < h; y += step) for (let x = 0; x < w; x += step) if (land[y * w + x] && metres[y * w + x] > 900) all.push([metres[y * w + x], x, y]);
+    all.sort((a, b) => b[0] - a[0]);
+    for (const [, x, y] of all) {
+      if (out.length >= 7) break;
+      if (out.some((p) => Math.hypot(p.x * w - x, p.y * h - y) < 0.13 * w)) continue;
+      if (layerAt(s.ground, (x + 0.5) / w, (y + 0.5) / h, false) < 4) continue;   // too narrow to stand out on the model
+      // the exact top is a few cells away at most
+      let best = y * w + x;
+      for (let j = Math.max(0, y - step); j <= Math.min(h - 1, y + step); j++) for (let i = Math.max(0, x - step); i <= Math.min(w - 1, x + step); i++) if (metres[j * w + i] > metres[best]) best = j * w + i;
+      // the smoothed model has its summit a little to one side: that is where the mark goes
+      let top = -1, mx = 0, my = 0;
+      for (let b = -8; b <= 8; b++) for (let a = -8; a <= 8; a++) {
+        const px = clamp((x + 0.5) / w + a * 0.003, 0, 0.999), py = clamp((y + 0.5) / h + (b * 0.003 * w) / h, 0, 0.999), q = layerAt(s.ground, px, py, false) - 0.02 * Math.hypot(a, b);
+        if (q > top) { top = q; mx = px; my = py; }
+      }
+      out.push({ mark: [mx, my], x: ((best % w) + 0.5) / w, y: (Math.floor(best / w) + 0.5) / h, label: `${Math.round(metres[best]).toLocaleString()} m`, peak: true });
+    }
+    return out;
+  }
+
+  function buildLabels(s) {
+    const weight = (l) => (l.picked ? 3e12 : l.peak ? 1e4 : Number.isFinite(l.people) ? 1e5 + l.people : 1e12);
+    const list = [...(s.world.labels || []).filter((l) => l && l.x >= 0 && l.x <= 1 && l.y >= 0 && l.y <= 1), ...s.peaks].sort((a, b) => weight(b) - weight(a));
+    s.labels = list.map((data) => {
+      const el = document.createElement("button");
+      el.type = "button";
+      el.className = "gdio-label" + (data.peak ? " gdio-peak" : data.picked ? " gdio-picked" : data.people !== undefined ? " gdio-town" : "");
+      const dot = el.appendChild(document.createElement("i"));
+      if (data.color) dot.style.background = data.color;
+      el.appendChild(document.createElement("span")).textContent = data.label || "";
+      if (data.peak) el.setAttribute("aria-label", `Peak, ${data.label}`);
+      el.onclick = () => {
+        s.want.x = (data.x - 0.5) * SIZE;
+        s.want.z = (data.y - 0.5) * s.ground.deep;
+        keepIn(s);
+        pick(s, data, data.peak ? "Peak" : data.label);
+      };
+      const [x, y] = data.mark || [data.x, data.y];
+      return { data, el, x: (x - 0.5) * SIZE, y: Math.max(0, heightOf(layerAt(s.ground, x, y, false))), z: (y - 0.5) * s.ground.deep, wide: 0 };
+    });
+    s.dom.labels.replaceChildren(...s.labels.map((l) => l.el));
+    s.labels.forEach((l) => (l.wide = l.el.offsetWidth));
+    s.dirty = true;
+  }
+
+  function placeLabels(s) {
+    s.dom.labels.hidden = !s.named;
+    if (!s.named) return;
+    const w = s.dom.stage.clientWidth, h = s.dom.stage.clientHeight, v = (s.point = s.point || new s.THREE.Vector3()), taken = [];
+    for (const l of s.labels) {
+      v.set(l.x, (l.y + 0.3) * STEP * s.height * s.grown, l.z).project(s.camera);
+      const x = ((v.x + 1) / 2) * w, y = ((1 - v.y) / 2) * h, on = v.z < 1 && x > -40 && x < w + 40 && y > -20 && y < h + 20;
+      l.el.hidden = !on;
+      if (!on) continue;
+      l.el.style.transform = `translate(${x.toFixed(1)}px,${y.toFixed(1)}px)`;
+      const free = !taken.some((b) => x - 8 < b[1] && x + l.wide > b[0] && Math.abs(y - b[2]) < 20);
+      if (free) taken.push([x - 8, x + l.wide, y]);
+      if (l.data.peak || (l.data.people !== undefined && !l.data.picked)) l.el.style.visibility = free ? "" : "hidden";
+      l.el.classList.toggle("gdio-bare", !free);
+    }
+  }
+
+  // -- every frame -----------------------------------------------------------------------------------------------
+
+  function setQuality(s, name) {
+    s.quality = name;
+    const q = QUALITY[name];
+    s.renderer.setPixelRatio(Math.min(global.devicePixelRatio || 1, q.ratio));
+    s.renderer.shadowMap.enabled = s.sun.castShadow = q.shadow > 0;
+    if (q.shadow && s.sun.shadow.mapSize.x !== q.shadow) {
+      s.sun.shadow.mapSize.set(q.shadow, q.shadow);
+      if (s.sun.shadow.map) s.sun.shadow.map.dispose();
+      s.sun.shadow.map = null;
+    }
+    s.landMat.needsUpdate = s.seaMat.needsUpdate = true;
+    s.shadowsDue = s.dirty = true;
+  }
+
+  // The light's window follows the view: close up the same picture covers less ground, so shadows get sharper.
+  function aimSun(s) {
+    const v = s.view, reach = Math.min(Math.hypot(SIZE, s.ground.deep) / 2 + 3, v.dist * (0.75 + 0.5 * Math.sin(v.tilt)) + 5);
+    const whole = reach > SIZE * 0.45, grid = (2 * reach) / s.sun.shadow.mapSize.x;
+    const ahead = whole ? 0 : 0.18 * v.dist * Math.sin(v.tilt);
+    const x = whole ? 0 : v.x - Math.sin(v.turn) * ahead, z = whole ? 0 : v.z - Math.cos(v.turn) * ahead, key = [reach.toFixed(1), x.toFixed(1), z.toFixed(1)].join();
+    if (key === s.sunKey && !s.shadowsDue) return;
+    s.sunKey = key;
+    s.shadowsDue = false;
+    s.sun.target.position.set(Math.round(x / grid) * grid, 0, Math.round(z / grid) * grid);
+    s.sun.position.copy(s.sun.target.position).add(new s.THREE.Vector3(...LIGHT).multiplyScalar(90));
+    const cam = s.sun.shadow.camera;
+    cam.left = cam.bottom = -reach;
+    cam.right = cam.top = reach;
+    cam.near = 1;
+    cam.far = 190;
+    cam.updateProjectionMatrix();
+    s.renderer.shadowMap.needsUpdate = true;
+  }
+
+  // Tiles in view get finer steps when you are close. One is cut at a time, a few milliseconds a frame.
+  function refine(s) {
+    const until = performance.now() + 7;
+    if (s.job) {
+      while (performance.now() < until) {
+        const step = s.job.work.next();
+        if (!step.done) continue;
+        const { tile } = s.job;
+        s.job = null;
+        tile.fine = step.value;
+        if (tile.fine && tile.mesh) tile.mesh.geometry = tile.fine;
+        s.shadowsDue = s.dirty = true;
+        break;
+      }
+      return;
+    }
+    if (!QUALITY[s.quality].fine || s.view.dist > 46) return;
+    const near = (t) => Math.hypot(t.x - s.view.x, t.z - s.view.z);
+    const next = s.tiles.filter((t) => t.mesh && t.seen && t.fine === undefined && near(t) < 30).sort((a, b) => near(a) - near(b))[0];
+    if (!next) return;
+    const kept = s.tiles.filter((t) => t.fine).sort((a, b) => near(b) - near(a));
+    if (kept.length > 34) {
+      kept[0].mesh.geometry = kept[0].coarse;
+      kept[0].fine.dispose();
+      kept[0].fine = undefined;
+    }
+    s.job = { tile: next, work: cutTile(s, next, FINE, true) };
+  }
+
+  function look(s) {
+    const T = s.THREE, f = (s.frustum = s.frustum || new T.Frustum()), m = new T.Matrix4().multiplyMatrices(s.camera.projectionMatrix, s.camera.matrixWorldInverse);
+    f.setFromProjectionMatrix(m);
+    const ball = new T.Sphere();
+    for (const t of s.tiles) {
+      if (!t.mesh) continue;
+      ball.center.set(t.x, 3 * s.height, t.z);
+      ball.radius = t.size + 6 * s.height;
+      t.seen = f.intersectsSphere(ball);
+    }
+  }
+
+  function tick(s, now) {
+    if (state !== s) return;
+    s.raf = requestAnimationFrame((t) => tick(s, t));
+    const dt = Math.min(0.1, (now - s.last) / 1000);
+    s.last = now;
+    if (document.hidden) return;
+    const still = calm(), ease = still ? 1 : 1 - Math.exp(-dt * 8), v = s.view, w = s.want;
+    let moving = false;
+    for (const k of ["x", "z", "dist", "turn", "tilt"]) {
+      const gap = w[k] - v[k];
+      if (Math.abs(gap) > (k === "turn" || k === "tilt" ? 0.0005 : 0.004)) moving = true;
+      v[k] += moving ? gap * ease : gap;
+    }
+    if (s.grown < 1) {                                    // the land rises out of the sea when it opens
+      s.rise = still ? 1 : Math.min(1, s.rise + dt / 1.25);
+      s.grown = s.rise >= 1 ? 1 : 1 - Math.pow(1 - s.rise, 3) * (1 - 0.25 * Math.sin(s.rise * 7));
+      s.shadowsDue = moving = true;
+    }
+    s.landGroup.scale.y = STEP * s.height * s.grown;
+    s.treeGroup.scale.y = Math.max(0.001, s.grown);
+    if (aim(s)) moving = true;
+    if (moving || s.dirty) {
+      setTrees(s);
+      look(s);
+    }
+    refine(s);
+    const flows = !still && s.quality !== "low" && s.uniforms.uFlow.value > 0;
+    if (flows) s.uniforms.uTime.value += dt;
+    if (!moving && !s.dirty && !flows) return;
+    s.dirty = false;
+    if (s.sun.castShadow) aimSun(s);
+    s.renderer.render(s.scene, s.camera);
+    placeLabels(s);
+    // three slow seconds in a row: draw less. Never back up by itself, so it cannot flicker between the two
+    if (!s.world.quality && s.grown === 1 && !s.job) {
+      s.slow = dt > 0.034 ? s.slow + dt : Math.max(0, s.slow - dt * 2);
+      if (s.slow > 3 && s.quality !== "low") {
+        s.slow = 0;
+        setQuality(s, s.quality === "high" ? "medium" : "low");
+        setTrees(s, true);
+      }
+    }
+  }
+
+  // -- hands on --------------------------------------------------------------------------------------------------
+
+  function setTilt(s, tilt) {
+    const wasWhole = s.want.dist > fitDist(s, s.want.tilt) * 0.93;
+    s.want = wasWhole ? { ...home(s, tilt), turn: s.want.turn } : { ...s.want, tilt };
+    keepIn(s);
+    showTilt(s);
+  }
+
+  function showTilt(s) {
+    const above = s.want.tilt < 0.12;
+    s.dom.btn("above").setAttribute("aria-pressed", String(above));
+    s.dom.btn("tilted").setAttribute("aria-pressed", String(!above));
+  }
+
+  function zoom(s, by, cx, cy) {
+    const was = s.want.dist, spot = by < 1 && cx !== undefined && hit(s, cx, cy);
+    s.want.dist *= by;
+    keepIn(s);
+    if (spot) {                                           // what is under the pointer stays there
+      const k = 1 - s.want.dist / was;
+      s.want.x += ((spot.x - 0.5) * SIZE - s.want.x) * k;
+      s.want.z += ((spot.y - 0.5) * s.ground.deep - s.want.z) * k;
+      keepIn(s);
+    }
+  }
+
+  function drag(s, dx, dy) {
+    const unit = (2 * s.view.dist * Math.tan((s.camera.fov * Math.PI) / 360)) / s.dom.stage.clientHeight;
+    const c = Math.cos(s.view.turn), n = Math.sin(s.view.turn), x = -dx * unit, z = (-dy * unit) / Math.max(0.45, Math.cos(s.view.tilt));
+    s.want.x += x * c + z * n;
+    s.want.z += -x * n + z * c;
+    keepIn(s);
+  }
+
+  function turn(s, dx, dy) {
+    s.want.turn -= dx * 0.006;
+    s.want.tilt -= dy * 0.005;
+    keepIn(s);
+    showTilt(s);
+  }
+
+  function bindScreen(s) {
+    const { dom } = s, canvas = s.renderer.domElement, down = new Map();
+    let press = null, pinch = null;
+    const listen = (el, type, fn, opts) => {
+      el.addEventListener(type, fn, opts);
+      s.undo.push(() => el.removeEventListener(type, fn, opts));
+    };
+    const two = () => {
+      const [a, b] = [...down.values()];
+      return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, gap: Math.hypot(a.x - b.x, a.y - b.y), way: Math.atan2(b.y - a.y, b.x - a.x) };
+    };
+    listen(canvas, "contextmenu", (e) => e.preventDefault());
+    listen(canvas, "pointerdown", (e) => {
+      if (e.pointerType === "mouse" && e.button === 1) return;
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* the pointer is already gone */ }
+      down.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      press = down.size === 1 && e.button === 0 && !e.shiftKey ? { x: e.clientX, y: e.clientY } : null;
+      s.turning = e.button === 2 || e.shiftKey;
+      pinch = down.size === 2 ? two() : null;
+      dom.stage.classList.add("gdio-drag");
+    });
+    listen(canvas, "pointermove", (e) => {
+      const p = down.get(e.pointerId);
+      if (!p) return;
+      const dx = e.clientX - p.x, dy = e.clientY - p.y;
+      p.x = e.clientX;
+      p.y = e.clientY;
+      if (press && Math.hypot(p.x - press.x, p.y - press.y) > 6) press = null;
+      if (down.size === 1) {
+        if (press) return;
+        if (s.turning) turn(s, dx, dy);
+        else drag(s, dx, dy);
+      } else if (down.size === 2 && pinch) {
+        const t = two();
+        // fingers apart: closer. Twist: turn. Both up or down together: tilt
+        let twist = t.way - pinch.way;
+        twist -= 2 * Math.PI * Math.round(twist / (2 * Math.PI));
+        if (t.gap > 10 && pinch.gap > 10) s.want.dist *= pinch.gap / t.gap;
+        s.want.turn += twist;
+        s.want.tilt -= (t.y - pinch.y) * 0.006;
+        drag(s, t.x - pinch.x, 0);
+        showTilt(s);
+        pinch = t;
+      }
+    });
+    const up = (e) => {
+      if (!down.delete(e.pointerId)) return;
+      pinch = null;
+      if (down.size) return;
+      dom.stage.classList.remove("gdio-drag");
+      if (press && e.type === "pointerup") {
+        const place = hit(s, e.clientX, e.clientY);
+        if (place) pick(s, place);
+        else hideCard(s);
+      }
+      press = null;
+    };
+    listen(canvas, "pointerup", up);
+    listen(canvas, "pointercancel", up);
+    for (const el of [canvas, dom.labels]) listen(el, "wheel", (e) => {
+      e.preventDefault();
+      zoom(s, 1 + Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY), 120) * 0.0017, e.clientX, e.clientY);
+    }, { passive: false });
+    listen(canvas, "dblclick", (e) => zoom(s, 0.45, e.clientX, e.clientY));
+    listen(canvas, "webglcontextlost", (e) => {
+      e.preventDefault();
+      note(s, "The graphics card stopped drawing. Close this and open it again.");
+    });
+    listen(global, "resize", () => {
+      const whole = s.want.dist > fitDist(s, s.want.tilt) * 0.93, was = s.camera.aspect;
+      resize(s);
+      if (whole || (was < 1) !== (s.camera.aspect < 1)) s.want.dist = home(s, s.want.tilt).dist;
+      keepIn(s);
+    });
+    const goHome = () => {
+      const turns = 2 * Math.PI * Math.round(s.view.turn / (2 * Math.PI));
+      s.want = { ...home(s, TILT), turn: turns };
+      keepIn(s);
+      showTilt(s);
+    };
+    dom.btn("in").onclick = () => zoom(s, 0.7);
+    dom.btn("out").onclick = () => zoom(s, 1.4);
+    dom.btn("north").onclick = () => {
+      s.want.turn = 2 * Math.PI * Math.round(s.view.turn / (2 * Math.PI));
+      keepIn(s);
+    };
+    dom.btn("tilted").onclick = () => setTilt(s, TILT);
+    dom.btn("above").onclick = () => setTilt(s, 0);
+    dom.btn("reset").onclick = goHome;
+    dom.btn("labels").onclick = () => {
+      s.named = !s.named;
+      dom.btn("labels").setAttribute("aria-pressed", String(s.named));
+      s.dirty = true;
+    };
+    dom.btn("trails").hidden = !s.world.trails;
+    dom.btn("trails").onclick = async () => {
+      const b = dom.btn("trails"), on = b.getAttribute("aria-pressed") !== "true";
+      if (b.getAttribute("aria-busy") === "true") return;
+      if (on && !s.trails) {
+        b.setAttribute("aria-busy", "true");
+        try {
+          s.trails = await s.world.trails();
+          if (state !== s) return;
+          drawInk(s, s.trails);
+        } catch (err) {
+          if (state === s) showCard(s, "Trails", ["The trails could not be worked out: " + err.message]);
+          return;
+        } finally {
+          b.removeAttribute("aria-busy");
+        }
+        if (!s.trails.length) showCard(s, "Trails", ["Nobody would travel far on this world, so there are no trails."]);
+      }
+      b.setAttribute("aria-pressed", String(on));
+      s.uniforms.uTrails.value = on ? 1 : 0;
+      s.dirty = true;
+    };
+    dom.set("height").oninput = (e) => {
+      s.height = +e.target.value;
+      s.shadowsDue = s.dirty = true;
+    };
+    dom.set("trees").oninput = (e) => {
+      s.density = +e.target.value;
+      s.shadowsDue = s.dirty = true;
+    };
+    dom.root.querySelector("[data-trees]").hidden = !s.tiles.some((t) => t.trees.length);
+    s.onKey = (e) => {
+      const go = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[e.key];
+      if (go) {
+        if (e.shiftKey) turn(s, -go[0] * 30, -go[1] * 24);
+        else drag(s, go[0] * 60, go[1] * 60);
+      } else if (e.key === "+" || e.key === "=") zoom(s, 0.8);
+      else if (e.key === "-") zoom(s, 1.25);
+      else if (e.key === "Home") goHome();
+      else if (e.key === "Enter" && e.target === canvas) {
+        const r = canvas.getBoundingClientRect(), place = hit(s, r.left + r.width / 2, r.top + r.height / 2);
+        if (place) pick(s, place);
+      } else return;
+      e.preventDefault();
+    };
+  }
+
+  function resize(s) {
+    const w = Math.max(1, s.dom.stage.clientWidth), h = Math.max(1, s.dom.stage.clientHeight);
+    s.camera.aspect = w / h;
+    s.renderer.setSize(w, h, false);
+    s.dirty = true;
+  }
+
+  // -- opening and closing ---------------------------------------------------------------------------------------
+
+  async function build(s, mine) {
+    const T = (s.THREE = await global.GeoViewer3D.loadThree());
+    if (mine !== token) return;
+    const world = s.world;
+    note(s, "Shaping the land…", 0.08);
+    await frame();
+    s.ground = readGround(world);
+    s.biomes = readBiomes(world, s.ground);
+    s.lines = readLines(world, s.ground, s.biomes);
+    note(s, "Shaping the land…", 0.2);
+    await frame();
+    if (mine !== token) return;
+
+    try {
+      s.renderer = new T.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
+    } catch (_) {
+      throw new Error("This browser or device cannot draw 3D here (WebGL 2 is off). The flat maps still work.");
+    }
+    const canvas = s.renderer.domElement;
+    canvas.tabIndex = 0;
+    canvas.setAttribute("aria-label", "Model of the map. Arrow keys move, Shift and arrow keys turn and tilt, plus and minus zoom, Enter describes the place in the middle.");
+    s.dom.stage.appendChild(canvas);
+    s.renderer.shadowMap.autoUpdate = false;
+    s.renderer.shadowMap.type = T.PCFSoftShadowMap;
+    s.scene = new T.Scene();
+    s.camera = new T.PerspectiveCamera(FOV, 1, 1, 400);
+    buildScene(s);
+    resize(s);
+
+    // the land, tile by tile, without freezing the page
+    s.tx = TILES;
+    s.tz = Math.max(1, Math.round(TILES * s.ground.aspect));
+    const wide = SIZE / s.tx, deep = s.ground.deep / s.tz;
+    for (let j = 0; j < s.tz; j++) for (let i = 0; i < s.tx; i++) {
+      s.tiles.push({ i, j, x: (i + 0.5) * wide - SIZE / 2, z: (j + 0.5) * deep - s.ground.deep / 2, size: Math.hypot(wide, deep) / 2, trees: [], plants: [], fine: undefined });
+    }
+    let since = performance.now();
+    for (let k = 0; k < s.tiles.length; k++) {
+      const tile = s.tiles[k], work = cutTile(s, tile, COARSE, false);
+      let step = work.next();
+      while (!step.done) step = work.next();
+      tile.coarse = step.value;
+      if (tile.coarse) {
+        tile.mesh = new T.Mesh(tile.coarse, s.landMat);
+        tile.mesh.castShadow = tile.mesh.receiveShadow = true;
+        s.landGroup.add(tile.mesh);
+        if (world.trees !== false) tile.plants = plantTile(s, tile);
+      }
+      if (performance.now() - since > 24) {
+        note(s, "Shaping the land…", 0.2 + (0.8 * k) / s.tiles.length);
+        await frame();
+        if (mine !== token) return;
+        since = performance.now();
+      }
+    }
+    buildTrees(s);
+    s.peaks = findPeaks(s);
+
+    const small = Math.min(global.innerWidth, global.innerHeight) < 600 || (global.navigator.hardwareConcurrency || 8) < 4;
+    setQuality(s, QUALITY[world.quality] ? world.quality : small ? "medium" : "high");
+    s.want = home(s, TILT);
+    s.view = { ...s.want };
+    if (!calm()) Object.assign(s.view, { dist: s.want.dist * 1.16, turn: -0.22 });
+    s.jump = true;
+    aim(s);
+    s.jump = false;
+    setTrees(s, true);
+    bindScreen(s);
+    buildLabels(s);
+    s.dom.bar.hidden = s.ground.empty;
+    note(s, s.ground.empty ? "There is no land here yet. Draw some on the map, then open this again." : "");
+    s.dom.root.classList.add("gdio-ready");
+    canvas.focus({ focusVisible: false });
+    s.last = performance.now();
+    s.raf = requestAnimationFrame((t) => tick(s, t));
+  }
+
+  async function open(world) {
+    close();
+    injectStyles();
+    const mine = ++token, before = document.activeElement;
+    const s = (state = {
+      world, dom: buildScreen(world.name || "Model"), junk: [], undo: [], tiles: [], labels: [], peaks: [], height: 1, density: 1, named: true,
+      grown: 0, rise: 0, lift: 0, slow: 0, quality: "high", dirty: true, shadowsDue: true, raf: 0, picked: null, job: null,
+    });
+    // the page behind neither gets the focus nor the keys
+    const behind = [...document.body.children].filter((el) => el !== s.dom.root && !el.inert);
+    behind.forEach((el) => (el.inert = true));
+    const onKey = (e) => {
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (s.dom.card.hidden) close();
+        else hideCard(s);
+      } else if (s.onKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.target.tagName !== "INPUT") s.onKey(e);
+    };
+    global.addEventListener("keydown", onKey, true);
+    s.undo.push(() => {
+      global.removeEventListener("keydown", onKey, true);
+      behind.forEach((el) => (el.inert = false));
+      if (before && before.focus) before.focus();
+    });
+    s.dom.root.querySelectorAll("[data-do=close]").forEach((b) => (b.onclick = close));
+    note(s, "Shaping the land…", 0.02);
+    try {
+      await build(s, mine);
+    } catch (err) {
+      if (mine === token && state === s) note(s, err.message || "The model could not be made.");
+    }
+  }
+
+  function close() {
+    token++;
+    const s = state;
+    if (!s) return;
+    state = null;
+    cancelAnimationFrame(s.raf);
+    s.undo.forEach((fn) => fn());
+    for (const t of s.tiles) {
+      if (t.coarse) t.coarse.dispose();
+      if (t.fine) t.fine.dispose();
+      for (const { mesh } of t.trees) mesh.dispose();
+    }
+    s.junk.forEach((x) => x.dispose());
+    if (s.uniforms && s.uniforms.uInk.value) s.uniforms.uInk.value.dispose();
+    if (s.sun) s.sun.dispose();
+    if (s.renderer) s.renderer.dispose();
+    s.dom.root.remove();
+  }
+
+  global.GeoDiorama = {
+    open,
+    close,
+    isOpen: () => state !== null,
+    setLabels(list) {
+      if (!state) return;
+      state.world.labels = list;
+      if (state.camera && state.view) buildLabels(state);
+    },
+  };
+})(typeof window !== "undefined" ? window : globalThis);

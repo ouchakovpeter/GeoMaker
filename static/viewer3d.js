@@ -9,6 +9,7 @@
  *   flyTo(lat, lon, altitude)   degrees; altitude in planet radii, optional
  *   refresh()         the canvases given to open() were drawn on again
  *   close(), isOpen()
+ *   loadThree()       Three.js, loaded once for every 3D view of the page (diorama.js uses it too)
  *
  * Options
  *   onPlay        function: shows the "Play / pause history" button
@@ -2767,6 +2768,7 @@
   global.GeoViewer3D = {
     open: open,
     close: close,
+    loadThree: loadThree,
     setOptions: function (more) {
       if (!state || !more) return;
       Object.assign(state.opts, more);

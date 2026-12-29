@@ -7512,8 +7512,8 @@ label.r:has(input.box){flex-wrap:wrap;row-gap:2px}label.r:has(input.box) span{wi
 #start{position:absolute;inset:0;overflow:auto;display:grid;place-content:safe center;justify-items:center;gap:12px;color:#fff;text-align:center;padding:20px}
 #start .rand{display:grid;gap:9px;justify-items:center;margin-bottom:8px}#start .rand b{font-size:23px}#start select{padding:7px 8px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink);font-size:14px}
 #start input[type=number]{width:130px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink)}
-#start.over{background:#1c344af5}#start summary{cursor:pointer}#start summary:hover,#pInfo summary:hover,#view3d:hover:not(:disabled),#rGo:hover{color:#e5484d}
-body.wb header>#view3d#view3d{display:inline-block!important}
+#start.over{background:#1c344af5}#start summary{cursor:pointer}#start summary:hover,#pInfo summary:hover,#view3d:hover:not(:disabled),#viewDio:hover:not(:disabled),#rGo:hover{color:#e5484d}
+body.wb header>#view3d#view3d,body.wb header>#viewDio#viewDio{display:inline-block!important}
 .gTip{position:absolute;z-index:3;max-width:260px;white-space:pre-line;pointer-events:none;padding:6px 10px;border-radius:8px;background:rgba(12,15,22,.88);border:1px solid #ffffff1f;color:#cfd5e2;font-size:12px}
 .gTip[hidden]{display:none}
 #gMore{display:grid;grid-template-columns:1fr 1fr;gap:0 16px;max-width:560px;text-align:left}#gMore label.r span{width:120px}#gMore select,#gMore input{color:var(--ink);min-width:0;flex:1}
@@ -7568,7 +7568,7 @@ body.tl header>:not(img,b,.gap,#view3d,#tlBtn,#wbBtn,#worldsB,#worlds),body.tl :
 </style></head><body>
 <header><img src="static/logo.png" alt="" width="24" height="24"><b>GeoMaker</b>
 <div class="seg" role="group" aria-label="Mode"><button data-mode="paint" aria-pressed="true">Climates → mountains</button><button data-mode="fault" aria-pressed="false">Faults → climates</button><button data-mode="wish" aria-pressed="false" title="Sketch climates on an empty map. The program works out the land, the latitudes and the mountains.">Climates → whole world</button><button data-mode="shape" aria-pressed="false" title="Draw the land itself, in black and white">Draw land</button><button id="goTravel" aria-pressed="false" title="Plot where people would likely travel in this world">Travel routes</button><button id="goMat" aria-pressed="false" title="Show where metals, stone, fuel and salt would be found">Material distribution</button><button id="goNat" aria-pressed="false" title="Show forests, fertile land, fresh water and where crops such as rubber would grow">Natural resources</button></div>
-<select id="new" aria-label="New map"><option value="">New map…</option><option value="random">Procedural world generator…</option><option value="number">Procedural world by number…</option><option value="equirectangular">Empty, equirectangular (2:1)</option><option value="mercator">Empty, Mercator (square)</option></select><button id="open">Open map</button><button id="addH" disabled title="Start from the terrain in a black and white heightmap">Add heightmap</button><button id="earth">Sample Earth</button><button id="view3d" disabled title="Look at this map wrapped around a globe">3D globe</button><button id="swap" disabled title="Use this if your land is black and your sea is white">Swap land/sea</button>
+<select id="new" aria-label="New map"><option value="">New map…</option><option value="random">Procedural world generator…</option><option value="number">Procedural world by number…</option><option value="equirectangular">Empty, equirectangular (2:1)</option><option value="mercator">Empty, Mercator (square)</option></select><button id="open">Open map</button><button id="addH" disabled title="Start from the terrain in a black and white heightmap">Add heightmap</button><button id="earth">Sample Earth</button><button id="view3d" disabled title="Look at this map wrapped around a globe">3D globe</button><button id="viewDio" disabled title="See this map as a small model, with stepped hills, trees and bright seas"></button><button id="swap" disabled title="Use this if your land is black and your sea is white">Swap land/sea</button>
 <span class="gap"></span>
 <button id="tlBtn" aria-pressed="false" title="See this world from its formation to the end of its seas" disabled>Timeline</button>
 <button id="wbBtn" aria-pressed="false" title="Draw regions on this map, read their facts and write their history" disabled>Worldbuilding</button>
@@ -7799,7 +7799,7 @@ body.tl header>:not(img,b,.gap,#view3d,#tlBtn,#wbBtn,#worldsB,#worlds),body.tl :
 <h2>Result</h2><div id="report"><p class="mut">Paint some climates, then press “Build my world”.</p></div></aside>
 <script>
 const MONTHS=["January","February","March","April","May","June","July","August","September","October","November","December"];
-const C=/*CLASSES*/, B=/*BIOMES*/, $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+const C=/*CLASSES*/, B=/*BIOMES*/, BOF=/*BIOME_OF*/, $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 let mode="paint",tect=null,faults=[],fUndo=[],fEdited=false,synced=false,fCur=null,fland=null,fs=null,fTouched=false,fSel=-1,pSel=-1,fTool="edit",drawKind="converge",draft=null,drag=null,seed=0,isEarth=false,rndNo=0;
 let zone,priority="climate",stale=false,built=null,traceDue=false,handed=false,full=false,base=null,himp=null,wet=null,veil=null,wSel=-1;
 let spike=null,auto=null,natal=null,wTool="climate",sTool="land",lasso=null,push=null,pic=null; // auto: land the program added. natal: the terrain before it raised mountains
@@ -7868,7 +7868,7 @@ function cell(i){const y=i/W|0,x=i%W;return Math.min(y*world.gh/H|0,world.gh-1)*
 let cellOf=null;
 function tierAt(c,i){return world?world.tier[c*world.gw*world.gh+cellOf[i]]:1}
 function refresh(){
- const ready=!!W&&!!world;$("#wbBtn").disabled=(!ready||!!busy)&&!document.body.classList.contains("wb");$("#tlBtn").disabled=(!ready||!!busy)&&!tl;$("#tlBtn").setAttribute("aria-pressed",!!tl);$("#rNo").hidden=!rndNo;$("#rNo").textContent=`This started as procedural world ${rndNo} (${RKINDS[gen?.kind??rndNo%3].toLowerCase()}). The same number and settings make it again.`;$("#start").hidden=!!W&&!genOpen;$("#start").classList.toggle("over",!!W);$("#gClose").hidden=!W;$("#view3d").disabled=!W;$("#zoom").hidden=!W;
+ const ready=!!W&&!!world;$("#wbBtn").disabled=(!ready||!!busy)&&!document.body.classList.contains("wb");$("#tlBtn").disabled=(!ready||!!busy)&&!tl;$("#tlBtn").setAttribute("aria-pressed",!!tl);$("#rNo").hidden=!rndNo;$("#rNo").textContent=`This started as procedural world ${rndNo} (${RKINDS[gen?.kind??rndNo%3].toLowerCase()}). The same number and settings make it again.`;$("#start").hidden=!!W&&!genOpen;$("#start").classList.toggle("over",!!W);$("#gClose").hidden=!W;$("#view3d").disabled=$("#viewDio").disabled=!W;$("#zoom").hidden=!W;
  $("#swap").disabled=!W;$("#addH").disabled=!world;$("#hPane").hidden=mode!=="paint"||!himp||(base||terrain()).mount!==himp.ref;$$("[data-move]").forEach(b=>{b.disabled=!ready;b.classList.toggle("on2",b.dataset.move===moveMode);b.setAttribute("aria-pressed",b.dataset.move===moveMode)});$("#sPane").hidden=view!=="sat"||!result;$("#sandWhy").replaceChildren(...(result?.sand?.[mSeed]?.because||[]).map(t=>make("p",t,"mut")));waterUI();travelUI();$("#saveP").disabled=!W;$("#solve").disabled=!ready;$("#dRun").disabled=!ready;$("#exp").disabled=!ready;[...$("#exp").options].forEach(o=>o.disabled=!!o.value&&o.value!=="height"&&o.value!=="bw"&&!result);$("#undo").disabled=!undo.length;$("#clear").disabled=!W;
  $$("#tabs button").forEach(b=>{b.setAttribute("aria-selected",b.dataset.v===view);b.disabled=tl&&/^(paint|species)$/.test(b.dataset.v)?true:b.dataset.v==="paint"?!W:/natural|species/.test(b.dataset.v)?!world:!result;
   if(b.dataset.v==="paint")b.textContent=mode==="fault"?"My faults":mode==="wish"?"My sketch":mode==="shape"?"Black and white":"My painting";if(b.dataset.v==="natural")b.textContent=mode==="fault"?"Without mountains":"Natural climate"});
@@ -7878,7 +7878,7 @@ function refresh(){
  $("#priT").textContent=priority==="climate"?"Your climates win. The terrain changes to fit them: ground is raised, lowered or carved away where needed.":"Your terrain and marked areas win. The program may add mountains, but never lowers yours.";
  $$("[data-tool]").forEach(b=>b.classList.toggle("on2",b.dataset.tool===tool&&!moveMode));
  $$("#list .cls").forEach((b,i)=>{b.classList.toggle("on",i===sel&&(mode==="wish"?wTool==="climate":tool==="paint")&&!moveMode);b.classList.toggle("no",ready&&mode!=="wish"&&world.never[i])});
- $$("input[type=range]:not(#tlT,#geoviewer3d-overlay input)").forEach(r=>{if(r.box&&r.box!==document.activeElement)r.box.value=r.value;const o=r.box?r.box.nextElementSibling:r.nextElementSibling;if(o)o.textContent=r.id==="size"?sizeText():/^s(Follow|Isles|Coast)$/.test(r.id)?r.value+"%":r.id==="warming"?(r.value>0?"+":"")+r.value+" °C":r.id==="tilt"?r.value+"°":r.id==="mh"?(+r.value).toLocaleString()+" m":r.id==="ms"?r.value+"%":r.id==="fSpeed"?r.value+" cm/yr":r.id==="hc"||r.id==="hh"?(+r.value).toLocaleString()+" m":r.id==="hw"||r.id==="wMargin"?(+r.value).toLocaleString()+" km":r.id==="hTop"?(+r.value).toLocaleString()+" m":r.id==="wd"||r.id==="td"?r.value+" of 10":r.id==="sMon"?MONTHS[r.value]:r.id==="sIce"?(+r.value?Math.abs(r.value)+(r.value>0?"° more":"° less"):"Normal"):r.id==="mBack"?(+r.value?r.value*10+" Myr":"Off"):r.id==="dt"?(dBack&&+r.value?"-":"")+r.value+" Myr from now":r.value});
+ $$("input[type=range]:not(#tlT,#geoviewer3d-overlay input,#geodiorama-overlay input)").forEach(r=>{if(r.box&&r.box!==document.activeElement)r.box.value=r.value;const o=r.box?r.box.nextElementSibling:r.nextElementSibling;if(o)o.textContent=r.id==="size"?sizeText():/^s(Follow|Isles|Coast)$/.test(r.id)?r.value+"%":r.id==="warming"?(r.value>0?"+":"")+r.value+" °C":r.id==="tilt"?r.value+"°":r.id==="mh"?(+r.value).toLocaleString()+" m":r.id==="ms"?r.value+"%":r.id==="fSpeed"?r.value+" cm/yr":r.id==="hc"||r.id==="hh"?(+r.value).toLocaleString()+" m":r.id==="hw"||r.id==="wMargin"?(+r.value).toLocaleString()+" km":r.id==="hTop"?(+r.value).toLocaleString()+" m":r.id==="wd"||r.id==="td"?r.value+" of 10":r.id==="sMon"?MONTHS[r.value]:r.id==="sIce"?(+r.value?Math.abs(r.value)+(r.value>0?"° more":"° less"):"Normal"):r.id==="mBack"?(+r.value?r.value*10+" Myr":"Off"):r.id==="dt"?(dBack&&+r.value?"-":"")+r.value+" Myr from now":r.value});
  draw()}
 let dpr=1,z=1,ox=0,oy=0,sw=1,sh=1;
 const round=()=>!!world&&world.lonspan>340,wx=x=>round()?((x%W)+W)%W:x;
@@ -9078,7 +9078,8 @@ function toGlobe(src,fill){const c=document.createElement("canvas");c.width=2048
  g.fillStyle=fill;g.fillRect(0,0,2048,1024);
  for(let y=0,r=0;y<1024;y++){const lat=90-(y+.5)*180/1024;if(lat>L[0]+.5||lat<L[L.length-1]-.5)continue;while(r<L.length-1&&Math.abs(L[r+1]-lat)<=Math.abs(L[r]-lat))r++;g.drawImage(src,0,r*sh,sw,sh,(360-span)/720*2048,y,span/360*2048,1)}
  return c}
-const loadViewer=()=>window.GeoViewer3D?Promise.resolve():new Promise((ok,no)=>{const s=document.createElement("script");s.src="static/viewer3d.js";s.onload=ok;s.onerror=()=>{s.remove();no(Error("The 3D globe could not be loaded."))};document.head.append(s)});
+const loadScript=(file,what)=>new Promise((ok,no)=>{const s=document.createElement("script");s.src="static/"+file;s.onload=ok;s.onerror=()=>{s.remove();no(Error(what+" could not be loaded."))};document.head.append(s)});
+const loadViewer=()=>window.GeoViewer3D?Promise.resolve():loadScript("viewer3d.js","The 3D globe");
 function groundPicture(){const c=document.createElement("canvas");c.width=W;c.height=H;const g=c.getContext("2d"),im=g.createImageData(W,H),d=im.data;for(let i=0,p=0;i<W*H;i++,p+=4){d[p]=d[p+1]=d[p+2]=land[i]?Math.max(1,mount[i]/9000*255):0;d[p+3]=255}g.putImageData(im,0,0);return c}
 // ---- what the 3D globe is told about this world ----
 // The map's columns and rows as a place on the planet, and back (null: the map does not reach there).
@@ -9160,6 +9161,24 @@ $("#view3d").onclick=async()=>{
 function newMap(p){if(sure())work("Making an empty map",async()=>{setMap(await api("map",{blank:p}));wishDefaults(true);dirty=false;preset(p==="mercator"?"85,-85,mercator":"90,-90,equirectangular");if(mode==="paint")setTool("dry");await newWorld();
  say({paint:"An empty map. Draw some land first, then paint climates on it.",fault:"An empty map. Faults need land to work on, so draw some in “Draw land” first.",wish:"Pick a climate on the left and draw it anywhere.",shape:"Draw your land in white."}[mode],6000)})}
 $("#new").onchange=e=>{const v=e.target.value;e.target.value="";if(!v||busy)return;v==="random"?(genOpen=true,refresh()):v==="number"?askNumber():newMap(v)};$$("[data-new]").forEach(b=>b.onclick=()=>newMap(b.dataset.new));
+// ---- the map as a small model (static/diorama.js) ----
+const DIORAMA="Diorama";$("#viewDio").textContent=DIORAMA;          // its name, everywhere it is shown
+// The biome of every cell: the built climate, or what is painted, or what the land has by nature.
+function dioBiomes(){const out=new Uint8Array(W*H).fill(255);
+ const k=result?result.final:(mode==="paint"||mode==="wish"?world.g:world.bare).k,own=!result&&(mode==="paint"||mode==="wish");
+ for(let i=0;i<W*H;i++){const c=own&&paint[i]<C.length?paint[i]:k[cellOf[i]];if(c>=0&&c<C.length)out[i]=BOF[c]}return out}
+// The globe's pins, as places on this map.
+const dioLabels=()=>globePins().map(p=>{const at=mapSpot(p.lat,p.lon);return at&&{x:at[0],y:at[1],label:p.label,people:p.people,picked:p.picked,color:p.color}}).filter(Boolean);
+async function dioPick(q){const lines=await globePick({lat:latAt(q.y),lon:(q.x-.5)*spanOf(),height:q.height,pin:q.label?{label:q.label}:null});window.GeoDiorama.setLabels(dioLabels());return lines}
+function dioWorld(){const p=pNow,water=result?.water,wet=!p||p.liquid_present!==false,leaf=p?.colours?.vegetation,green=!leaf||leaf[1]>leaf[0]&&leaf[1]>leaf[2];
+ const alive=!p?.biome_colours||p.biome_colours.every((c,i)=>c.every((v,j)=>v===BCOL[i][j])),earthly=alive&&green&&wet&&(!p||p.liquid==="water");
+ // elsewhere the ground keeps the planet's own colour, a little lighter so that dark rock still shows its steps
+ const own=alive?BCOL.map((c,i)=>i===12?c:p?.colours?.land.map(v=>Math.min(255,20+v*[.9,.95,1.1,1.25,1.12,1,.95,.95,1,1.1,.9,1][i]))):p.biome_colours;
+ return{name:DIORAMA,w:W,h:H,wrap:round(),lat:world.lat,land:result?.land||land,metres:result?decU16(result.terrain):mount,biome:dioBiomes(),
+  liquid:wet?p?.liquid||"water":"none",colours:earthly?null:own,leaf:alive&&!green?leaf:null,trees:alive,snow:!p||p.liquid==="water"&&p.mean_temp<32,
+  rivers:water?.rivers,lakes:water&&water.map.map(v=>v===5||v===6),trails:result?async()=>(await getTravel()).routes.filter(r=>r.lv<=+$("#td").value):null,labels:dioLabels(),
+  where:q=>{const la=latAt(q.y),lo=(q.x-.5)*spanOf();return`${Math.abs(la).toFixed(1)}° ${la<0?"S":"N"}, ${Math.abs(lo).toFixed(1)}° ${lo<0?"W":"E"}`},onPick:dioPick}}
+$("#viewDio").onclick=()=>work("Preparing the model",async()=>{await follow(true);if(stale||!world)await newWorld();await loadViewer();if(!window.GeoDiorama)await loadScript("diorama.js","The model view");window.GeoDiorama.open(dioWorld())});
 function sketchDown(e){over.setPointerCapture(e.pointerId);snap();makeGrain();land=land.slice();if(fland)fland=fland.slice();if(auto)auto=auto.slice();if(natal)natal=natal.slice();down=true;last=point(e);clearInterval(holdT);
  if(mode==="shape"){if(sTool==="outline"||sTool==="cut"){lasso=[last];return}if(sTool==="fill"){fillAt(last);draw();return}
   if(sTool==="push"){const u=undo.at(-1);push={U:new Float32Array(W*H),V:new Float32Array(W*H),land:u.land,mount:u.mount,paint:u.paint,zone:u.zone};return}
@@ -9652,7 +9671,7 @@ def page():
     """The whole user interface, as the browser gets it."""
     from domestic import USES
     info = json.dumps([{"code": c[0], "name": c[1], "rgb": c[2], "need": c[3]} for c in CLASSES])
-    return PAGE.replace("/*PLANET*/", json.dumps({"inputs": PLANET_INPUTS, "preset": list(PRESETS), "liquid": list(LIQUIDS), "life": list(LIVES), "atmosphere": list(ATMOSPHERES)})).replace("/*CLASSES*/", info).replace("/*USES*/", json.dumps(USES)).replace("/*KINDS*/", json.dumps(WORLD_KINDS)).replace("/*BIOMEOF*/", json.dumps(BIOME_OF.tolist())).replace("/*BIOMES*/", json.dumps([[b[0], b[1]] for b in BIOMES]))
+    return PAGE.replace("/*PLANET*/", json.dumps({"inputs": PLANET_INPUTS, "preset": list(PRESETS), "liquid": list(LIQUIDS), "life": list(LIVES), "atmosphere": list(ATMOSPHERES)})).replace("/*CLASSES*/", info).replace("/*USES*/", json.dumps(USES)).replace("/*KINDS*/", json.dumps(WORLD_KINDS)).replace("/*BIOMEOF*/", json.dumps(BIOME_OF.tolist())).replace("/*BIOMES*/", json.dumps([[b[0], b[1]] for b in BIOMES])).replace("/*BIOME_OF*/", json.dumps(BIOME_OF.tolist()))
 
 
 BAD_REQUEST = "The program could not read that request. Reload the page and try again."
