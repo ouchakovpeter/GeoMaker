@@ -8716,8 +8716,9 @@ function filmSpecies(i){const F=tl.film,ids=new Set([...Object.keys(F.keys[i]?.r
  return[...ids].filter(id=>id===tl.pick||kOn()&&kHit(tl.tree[id],true,false)).sort((a,b)=>(a===tl.pick)-(b===tl.pick))
   .map(id=>({id,sea:tl.tree[id].movement==="swim",rgb:id===tl.pick?[229,72,77]:rgbOfHue(hue(id)),alpha:id===tl.pick?.62:.4}))}
 // Draws the moment tl.T into the movie's canvas, w by h pixels with the planet at `at`. False while it is not there yet.
-function filmFrame(w,h,at,wrap,heights,cool){const F=tl.film;if(!F.head||!F.draw||!filmReady(tl.T))return false;const c=F.draw.canvas;if(c.width!==w||c.height!==h){c.width=w;c.height=h}
- return F.draw.render(F.head,F.keys,{t:tl.T,level:curveAt(F.head.level,tl.T),temperature:cool?0:curveAt(F.head.temp,tl.T),mode:["terrain","biomes","climate","rain","temp"].includes(view)?view:"sat",
+// plain: for the Diorama, one of the bare pictures of static/movie.js.
+function filmFrame(w,h,at,wrap,heights,cool,plain){const F=tl.film;if(!F.head||!F.draw||!filmReady(tl.T))return false;const c=F.draw.canvas;if(c.width!==w||c.height!==h){c.width=w;c.height=h}
+ return F.draw.render(F.head,F.keys,{t:tl.T,level:curveAt(F.head.level,tl.T),temperature:cool?0:curveAt(F.head.temp,tl.T),mode:plain?"own":["terrain","biomes","climate","rain","temp"].includes(view)?view:"sat",plain,
   species:tlHeld()?[]:filmSpecies(GeoMovie.bracket(F.head.times,tl.T)[0]),settle:F.settle,sharp:!tl.play,outline:$("#tlOutline").checked,view:at,wrap,height:heights})}
 // Paused, the views the movie can draw keep its picture of that moment, with the plates where they really are.
 // The satellite view's own settings (month, ice, clouds, sand history) need the still picture, as does no WebGL 2.
@@ -8737,12 +8738,14 @@ const filmReady=t=>{const F=tl.film;if(!F.head)return false;const i=GeoMovie.bra
 // The spinning globe: the whole planet's colours, and its heights for the relief.
 // The globe gets a 2-D copy of the colours: given the WebGL canvas itself it kept showing the first frame.
 function filmGlobe(){const F=tl.film;F.high||=Object.assign(document.createElement("canvas"),{width:512,height:256});F.color||=Object.assign(document.createElement("canvas"),{width:1440,height:720});
+ if(F.model){if(!filmFrame(1024,512,[0,0,1024,512],true,true))return false;F.high.getContext("2d").drawImage(F.draw.canvas,0,0,512,256);return true}      // the Diorama draws the rest itself
  if(!filmFrame(1440,720,[0,0,1440,720],true,true))return false;F.high.getContext("2d").drawImage(F.draw.canvas,0,0,512,256);
  if(!filmFrame(1440,720,[0,0,1440,720],true))return false;F.color.getContext("2d").drawImage(F.draw.canvas,0,0);return true}
 function filmShow(){const globe=window.GeoViewer3D?.isOpen();if(globe){if(filmGlobe())window.GeoViewer3D.refresh()}else drawOver()}
 function tlPreview(t){tl.want=t;if(!filmReady(t))return;tl.film.settle=1;tl.T=t;tl.movie=true;draw();tlTime(t)}
 // `from` and `to` play only that stretch; without them it goes on from the time shown to the end.
-async function tlPlay(from,to){const T=tl;if(!T)return;const button=$("#tlPlay");if(T.play){T.play=false;return}
+// ball: on the globe, also when it is not open yet.
+async function tlPlay(from,to,ball){const T=tl;if(!T)return;const button=$("#tlPlay");if(T.play){T.play=false;return}
  T.play=true;button.textContent="Pause";const n=++T.seq,mine=()=>tl===T&&T.play&&T.seq===n;let said=0;
  // Moves the drawing between slowed drift (0) and the real places (1).
  let began=0;const glide=(now,from,to)=>{const f=Math.min(1,(now-began)/GLIDE);T.film.settle=from+(to-from)*f*f*(3-2*f);return f<1};
@@ -8753,7 +8756,7 @@ async function tlPlay(from,to){const T=tl;if(!T)return;const button=$("#tlPlay")
   const load=()=>filmLoad().catch(e=>{failed=e});load();
   for(let was=performance.now();mine()&&!failed&&T.T<=stop;){const now=await new Promise(requestAnimationFrame),dt=Math.max(0,now-was);was=now;if(!mine())break;
    if(!filmReady(T.T)){if(!started)$("#tlWhen").textContent="Preparing the movie…";if(!T.film.loading)load();continue}
-   if(!started){started=true;tlBlank();began=performance.now();glide(began,1,0);T.movie=true;$("#key").hidden=true;if(window.GeoViewer3D?.isOpen()&&filmGlobe())await openGlobe(T.film.color,T.film.high,globeOpts(false));was=performance.now()}
+   if(!started){started=true;tlBlank();began=performance.now();glide(began,1,0);T.movie=true;$("#key").hidden=true;if(ball)await loadViewer();if((ball||window.GeoViewer3D?.isOpen())&&filmGlobe())await openGlobe(T.film.color,T.film.high,globeOpts(false));was=performance.now()}
    else{times.push(dt);if(T.T>=stop)break;
     if(now>=held){let next=GeoMovie.advance(T.film.head,T.T,Math.min(dt,100)/1000,+$("#tlSpeed").value);
      if(T.T<T.now-1e-6&&next>=T.now){next=T.now;held=now+HOLD}      // rest on today before going on
@@ -9130,6 +9133,7 @@ function globeOpts(still){const m=tl?.m,p=pNow,sky=p?.colours?.sky,molten=m?.mol
  // in planet radii, as the globe draws them
  const km=6371*(p?.inputs?.radius||1);o.rings=p?.sky_system?.rings||null;
  o.moons=(p?.moons||[]).map(m=>({name:m.name,radius:m.radius_km/km,distance:m.distance*384400/km,tilt:m.tilt}));
+ if(!still&&tl?.film)o.model=filmModel();
  if(still){o.base=result&&view!=="species"?"Satellite":"This map";o.seaMask=toGlobe(seaPicture(),"#fff");o.layers=globeLayers();o.pins=globePins();if(inWb())o.borders=GeoWorld.globe().borders;if(view!=="species")o.model=dioModel(dioWorld)}
  return o}
 // A click on the globe: the same facts as the flat map gives, each said once, and the same place stays picked there.
@@ -9163,7 +9167,7 @@ $("#view3d").onclick=async e=>{if(e)dioOn=false;
  if(result){colour=await satPicture({when:"year",clouds:false,ice:0,seed:mSeed});high=new Image;high.src="data:image/png;base64,"+result.height16;await high.decode()}else{drawNow();high=groundPicture()}
  const skin=toGlobe(colour,"#1c344a");if(tl)tlPaint(skin.getContext("2d"),skin.width,skin.height,2);
  if(tl?.play&&tl.movie)return;          // Play was pressed while this was loading: the globe already shows the movie
- const opts=globeOpts(true);if(window.GeoWorld&&inWb())await GeoWorld.globe().live(skin,opts);
+ const opts=globeOpts(true);if(window.GeoWorld&&inWb()){await GeoWorld.globe().live(skin,opts);if(opts.time){const set=opts.time.set;opts.time.set=async y=>{await set(y);await dioYear()}}}
  await openGlobe(skin,toGlobe(high,"#000"),opts)})};
 function newMap(p){if(sure())work("Making an empty map",async()=>{setMap(await api("map",{blank:p}));wishDefaults(true);dirty=false;preset(p==="mercator"?"85,-85,mercator":"90,-90,equirectangular");if(mode==="paint")setTool("dry");await newWorld();
  say({paint:"An empty map. Draw some land first, then paint climates on it.",fault:"An empty map. Faults need land to work on, so draw some in “Draw land” first.",wish:"Pick a climate on the left and draw it anywhere.",shape:"Draw your land in white."}[mode],6000)})}
@@ -9196,19 +9200,45 @@ function dioBorders(){const all=inWb()?GeoWorld.globe().borders:[];if(!all.lengt
  for(const b of all){g.strokeStyle=b.color||"rgba(255,255,255,.85)";g.lineWidth=2*(b.width||2);let last=null;const path=b.points.map(([la,lo])=>{last=last===null?lo:lo-360*Math.round((lo-last)/360);return[c.width/2+last*k,down(la)]});
   for(const o of round()?[-c.width,0,c.width]:[0]){g.beginPath();path.forEach(([x,y],i)=>i?g.lineTo(x+o,y):g.moveTo(x+o,y));g.stroke()}}
  return c}
+// Ground that is dry now and sea today takes the climate of the nearest land.
+function dioSpread(biome,land){const next=[],seen=Uint8Array.from(biome,b=>b<255?1:0);for(let i=0;i<W*H;i++)if(seen[i])next.push(i);
+ for(let n=0;n<next.length;n++){const i=next[n],x=i%W;for(const j of[x?i-1:i+W-1,x<W-1?i+1:i-W+1,i-W,i+W])if(j>=0&&j<W*H&&!seen[j]&&land[j]){seen[j]=1;biome[j]=biome[i];next.push(j)}}}
 async function dioWorld(){const water=result?.water,m=tl?.m,metres=await dioMetres(),d={...dioLook(m),name:DIORAMA,w:W,h:H,wrap:round(),lat:world.lat,land:result?.land||land,metres,biome:dioBiomes(),
   rivers:water?.rivers,lakes:water&&water.map.map(v=>v===5||v===6),trails:result&&!tl?async()=>(await getTravel()).routes.filter(r=>r.lv<=+$("#td").value):null,labels:dioLabels(),
   layers:globeLayers(true),borders:dioBorders(),where:q=>latLonWords(latAt(q.y),(q.x-.5)*spanOf()),onPick:dioPick,
   onGlobe:()=>{dioOn=true;$("#view3d").onclick()}};
+ // the year of the history: its coasts, its ice, and who lives and rules where
+ const past=inWb()&&await GeoWorld.globe().model();
+ if(past){d.ground=past.ground;d.marks=past.marks;d.time={...past.time,load:async y=>{past.time.set(y);return dioWorld()}};
+  if(past.land){d.land=past.land;d.metres=metres.map((v,i)=>past.land[i]?Math.max(v,40):0);dioSpread(d.biome,past.land)}
+  if(past.ice){d.snow=true;past.ice.forEach((on,i)=>{if(on)d.biome[i]=12})}}
  // there is no ground yet where all is melted: the lower half is drawn as the melt
  if(m&&d.liquid==="lava"&&!m.sea){const mid=Float32Array.from(metres).sort()[W*H>>1];d.land=Uint8Array.from(metres,v=>v>mid?1:0)}
- if(tl){const T=tl;d.time={label:"Time",max:T.times.length-1,step:1,value:+$("#tlT").value,text:n=>tlWhen(T.times[n]),load:async n=>{T.play=false;await tlGo(T.times[n]);return dioWorld()}}}
+ if(tl){const T=tl;d.time={label:"Time",max:T.times.length-1,step:1,value:+$("#tlT").value,text:n=>tlWhen(T.times[n]),load:async n=>{T.play=false;await tlGo(T.times[n]);return dioWorld()},play:()=>{dioOn=true;tlPlay(undefined,undefined,true)}}}
  return d}
 // The same for the whole planet: even latitudes, sea where the map does not reach.
 function dioPlanet(d){if(d.whole)return d;const w=1440,h=720,n=w*h,land=new Uint8Array(n),metres=new Uint16Array(n),biome=new Uint8Array(n).fill(255),lakes=d.lakes&&new Uint8Array(n),lat=Array.from({length:h},(_,y)=>90-(y+.5)*180/h),span=spanOf();
  for(let y=0;y<h;y++){const row=mapSpot(lat[y],0);if(!row)continue;const Y=(row[1]*H|0)*W;for(let x=0;x<w;x++){const u=((x+.5)/w-.5)*360/span+.5;if(u<0||u>=1)continue;const i=Y+(u*W|0),o=y*w+x;land[o]=d.land[i];metres[o]=d.metres[i];biome[o]=d.biome[i];if(lakes)lakes[o]=d.lakes[i]}}
- return{...d,w,h,lat,land,metres,biome,lakes,rivers:d.rivers?.map(r=>({x:r.x.map(x=>(x-.5)*span/360+.5),y:r.y.map(y=>.5-latAt(y)/180),v:r.v}))}}
-const dioModel=get=>({label:DIORAMA,on:dioOn,make:async(T,renderer,look,going)=>{await loadDiorama();return window.GeoDiorama.globe(T,renderer,look,dioPlanet(await get()),going)}});
+ return{...d,w,h,lat,land,metres,biome,lakes,marks:d.marks&&toGlobe(d.marks,"#0000"),rivers:d.rivers?.map(r=>({x:r.x.map(x=>(x-.5)*span/360+.5),y:r.y.map(y=>.5-latAt(y)/180),v:r.v}))}}
+let dioBall=null;          // the model on the globe, and the ground it was made of
+const dioModel=get=>({label:DIORAMA,on:dioOn,make:async(T,renderer,look,going)=>{await loadDiorama();const d=await get(),made=await window.GeoDiorama.globe(T,renderer,look,dioPlanet(d),going);
+ if(made){const mine=dioBall={made,ground:d.ground},end=made.dispose;made.dispose=()=>{if(dioBall===mine)dioBall=null;end()}}return made}});
+// The globe went to another year: new coasts or ice need a new model, anything else only new marks.
+async function dioYear(){const past=dioBall&&await GeoWorld.globe().model();if(!past||!dioBall)return;
+ if(past.ground===dioBall.ground)return dioBall.made.mark(toGlobe(past.marks,"#0000"));
+ clearTimeout(dioYear.wait);dioYear.wait=setTimeout(()=>{if(dioBall&&inWb()&&window.GeoViewer3D?.isOpen()){dioOn=true;window.GeoViewer3D.setOptions({model:dioModel(dioWorld)})}},300)}
+// The movie of the timeline as a model: every frame anew, all of it on the graphics card.
+function filmModel(){const T=tl,F=T.film,at=[0,0,1024,512],look=m=>dioLook({molten:0,temperature:15,...m});
+ const copy=(name,w,h)=>{const c=(F.copies||={})[name]||=Object.assign(document.createElement("canvas"),{width:w,height:h}),g=c.getContext("2d");g.globalCompositeOperation="copy";g.drawImage(F.draw.canvas,0,0,w,h);return c};
+ const draw=()=>{if(tl!==T||!F.head)return null;F.head.own||=window.GeoDiorama.palette&&F.head.biomes.map((_,k)=>window.GeoDiorama.palette()[BOF[k]]||[255,255,255]);
+  if(!filmFrame(1024,512,at,true,false,false,2))return null;const out={crust:true,ground:copy("ground",1024,512),state:F.draw.state,marks:null,picture:null};
+  filmFrame(1024,512,at,true,false,false,3);out.kinds=copy("kinds",512,256);
+  if($("#tlOutline").checked||!tlHeld()&&filmSpecies(GeoMovie.bracket(F.head.times,T.T)[0]).length){filmFrame(1024,512,at,true,false,false,4);out.marks=copy("marks",1024,512)}
+  if(["climate","rain","temp"].includes(view)){filmFrame(1024,512,at,true);out.picture=copy("picture",1024,512)}
+  return out};
+ return{label:DIORAMA,on:dioOn,make:async(R,renderer,sky,going)=>{await loadDiorama();
+  const m=await window.GeoDiorama.live(R,renderer,sky,{worlds:{alive:look({sea:1}),bare:look({sea:1,barren:true}),dry:look({sea:0,barren:true}),melt:look({sea:0,barren:true,molten:1,temperature:2000})},draw},going);
+  if(!m)return m;F.model=true;const end=m.dispose;m.dispose=()=>{F.model=false;end()};return m}}}
 // One step of the continental drift, with the climate it would have.
 async function driftWorld(t){const back=dBack,j=await api("drift/climate",{...dAsk,t,back,look:"model"}),k=dec(j.classes),n=t/drifted[+back].step,d=drifted[+back];$("#dt").value=t;driftShow();
  const facts=(la,lo)=>{const i=dec(d.owners[n])[Math.min(179,(90-la)|0)*360+Math.min(359,(lo+180)|0)];return[`${d.names[i]}${/plate/i.test(d.names[i])?"":" plate"}, moving ${d.speeds[n][i].toFixed(1)} cm a year`]};

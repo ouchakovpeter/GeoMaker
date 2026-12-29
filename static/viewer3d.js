@@ -2893,6 +2893,7 @@
     refresh: function () {
       if (!state) return;
       state.pixels.clear();
+      if (state.model && state.model.refresh) state.model.refresh();
       [state.colorTex, state.heightTex].forEach(function (tex) {
         if (!tex) return;
         tex.generateMipmaps = false;

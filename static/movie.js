@@ -256,7 +256,7 @@
     const out = new Uint8Array(GW * GH * 4);
     for (let i = 0; i < GW * GH; i++) {
       const k = key.k[i], rain = key.rain[i] * 20;
-      const c = mode === "biomes" ? head.biomes[k] : mode === "climate" ? head.climate[k].map((v) => v * .82 + 40)
+      const c = mode === "biomes" ? head.biomes[k] : mode === "own" ? head.own[k] : mode === "climate" ? head.climate[k].map((v) => v * .82 + 40)
         : mode === "rain" ? ramp(rain, head.ramps.rain) : mode === "temp" ? ramp(key.mean[i], head.ramps.temp) : head.space[k];
       out.set([c[0], c[1], c[2], Math.min(255, rain / 8)], i * 4);
     }
@@ -433,11 +433,28 @@ void main(){
   if(uv.y<0.0||uv.y>1.0||(uWrap<0.5&&(uv.x<0.0||uv.x>1.0))){o=vec4(0.0);return;}
   uv.x=fract(uv.x);
   pixel=2.0*PI/uView.z;
+  if(uHeight>2.5&&uHeight<3.5){o=vec4(texture(uB,uv).rgb,1.0);return;}
   float H=height(uv),datum=mix(uWater,uLevel,uWet);
   // Seas fill from the deepest places first and drain to them last.
   float shoreline=uLevel-(1.0-uWet)*(1.0-uWet)*9000.0;
   float r=uWet>0.0?H-shoreline:1.0,edge=max(fwidth(r),1.0),land=clamp(r/edge+0.5,0.0,1.0);
   float e=r>0.0?clamp(H-datum,5.0,9000.0):5.0;
+  if(uHeight>3.5){                  // only what is marked on the ground: species and today's coasts
+    vec4 m=land>0.5?texture(uLand,uv):texture(uSea,uv),q=texture(uHomes,uv);
+    if(uOutline>0.5&&length(q.xyz)>0.75){vec3 x=normalize(q.xyz);vec4 mine=texture(uOut,vec2(atan(x.y,x.x)/(2.0*PI)+0.5,0.5-asin(clamp(x.z,-1.0,1.0))/PI));m=m*(1.0-mine.a)+mine;}
+    o=m;return;
+  }
+  if(uHeight>1.5){                  // the ground for diorama.js: the root of the height, so that low land keeps its detail,
+    vec4 q=texture(uHomes,uv);      // and two slow noises that travel with the crust
+    vec3 x=normalize(q.xyz);
+    float up=r>0.0?max(e,30.0):0.0;
+    if(uMolten>0.0){                // slabs of dark crust on the melt
+      float la=(0.5-uv.y)*PI,lo=(uv.x-0.5)*2.0*PI;vec3 p=vec3(cos(la)*cos(lo),cos(la)*sin(lo),sin(la));
+      float f=0.6*noise(p*4.0).r+0.4*noise(TWIST*p*11.0).g;
+      up=mix(up,f<mix(0.62,0.4,uHot)?200.0+2600.0*noise(TWIST*p*7.0).b:0.0,smoothstep(0.2,0.8,uMolten));
+    }
+    o=vec4(sqrt(up/9000.0),(2.6*noise(x*5.6).r+0.5*noise(TWIST*x*26.0).g)/3.1,noise(x*5.1+11.0).b,1.0);return;
+  }
   if(uHeight>0.5){o=vec4(vec3(r>0.0?max(e,35.0)/9000.0*(1.0-uMolten):0.0),1.0);return;}
   float du=max(1.0/1440.0,1.0/uView.z);
   float east=height(uv+vec2(du,0.0)),west=height(uv-vec2(du,0.0)),north=height(uv-vec2(0.0,du*2.0)),south=height(uv+vec2(0.0,du*2.0));
@@ -647,6 +664,7 @@ void main(){
     }
 
     /* q: {t, settle (0: slowed drift, 1: real places), sharp, level (null: no sea), mode, temperature, species, view: [x, y, w, h] in canvas pixels, wrap, height, outline}.
+       plain: 2 the ground, 3 the bare colours of mode "own" (head.own: one [r, g, b] a climate class), 4 only the marks.
        Draws nothing and returns false while a key moment around t has not arrived. */
     function render(head, keys, q) {
       const i = bracket(head.times, q.t)[0];
@@ -670,7 +688,7 @@ void main(){
       // How much of the picture is bare rock and water: all of it before and after land life, and on alien worlds.
       const bare = q.mode === "sat" ? (head.alien ? 1 : 1 - life) : q.mode === "biomes" ? 1 - life : 0;
       const tone = (v) => v.map((x) => x / 255), look = head.colours;
-      const scale = rough && !q.height ? .6 : 1, w = Math.max(1, Math.round(canvas.width * scale)), h = Math.max(1, Math.round(canvas.height * scale));
+      const scale = rough && !q.height && !q.plain ? .6 : 1, w = Math.max(1, Math.round(canvas.width * scale)), h = Math.max(1, Math.round(canvas.height * scale));
       if (scale < 1 && (!small || small.w !== w || small.h !== h)) {
         if (small) { gl.deleteTexture(small.t); gl.deleteFramebuffer(small.f); }
         small = { w, h, t: texture(w, h, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, null, gl.NEAREST), f: gl.createFramebuffer() };
@@ -685,12 +703,13 @@ void main(){
       gl.uniform4fv(show.u("uView"), q.view.map((v) => v * scale));
       gl.uniform2f(show.u("uScreen"), w, h);
       const sets = { uLevel: level === null ? head.water : level, uWet: wet, uWater: head.water, uWrap: q.wrap ? 1 : 0,
-                     uHeight: q.height ? 1 : 0, uMolten: molten, uBare: bare, uFrost: q.temperature < 100 ? wet * (head.frost ? 1 : 1 - life) : 0,
+                     uHeight: q.plain || (q.height ? 1 : 0), uMolten: molten, uBare: bare, uFrost: q.temperature < 100 ? wet * (head.frost ? 1 : 1 - life) : 0,
                      uRain: wet, uOctaves: rough ? 3 : 5,
                      // Plants change how Earth looks from space, not its sea: only an alien world keeps its own water colour.
                      uSeaBare: q.mode === "sat" && !head.alien ? 0 : bare,
-                     uOutline: q.outline && (q.mode === "sat" || q.mode === "terrain") ? 1 : 0,
+                     uOutline: q.outline && (q.mode === "sat" || q.mode === "terrain" || q.plain === 4) ? 1 : 0,
                      uHot: Math.sqrt(glow(head, q.temperature)) };
+      made.state = { wet, life, molten, hot: sets.uHot };
       for (const name in sets) gl.uniform1f(show.u(name), sets[name]);
       gl.uniform1i(show.u("uMode"), { sat: 0, terrain: 1, biomes: 2, climate: 3 }[q.mode] ?? 4);
       const green = look.land.map((v, i) => v + (look.vegetation[i] - v) * life);
@@ -706,7 +725,8 @@ void main(){
       }
       return true;
     }
-    return { canvas, render };
+    const made = { canvas, render, state: null };    // state: how much sea, life and melt the last picture had (0 to 1)
+    return made;
   }
 
   const out = { renderer, readHead, readKey, bracket, advance, turn, distances, placed, matrix, landmasses };

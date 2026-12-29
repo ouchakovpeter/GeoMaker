@@ -9,7 +9,15 @@
  *                     must cover the whole planet, 2:1, north up, 180°W at the left. `look` holds the globe's own uniforms
  *                     (sun, air, layer, borders), so its controls work here too. going() turning false stops the work.
  *                     A promise of null when stopped, else of {group, rise(), frame(camera, focus, altitude, seconds),
- *                     setHeight(relief), radius(lat, lon), dispose()}
+ *                     setHeight(relief), radius(lat, lon), mark(picture), dispose()}: mark() changes `marks`
+ *   live(THREE, renderer, look, source, going)   the same for a ball that changes all the time, drawn by the graphics card
+ *                     alone. As globe(), and refresh(): the source has something new. `source` is
+ *                     {worlds: {alive, bare, dry, melt}, draw()}. The worlds need only the keys that say what they look like.
+ *                     draw() returns null or {ground, kinds, marks, picture, crust, state: {wet, life, molten}}: canvases of
+ *                     the whole planet. ground: with `crust`, the root of the height (1 = 9,000 m, 0 the sea) and two noises
+ *                     fixed to the crust, else the height and how much is land. kinds: the biomes, in the colours of
+ *                     palette(). marks: laid over all of it, picture: over the land alone, both or either null
+ *   palette()         one pure [r, g, b] per biome, for `kinds`
  *
  * world
  *   w, h, land, metres   the map: its size, 1 where there is land, and the height of the ground in metres
@@ -27,10 +35,14 @@
  *   labels               [{x, y, label, people, picked, color}]
  *   where(place)         the words for a place without a name, such as its latitude and longitude
  *   layers               [{id, label, image, key, sea}]   as in viewer3d.js, but pictures of this map. sea: drawn on the water too
+ *   marks                picture of this map, clear but for what is marked on land or sea: always shown, under the borders
+ *   ground               a word for the shape of the land, if times share it: going to one with the same word changes only
+ *                        the marks, borders and labels
  *   borders              picture of this map, clear but for the lines, or null
  *   onGlobe              function: shows the "Globe" button, which closes this view first
- *   time                 {label, max, step, value, text(v), load(v)}: a slider for the time. load resolves to the world of
- *                        that time, which then takes the place of this one
+ *   time                 {label, max, step, value, text(v), load(v), play()}: a slider for the time. load resolves to the world of
+ *                        that time, which then takes the place of this one. With play(): a "Play" button, which closes
+ *                        this view first
  *   onPick(place)        place = {x, y (0..1), height (metres), liquid (bool), label}. Returns, or resolves to, lines
  *   name                 what this view is called on the screen
  *   quality              "high" | "medium" | "low". Without it: starts high and steps down when frames come slowly
@@ -542,7 +554,18 @@
   // The colours are worked out by the same code for the table and for the ball. grain(k, o) is noise at a place, k times
   // finer: read on the flat map, or in space on the ball, where a flat map would join badly and bunch up at the poles.
   const GLSL = `
-uniform vec2 uModel; uniform sampler2D uOverlay, uLines; uniform float uHasOverlay, uHasLines, uOnSea;
+uniform vec2 uModel; uniform sampler2D uOverlay, uLines, uMarks, uInk; uniform float uHasOverlay, uHasLines, uHasMarks, uOnSea, uTrails;
+#ifdef LIVE
+// here every pixel finds its own place (see live()): what others are handed is worked out, a pixel's size too
+float vPx;
+#define WIDE vPx
+#define DX vec2(vPx * 0.01, 0.0)
+#define DY vec2(0.0, vPx * 0.02)
+#else
+#define WIDE (length(fwidth(SPOT)) * 0.7)
+#define DX dFdx(uv)
+#define DY dFdy(uv)
+#endif
 varying vec3 vAt;
 #ifdef BALL
 varying vec3 vBall;
@@ -562,8 +585,8 @@ float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
 vec4 pictureAt(sampler2D map, vec2 uv, vec2 dx, vec2 dy) { return textureGrad(map, vec2(uv.x, 1.0 - uv.y), dx, dy); }`;
 
   const GLSL_LAND = `
-uniform sampler2D uBiome, uBare, uInk; uniform vec3 uTop[13]; uniform vec3 uSand, uRock, uRock2, uMesa, uMesa2, uSnow, uSoil, uRiver;
-uniform vec2 uCells; uniform float uTrails;
+uniform sampler2D uBiome, uBare; uniform vec3 uTop[13]; uniform vec3 uSand, uRock, uRock2, uMesa, uMesa2, uSnow, uSoil, uRiver;
+uniform vec2 uCells;
 varying vec2 vInfo; varying float vWall;
 ${GLSL}
 ivec2 cell(vec2 p) {
@@ -572,6 +595,21 @@ ivec2 cell(vec2 p) {
 #endif
   return clamp(ivec2(p), ivec2(0), ivec2(uCells) - 1);
 }
+#ifdef LIVE
+// the movie's colours run into each other: the nearest of the pure ones is the biome
+uniform sampler2D uKinds; uniform vec3 uPure[13];
+float biomeAt(vec2 uv) {
+  vec3 c = textureLod(uKinds, uv, 0.0).rgb; float best = 9.0, k = 0.0;
+  for (int n = 0; n < 13; n++) { vec3 e = c - uPure[n]; float d = dot(e, e); if (d < best) { best = d; k = float(n); } }
+  return k;
+}
+// layer numbers where snow and bare rock begin, as readLines() works them out
+vec2 linesAt(vec2 uv, int kind) {
+  float la = min(abs(uv.y - 0.5) * 180.0, 75.0), line = max(600.0, 3500.0 - 2700.0 * pow(la / 60.0, 1.4)), dry = kind == 3 || kind == 4 ? 1.25 : kind == 11 ? 0.6 : 1.0;
+  if (kind == 12) return vec2(0.0);
+  return vec2(uSnowy > 0.5 ? 2.0 + LAYER(line * dry) : 31.0, 2.4 + LAYER(max(420.0, line * 0.4 * dry)));
+}
+#else
 // the biome with the most weight among the four nearest cells: a clean curved border at any zoom
 float biomeAt(vec2 uv) {
   vec2 p = uv * uCells - 0.5, i = floor(p), f = p - i;
@@ -582,23 +620,26 @@ float biomeAt(vec2 uv) {
   for (int n = 0; n < 4; n++) { float t = dot(w, vec4(equal(k, vec4(k[n])))); if (t > best) { best = t; out1 = k[n]; } }
   return out1;
 }
+vec2 linesAt(vec2 uv, int kind) { return texture2D(uBare, uv).rg * 32.0; }
+#endif
 vec3 landColour() {
   vec2 uv = vAt.xz / uModel + 0.5;
-  float px = length(fwidth(SPOT)) * 0.7;
+  float px = WIDE;
   float layer = vWall > 0.5 ? floor(vInfo.y + 0.5) : (vAt.y < 0.9 ? 0.0 : floor(vAt.y + 0.5));
   vec2 wob = (vec2(grain(1.7, 0.0), grain(1.7, 19.0)) - 0.5) * 0.016;
 #ifdef BALL
   wob.x /= max(0.12, cos((uv.y - 0.5) * 3.14159));
 #endif
   int kind = int(biomeAt(uv + wob) + 0.5);
-  vec2 line = texture2D(uBare, uv).rg * 32.0 + (grain(0.45, 0.0) - 0.5) * 1.2;
+  vec2 line = linesAt(uv, kind) + (grain(0.45, 0.0) - 0.5) * 1.2;
   float hilly = 1.0 + 0.018 * min(layer, 8.0);
   vec3 ground = uTop[kind] * hilly;
   vec3 stone = kind == 3 || kind == 4 || kind == 2 ? mix(uMesa, uMesa2, mod(layer, 2.0)) : mix(uRock, uRock2, mod(layer, 2.0));
   bool snowy = layer >= line.r, rocky = layer >= line.g;
   vec3 top = layer < 0.5 ? (kind == 12 ? uTop[12] : uSand) : snowy ? uSnow : rocky ? stone * hilly : ground;
   top *= 0.965 + 0.07 * grain(2.3, 0.0);
-  vec4 over = uHasOverlay > 0.5 ? pictureAt(uOverlay, uv, dFdx(uv), dFdy(uv)) : vec4(0.0);
+  vec4 over = uHasOverlay > 0.5 ? pictureAt(uOverlay, uv, DX, DY) : vec4(0.0), mark = uHasMarks > 0.5 ? pictureAt(uMarks, uv, DX, DY) : vec4(0.0);
+  over = vec4(mix(over.rgb, mark.rgb, over.a > 0.0 ? mark.a : 1.0), max(over.a, mark.a));
   vec3 col = mix(top, over.rgb, over.a);
   if (vWall > 0.5) {
     vec3 earth = snowy ? mix(uSnow, uRock, 0.24) : mix(top * 0.66, uSoil, rocky ? 0.25 : 0.42);
@@ -625,15 +666,20 @@ vec3 landColour() {
     col = mix(col, vec3(1.0, 0.93, 0.78), smoothstep(0.2 - aa, 0.2 + aa, marks.g) * uTrails * 0.85);
     col = mix(col, vec3(0.47, 0.13, 0.06), smoothstep(0.52 - aa, 0.52 + aa, marks.g) * uTrails);
   }
-  if (uHasLines > 0.5) { vec4 rim = pictureAt(uLines, uv, dFdx(uv), dFdy(uv)); col = mix(col, rim.rgb, rim.a); }
+  if (uHasLines > 0.5) { vec4 rim = pictureAt(uLines, uv, DX, DY); col = mix(col, rim.rgb, rim.a); }
   return col;
 }`;
 
   const GLSL_SEA = `
-uniform sampler2D uShore, uInk; uniform vec3 uDeep, uOpen, uShallow, uFoam; uniform float uTime, uFlow, uTrails;
+uniform sampler2D uShore; uniform vec3 uDeep, uOpen, uShallow, uFoam; uniform float uTime, uFlow;
 ${GLSL}
 vec3 seaColour(vec2 uv, vec2 dx, vec2 dy) {
-  float off = -texture2D(uShore, uv).r * 0.0977;          // distance to the shore in model units
+#ifdef LIVE
+  float off = -fieldAt(uv).g * 0.0977;
+#else
+  float off = -texture2D(uShore, uv).r * 0.0977;
+#endif
+          // distance to the shore in model units
   float slow = uTime * 0.05;
   float big = grain(0.11, slow * 0.4) * 0.6 + grain(0.27, -slow * 0.5) * 0.4;
   float far = off + (big - 0.5) * 3.2;
@@ -647,12 +693,13 @@ vec3 seaColour(vec2 uv, vec2 dx, vec2 dy) {
 #endif
   col = mix(col, mix(uOpen, uShallow, 0.5), smoothstep(0.55, 0.95, stroke) * 0.4);
   float wob = grain(2.4, slow) * 0.24;
-  float px = length(fwidth(SPOT)) * 0.7;
+  float px = WIDE;
   float edge = 1.0 - smoothstep(0.1, 0.1 + max(0.05, px), off - wob * 0.5);
   float t = fract(uTime * 0.09 + grain(0.14, 0.0) * 1.6);
   float ring = off - 0.2 - t * 0.95 - wob;
   float wave = (1.0 - smoothstep(0.02, 0.05 + px, abs(ring))) * (1.0 - t) * smoothstep(0.0, 0.18, t) * smoothstep(0.3, 0.55, grain(1.1, 5.0));
-  vec4 over = uHasOverlay * uOnSea > 0.5 ? pictureAt(uOverlay, uv, dx, dy) : vec4(0.0);
+  vec4 over = uHasOverlay * uOnSea > 0.5 ? pictureAt(uOverlay, uv, dx, dy) : vec4(0.0), mark = uHasMarks > 0.5 ? pictureAt(uMarks, uv, dx, dy) : vec4(0.0);
+  over = vec4(mix(over.rgb, mark.rgb, over.a > 0.0 ? mark.a : 1.0), max(over.a, mark.a));
   col = mix(col, over.rgb, over.a);
   col = mix(col, uFoam, clamp(edge * 0.8 + wave * 0.75, 0.0, 1.0) * uFlow * (1.0 - 0.7 * over.a));
   if (uTrails > 0.0) { float m = textureGrad(uInk, uv, dx, dy).g; col = mix(col, uFoam, smoothstep(0.4, 0.6, m) * uTrails * 0.8); }
@@ -699,9 +746,8 @@ vec3 seaColour(vec2 uv, vec2 dx, vec2 dy) {
     }
   }
 
-  // The colours and the small pictures that the shaders read, for the table and for the ball.
-  function mixPaints(s) {
-    const T = s.THREE, world = s.world, g = s.ground;
+  // The colours of a world, by the names the shaders know them by.
+  function tones(T, world) {
     const sea = SEAS[world.liquid] || SEAS.water;
     const hex = (c) => new T.Color(c), rgb = (c) => new T.Color().setRGB(c[0] / 255, c[1] / 255, c[2] / 255, T.SRGBColorSpace);
     const tops = PALETTE.map(hex);
@@ -717,6 +763,15 @@ vec3 seaColour(vec2 uv, vec2 dx, vec2 dy) {
     if (world.leaf) {
       [0, 1, 5, 6, 7, 8, 9, 10].forEach((i) => tops[i].lerp(rgb(world.leaf), 0.7));
     }
+    return {
+      uTop: tops, uSand: look.sand, uRock: look.rock, uRock2: look.rock2, uMesa: look.mesa, uMesa2: look.mesa2, uSnow: look.snow, uSoil: look.soil,
+      uRiver: hex(sea[1]).lerp(hex(sea[2]), 0.25), uDeep: hex(sea[0]), uOpen: hex(sea[1]), uShallow: hex(sea[2]), uFoam: hex(sea[3]),
+    };
+  }
+
+  // The colours and the small pictures that the shaders read, for the table and for the ball.
+  function mixPaints(s) {
+    const T = s.THREE, world = s.world, g = s.ground;
     const tex = (data, w, h, format, type, filter) => {
       const t = new T.DataTexture(data, w, h, format, type);
       t.minFilter = t.magFilter = filter;
@@ -743,15 +798,12 @@ vec3 seaColour(vec2 uv, vec2 dx, vec2 dy) {
       uBare: { value: tex(lines, bw, bh, T.RGBAFormat, T.UnsignedByteType, T.LinearFilter) },
       uShore: { value: tex(half(shore), g.fw, g.fh, T.RedFormat, T.HalfFloatType, T.LinearFilter) },
       uInk: { value: null },
-      uTop: { value: tops },
-      uSand: { value: look.sand }, uRock: { value: look.rock }, uRock2: { value: look.rock2 }, uMesa: { value: look.mesa },
-      uMesa2: { value: look.mesa2 }, uSnow: { value: look.snow }, uSoil: { value: look.soil },
-      uRiver: { value: hex(sea[1]).lerp(hex(sea[2]), 0.25) },
-      uDeep: { value: hex(sea[0]) }, uOpen: { value: hex(sea[1]) }, uShallow: { value: hex(sea[2]) }, uFoam: { value: hex(sea[3]) },
       uModel: { value: new T.Vector2(SIZE, g.deep) }, uCells: { value: new T.Vector2(bw, bh) },
       uTime: { value: 3 }, uFlow: { value: world.liquid === "none" ? 0 : 1 }, uTrails: { value: 0 },
       uOverlay: { value: null }, uHasOverlay: { value: 0 }, uOnSea: { value: 0 }, uLines: { value: null }, uHasLines: { value: 0 },
+      uMarks: { value: null }, uHasMarks: { value: 0 },
     };
+    for (const [k, value] of Object.entries(tones(T, world))) s.uniforms[k] = { value };
     drawInk(s, null);
   }
 
@@ -1090,7 +1142,7 @@ vec3 seaColour(vec2 uv, vec2 dx, vec2 dy) {
     <button type="button" class="gdio-btn" data-do="trails" aria-pressed="false">Trails</button>
     <button type="button" class="gdio-btn" data-do="reset">Reset view</button>
   </div>
-  <div data-time hidden><label><span></span><input type="range" data-set="time" min="0"><output></output></label></div>
+  <div data-time hidden><label><span></span><input type="range" data-set="time" min="0"><output></output></label><button type="button" class="gdio-btn" data-do="play">Play</button></div>
 </div>
 </div>
 <div class="gdio-note" role="status"><p class="gdio-panel"></p><div class="gdio-track"><i></i></div><button type="button" class="gdio-btn" data-do="close" hidden>Close</button></div>`;
@@ -1754,6 +1806,11 @@ void main() {
       b.junk.forEach((x) => x.dispose());
       u.uInk.value.dispose();
     };
+    if (world.marks) {
+      u.uMarks.value = await pictureOf(b, world.marks);
+      u.uMarks.value.wrapS = T.RepeatWrapping;
+      u.uHasMarks.value = 1;
+    }
     if (!(await cutAll(b, going))) return dispose(), null;
     buildBallTrees(b);
     const small = Math.min(global.innerWidth, global.innerHeight) < 600 || (global.navigator.hardwareConcurrency || 8) < 4;
@@ -1771,6 +1828,13 @@ void main() {
     return {
       group: b.group,
       rise() { b.rise = calm() ? 1 : 0.001; b.age = 0; },
+      async mark(picture) {
+        const old = u.uMarks.value, tex = await pictureOf(b, picture);
+        tex.wrapS = T.RepeatWrapping;
+        u.uMarks.value = tex;
+        u.uHasMarks.value = 1;
+        if (old) old.dispose();
+      },
       setHeight(relief) { b.height = clamp(relief / NORMAL_RELIEF, 0.08, 3.2); },
       radius(lat, lon) {
         const q = layerAt(b.ground, (((lon / 360 + 0.5) % 1) + 1) % 1, clamp(0.5 - lat / 180, 0, 1), false);
@@ -1817,6 +1881,345 @@ void main() {
         }
       },
       dispose,
+    };
+  }
+
+  // -- round a ball that never stands still: the movie of the timeline -------------------------------------------
+
+  // Nothing is cut here. The graphics card works the layer numbers out anew from two small pictures, and every pixel then
+  // walks along its line of sight until it meets a step. The colours, the light and the sea are those of the still ball.
+  const GLSL_FIELD = `
+#define PI 3.14159265
+uniform sampler2D uField;
+#define LAYER(e) (${LAYERS}.0 * pow(clamp((e) / 7800.0, 0.0, 1.0), 0.72))
+vec4 fieldAt(vec2 uv) { return textureLod(uField, uv, 0.0); }
+vec2 placeOf(vec3 d) { return vec2(atan(-d.z, d.x) / (2.0 * PI) + 0.5, 0.5 - asin(clamp(d.y, -1.0, 1.0)) / PI); }
+float heightOf(float q) { return q <= 0.0 ? 0.0 : q < 1.0 ? ${BEACH} : floor(q); }
+`;
+  const QUAD_VERTEX = "varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }";
+  // 1: land (0 or 1), layer number times land, and the two noises that move with the crust
+  const PASS_READ = `varying vec2 vUv; uniform sampler2D uGround; uniform float uCrust; ${GLSL_FIELD}
+float h31(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float vn(vec3 x) { vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(h31(i), h31(i + vec3(1,0,0)), f.x), mix(h31(i + vec3(0,1,0)), h31(i + vec3(1,1,0)), f.x), f.y),
+    mix(mix(h31(i + vec3(0,0,1)), h31(i + vec3(1,0,1)), f.x), mix(h31(i + vec3(0,1,1)), h31(i + vec3(1,1,1)), f.x), f.y), f.z); }
+void main() {
+  vec4 g = texture2D(uGround, vUv);
+  if (uCrust > 0.5) { float on = step(0.01, g.r); gl_FragColor = vec4(on, on * LAYER(g.r * g.r * 9000.0), g.g, g.b); return; }
+  float lat = (0.5 - vUv.y) * PI, lon = (vUv.x - 0.5) * 2.0 * PI; vec3 d = vec3(cos(lat) * cos(lon), sin(lat), -cos(lat) * sin(lon));
+  float on = smoothstep(0.4, 0.6, g.g);
+  gl_FragColor = vec4(on, on * LAYER(g.r / max(g.g, 0.02) * 9000.0), 0.35 + 0.3 * vn(d * 5.6), vn(d * 5.1 + 40.0));
+}`;
+  // 2: a soft version of it, along the rows or the columns. uReach: cells of 1024 the bell curve is wide
+  const PASS_SOFT = `varying vec2 vUv; uniform sampler2D uFrom; uniform vec2 uWay; uniform float uReach;
+void main() {
+  float thin = uWay.x > 0.0 ? 1.0 / max(0.12, sin(vUv.y * 3.14159265)) : 1.0;
+  vec4 sum = vec4(0.0); float all = 0.0;
+  for (int i = -7; i <= 7; i++) { float x = float(i) / 2.8, w = exp(-0.5 * x * x); vec2 at = vUv + uWay * (x * uReach * thin / 1024.0);
+    sum += w * texture2D(uFrom, vec2(at.x, clamp(at.y, 0.001, 0.999))); all += w; }
+  gl_FragColor = sum / all;
+}`;
+  // 3: the nearest land and the nearest sea of every place, found by asking ever closer neighbours
+  const PASS_NEAR = `varying vec2 vUv; uniform sampler2D uFrom; uniform float uJump;
+vec3 way(vec2 uv) { float a = (0.5 - uv.y) * 3.14159265, o = uv.x * 6.2831853; return vec3(cos(a) * cos(o), sin(a), cos(a) * sin(o)); }
+void main() {
+  if (uJump < 0.5) { float on = step(0.5, texture2D(uFrom, vUv).r); gl_FragColor = vec4(on > 0.5 ? vUv : vec2(-9.0), on > 0.5 ? vec2(-9.0) : vUv); return; }
+  vec3 here = way(vUv); vec4 best = vec4(-9.0); vec2 far = vec2(99.0);
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+    vec2 at = vUv + vec2(float(i), float(j)) * uJump / vec2(256.0, 128.0);
+    if (at.y < 0.0 || at.y > 1.0) continue;
+    vec4 s = texture2D(uFrom, vec2(fract(at.x), at.y));
+    if (s.x > -1.0) { float d = distance(here, way(s.xy)); if (d < far.x) { far.x = d; best.xy = s.xy; } }
+    if (s.z > -1.0) { float d = distance(here, way(s.zw)); if (d < far.y) { far.y = d; best.zw = s.zw; } }
+  }
+  gl_FragColor = best;
+}`;
+  // 4: how many cells it is to the shore, less than nothing at sea
+  const PASS_FAR = `varying vec2 vUv; uniform sampler2D uFrom;
+vec3 way(vec2 uv) { float a = (0.5 - uv.y) * 3.14159265, o = uv.x * 6.2831853; return vec3(cos(a) * cos(o), sin(a), cos(a) * sin(o)); }
+void main() {
+  vec4 s = texture2D(uFrom, vUv); vec3 here = way(vUv);
+  float a = s.x > -1.0 ? distance(here, way(s.xy)) : 1.5, b = s.z > -1.0 ? distance(here, way(s.zw)) : 1.5;
+  gl_FragColor = vec4((b - a) / 0.0061359, 0.0, 0.0, 1.0);
+}`;
+  // 5: the layer number of every place, as layerAt() works it out, and its distance to the shore in cells
+  const PASS_FIELD = `varying vec2 vUv; uniform sampler2D uA, uB, uC, uFar;
+vec4 cubic(sampler2D t, vec2 uv) {
+  vec2 size = vec2(textureSize(t, 0)), x = uv * size - 0.5, i = floor(x), f = x - i, f2 = f * f, f3 = f2 * f;
+  vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0, w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0, w3 = f3 / 6.0, w2 = 1.0 - w0 - w1 - w3;
+  vec2 a = w0 + w1, b = w2 + w3, p = (i - 0.5 + w1 / a) / size, q = (i + 1.5 + w3 / b) / size;
+  return (texture2D(t, p) * a.x + texture2D(t, vec2(q.x, p.y)) * b.x) * a.y + (texture2D(t, vec2(p.x, q.y)) * a.x + texture2D(t, q) * b.x) * b.y;
+}
+void main() {
+  vec4 a = cubic(uA, vUv), b = cubic(uB, vUv), c = cubic(uC, vUv);
+  float d = (a.r - 0.5) * 1.7 * 2.507, e = (b.r - 0.5) * 4.2 * 2.507, far = cubic(uFar, vUv).r, way1 = sign(d);
+  far = sign(far) * max(0.0, abs(far) - 1.5) * smoothstep(3.0, 7.0, abs(far));
+  d = way1 * max(abs(d), max(way1 * e, way1 * far));      // the wider one looks, the further it can see: the furthest counts
+  float q = max(d * 0.5, -3.0);
+  if (d > 0.0) {
+    float s = a.a, beach = 1.2 + 7.0 * s * s * s, hill = a.b * 3.1 - 0.8, r = 0.2 * a.g / max(a.r, 0.05) + 0.5 * b.g / max(b.r, 0.05) + 0.62 * c.g / max(c.r, 0.05);
+    float mountain = r * smoothstep(beach * 0.5, beach + 4.0, d);
+    q = min(1.0, d / beach) + max(0.06 * smoothstep(beach, beach + 3.0, d), smoothstep(beach * 0.8, beach + 9.0, d) * hill + mountain);
+  }
+  gl_FragColor = vec4(q, d, 0.0, 1.0);
+}`;
+  const LIVE_TREES = 5200;
+
+  function liveMaterials(b) {
+    const T = b.THREE, defines = { BALL: 1, LIVE: 1 };
+    const make = (vertexShader, fragmentShader, more) => {
+      const m = new T.ShaderMaterial({ uniforms: b.uniforms, defines, vertexShader, fragmentShader, ...more });
+      b.junk.push(m);
+      return m;
+    };
+    const twice = (code) => code.replace(GLSL, "");
+    b.groundMat = make("out vec3 vThere; void main() { vec4 p = modelMatrix * vec4(position, 1.0); vThere = p.xyz; gl_Position = projectionMatrix * viewMatrix * p; }", `
+in vec3 vThere; uniform mat4 projectionMatrix; uniform float uStep, uPixel, uSnowy;
+#undef varying
+#define varying
+${GLSL_FIELD}${GLSL_LAND}${twice(GLSL_SEA)}${GLSL_LIGHT}
+float inside(vec3 p, out float q) { float r = length(p); q = fieldAt(placeOf(p / r)).r; return q > 0.0 && r <= 1.0 + heightOf(q) * uStep ? 1.0 : 0.0; }
+void main() {
+  vec3 ro = cameraPosition, rd = normalize(vThere - ro);
+  float b = dot(ro, rd), c = dot(ro, ro), top = 1.0 + 19.0 * uStep, wide = b * b - c + top * top, deep = b * b - c + 1.0;
+  if (wide <= 0.0) discard;
+  bool down = deep > 0.0 && b < 0.0;
+  float t = max(0.0, -b - sqrt(wide)), last = t, end = down ? -b - sqrt(deep) : -b + sqrt(wide), q = 0.0; int what = 0;
+  if (end <= 0.0) discard;
+  for (int i = 0; i < 150; i++) {
+    vec3 p = ro + rd * t;
+    if (inside(p, q) > 0.5) { what = 1; break; }
+    if (t >= end) { what = down ? 2 : 0; break; }
+    float gap = length(p) - 1.0 - (q > 0.0 ? max(q, ${BEACH}) : 0.0) * uStep;
+    last = t;
+    t = min(end, t + clamp(gap * 0.5, max(0.2 * uStep, 0.6 * uPixel * t), 0.12));
+    what = 3;
+  }
+  if (what == 0) discard;
+  vec3 p, n; float glow = 0.0, haze = 0.4;
+  if (what == 1) {
+    float lo = last, hi = t, x;
+    for (int i = 0; i < 8; i++) { float m = 0.5 * (lo + hi); if (inside(ro + rd * m, x) > 0.5) hi = m; else lo = m; }
+    float qi, qo; inside(ro + rd * hi, qi); inside(ro + rd * lo, qo);
+    p = ro + rd * hi;
+    float high = heightOf(qi), y = (length(p) - 1.0) / uStep; bool wall = heightOf(qo) < high && last < t;
+    if (!wall) { float flat1 = 1.0 + high * uStep, s = b * b - c + flat1 * flat1; if (s > 0.0 && -b - sqrt(s) > 0.0) p = ro + rd * (-b - sqrt(s)); }
+    vec3 d = normalize(p), east = normalize(vec3(d.z, 0.0, -d.x) + vec3(1e-6, 0.0, 0.0)), north = cross(d, east);
+    const float e = 0.0045;
+    vec2 slope = vec2(fieldAt(placeOf(normalize(d + east * e))).r - fieldAt(placeOf(normalize(d - east * e))).r,
+      fieldAt(placeOf(normalize(d + north * e))).r - fieldAt(placeOf(normalize(d - north * e))).r) / (2.0 * e * ${ROUND.toFixed(4)});
+    vec2 uv = placeOf(d);
+    vWorld = p;
+    vWall = wall ? 1.0 : 0.0;
+    vPx = distance(p, ro) * uPixel * ${ROUND.toFixed(4)};
+    vBall = d * ${ROUND.toFixed(4)};
+    vAt = vec3((uv.x - 0.5) * uModel.x, wall ? y : high, (uv.y - 0.5) * uModel.y);
+    if (wall) { float layer = y <= ${BEACH} ? 0.0 : ceil(y), a = layer < 0.5 ? -0.3 : layer < 1.5 ? ${BEACH} : layer - 1.0, z = layer < 0.5 ? ${BEACH} : layer;
+      vInfo = vec2(clamp((y - a) / (z - a), 0.0, 1.0), layer); }
+    else vInfo = vec2(qi, length(slope));
+    n = wall ? normalize(-(east * slope.x + north * slope.y) / max(length(slope), 1e-4) + d * 0.42) : d;
+    gl_FragColor = vec4(shine(landColour(), n, d, 0.0, haze), 1.0);
+  } else {
+    if (!down) discard;
+    p = ro + rd * end;
+    vec3 d = normalize(p); vec2 uv = placeOf(d);
+    vPx = end * uPixel * ${ROUND.toFixed(4)}; vBall = d * ${ROUND.toFixed(4)}; vAt = vec3(0.0); vWorld = p;
+    gl_FragColor = vec4(shine(seaColour(uv, DX, DY), d, d, uGlow, 0.7), 1.0);
+  }
+  vec4 clip = projectionMatrix * viewMatrix * vec4(p, 1.0);
+  gl_FragDepth = clamp(clip.z / clip.w * 0.5 + 0.5, 0.0, 1.0);
+  gl_FragColor.a = 1.0;
+  #include <colorspace_fragment>
+}`, { side: T.BackSide });
+    b.treeMat = make(`
+in vec4 aHome; in vec4 aGrow; in vec3 color;
+uniform float uStep, uLife, uSize; uniform vec3 uWood[13], uLeaf[13]; uniform float uShape; uniform sampler2D uKinds; uniform vec3 uPure[13];
+${GLSL_FIELD}
+out vec3 vThere, vD, vC;
+void main() {
+  vec3 up = aHome.xyz, east = normalize(vec3(up.z, 0.0, -up.x)), south = cross(east, up); vec2 uv = placeOf(up);
+  float q = fieldAt(uv).r, grown = 0.0; int kind = 3;
+  if (q > 1.05 && uLife > 0.02 && dot(up, cameraPosition) > 0.7) {
+    vec3 c = textureLod(uKinds, uv, 0.0).rgb; float best = 9.0;
+    for (int n = 0; n < 13; n++) { vec3 e = c - uPure[n]; float d = dot(e, e); if (d < best) { best = d; kind = n; } }
+    vec3 wood = uWood[kind];       // how much is wooded, which shape, how tall
+    const float e = 0.012; float f = floor(q);
+    bool level = floor(fieldAt(placeOf(normalize(up + east * e))).r) == f && floor(fieldAt(placeOf(normalize(up - east * e))).r) == f
+      && floor(fieldAt(placeOf(normalize(up + south * e))).r) == f && floor(fieldAt(placeOf(normalize(up - south * e))).r) == f;
+    float la = min(abs(uv.y - 0.5) * 180.0, 75.0), bare = 2.0 + LAYER(max(420.0, 0.4 * (3500.0 - 2700.0 * pow(la / 60.0, 1.4))));
+    if (level && f < bare && abs(wood.y - uShape) < 0.5) grown = wood.z * smoothstep(0.0, 0.12, wood.x * uLife - aHome.w);
+  }
+  float k = uSize * aGrow.z * grown;
+  vec3 p = vec3(position.x * aGrow.x + position.z * aGrow.y, position.y * 1.12, position.z * aGrow.x - position.x * aGrow.y) * k;
+  vec4 w = vec4(up * (1.0 + heightOf(q) * uStep - 0.0004) + (east * p.x + up * p.y + south * p.z) / ${ROUND.toFixed(4)}, 1.0);
+  vThere = w.xyz; vD = up; vC = color * uLeaf[kind] * (0.9 + 0.2 * aGrow.w);
+  gl_Position = k > 0.0 ? projectionMatrix * viewMatrix * w : vec4(2.0, 2.0, 2.0, 1.0);
+}`, `in vec3 vThere, vD, vC;
+#undef varying
+#define varying
+${GLSL_LIGHT}
+void main() {
+  vWorld = vThere;
+  vec3 n = normalize(cross(dFdx(vThere), dFdy(vThere)));
+  if (dot(n, cameraPosition - vThere) < 0.0) n = -n;
+  gl_FragColor = vec4(shine(vC, n, normalize(vD), 0.0, 0.4), 1.0);
+  #include <colorspace_fragment>
+}`);
+  }
+
+  async function live(T, renderer, look, source, going) {
+    const b = { THREE: T, renderer, junk: [], height: 1, rise: 1 }, u = (b.uniforms = {});
+    for (const k of ["uSunDir", "uAir", "uAirAmount"]) u[k] = look[k];
+    const all = { uStep: BALL_STEP, uPixel: 0.002, uSnowy: 1, uGlow: 0, uModel: new T.Vector2(SIZE, SIZE / 2), uCells: new T.Vector2(1, 1), uTime: 3, uFlow: 1, uTrails: 0,
+      uOverlay: null, uHasOverlay: 0, uOnSea: 0, uLines: null, uHasLines: 0, uMarks: null, uHasMarks: 0, uField: null, uKinds: null, uLife: 1, uSize: 0.8 };
+    const blank = new T.DataTexture(new Uint8Array(4), 1, 1);
+    blank.needsUpdate = true;
+    b.junk.push(blank);
+    for (const k in all) u[k] = { value: all[k] };
+    u.uInk = { value: blank };
+    u.uOverlay.value = u.uMarks.value = u.uLines.value = blank;
+    u.uPure = { value: PALETTE.map((c) => new T.Vector3(...[1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16) / 255))) };
+    u.uWood = { value: TREES.map((k, i) => (k ? new T.Vector3(k[0], i === 9 || i === 10 ? 1 : 0, k[3]) : new T.Vector3(-1, 0, 0))) };
+    const looks = Object.fromEntries(Object.entries(source.worlds).map(([k, w]) => [k, tones(T, w)]));
+    for (const [k, v] of Object.entries(looks.alive)) u[k] = { value: Array.isArray(v) ? v.map((c) => c.clone()) : v.clone() };
+    const leaf = source.worlds.alive.leaf;
+    u.uLeaf = { value: TREES.map((k) => { const c = new T.Color(k ? k[2] : "#000000"); return leaf ? c.lerp(new T.Color().setRGB(...leaf.map((v) => v / 255), T.SRGBColorSpace), 0.75) : c; }) };
+    liveMaterials(b);
+
+    // -- the small pictures, worked out one from the other
+    const stage = new T.Scene(), camera = new T.OrthographicCamera(-1, 1, 1, -1, 0, 1), quad = new T.PlaneGeometry(2, 2), sheet = new T.Mesh(quad);
+    sheet.frustumCulled = false;
+    stage.add(sheet);
+    b.junk.push(quad);
+    const target = (w, h, near) => {
+      const t = new T.WebGLRenderTarget(w, h, { type: near ? T.FloatType : T.HalfFloatType, format: T.RGBAFormat, minFilter: near ? T.NearestFilter : T.LinearFilter,
+        magFilter: near ? T.NearestFilter : T.LinearFilter, wrapS: T.RepeatWrapping, depthBuffer: false, generateMipmaps: false });
+      b.junk.push(t);
+      return t;
+    };
+    const pass = (code, names) => {
+      const m = new T.ShaderMaterial({ uniforms: Object.fromEntries(names.map((k) => [k, { value: null }])), vertexShader: QUAD_VERTEX, fragmentShader: code, depthTest: false, depthWrite: false });
+      b.junk.push(m);
+      return (to, values) => {
+        for (const k in values) m.uniforms[k].value = values[k];
+        sheet.material = m;
+        renderer.setRenderTarget(to);
+        renderer.render(stage, camera);
+      };
+    };
+    const read = pass(PASS_READ, ["uGround", "uCrust"]), soft = pass(PASS_SOFT, ["uFrom", "uWay", "uReach"]), near = pass(PASS_NEAR, ["uFrom", "uJump"]), away = pass(PASS_FAR, ["uFrom"]), join = pass(PASS_FIELD, ["uA", "uB", "uC", "uFar"]);
+    const raw = target(1024, 512), swap = target(1024, 512), A = target(1024, 512), swap2 = target(512, 256), B = target(512, 256), C = target(512, 256), field = target(2048, 1024);
+    const far = target(256, 128), swap3 = target(256, 128);
+    let one = target(256, 128, true), two = target(256, 128, true);
+    const across = new T.Vector2(1, 0), down = new T.Vector2(0, 2);        // the picture is half as tall as it is wide
+    const pictures = new Map();
+    const textureOf = (canvas, colour) => {
+      let t = pictures.get(canvas);
+      if (!t) {
+        t = new T.CanvasTexture(canvas);
+        t.colorSpace = colour ? T.SRGBColorSpace : T.NoColorSpace;
+        t.flipY = Boolean(colour);
+        t.wrapS = T.RepeatWrapping;
+        t.generateMipmaps = false;
+        t.minFilter = T.LinearFilter;
+        pictures.set(canvas, t);
+        b.junk.push(t);
+      }
+      t.needsUpdate = true;
+      return t;
+    };
+    const work = () => {
+      const got = source.draw();
+      if (!got) return;
+      const before = renderer.getRenderTarget(), state = got.state;
+      read(raw, { uGround: textureOf(got.ground), uCrust: got.crust ? 1 : 0 });
+      soft(swap, { uFrom: raw.texture, uWay: across, uReach: 1.7 });
+      soft(A, { uFrom: swap.texture, uWay: down, uReach: 1.7 });
+      soft(swap2, { uFrom: A.texture, uWay: across, uReach: 3.8 });
+      soft(B, { uFrom: swap2.texture, uWay: down, uReach: 3.8 });
+      soft(swap2, { uFrom: B.texture, uWay: across, uReach: 8 });
+      soft(C, { uFrom: swap2.texture, uWay: down, uReach: 8 });
+      near(one, { uFrom: A.texture, uJump: 0 });
+      for (let jump = 64; jump >= 1; jump /= 2) {
+        near(two, { uFrom: one.texture, uJump: jump });
+        [one, two] = [two, one];
+      }
+      away(far, { uFrom: one.texture });
+      soft(swap3, { uFrom: far.texture, uWay: across, uReach: 4.5 });
+      soft(far, { uFrom: swap3.texture, uWay: down, uReach: 4.5 });
+      join(field, { uA: A.texture, uB: B.texture, uC: C.texture, uFar: far.texture });
+      renderer.setRenderTarget(before);
+      u.uField.value = field.texture;
+      u.uKinds.value = textureOf(got.kinds);
+      for (const [k, picture] of [["Marks", got.marks], ["Overlay", got.picture]]) {
+        u["u" + k].value = picture ? textureOf(picture, true) : blank;
+        u["uHas" + k].value = picture ? 1 : 0;
+      }
+      // seas fill and drain, rock greens over, and the melt cools: the colours of the four worlds run into each other
+      const mixed = (k, i) => {
+        const of = (w) => (i === undefined ? looks[w][k] : looks[w][k][i]), c = i === undefined ? u[k].value : u[k].value[i];
+        c.copy(of("bare")).lerp(of("alive"), state.life);
+        if (/Deep|Open|Shallow|Foam|River/.test(k)) c.lerp(of("dry"), 1 - state.wet);
+        return c.lerp(of("melt"), state.molten);
+      };
+      for (const k in looks.alive) Array.isArray(looks.alive[k]) ? looks.alive[k].forEach((_, i) => mixed(k, i)) : mixed(k);
+      u.uFlow.value = Math.max(state.wet, state.molten);
+      u.uGlow.value = 0.85 * smooth(0.3, 0.8, state.molten);
+      u.uLife.value = source.worlds.alive.trees === false ? 0 : state.life * (1 - state.molten);
+      u.uSnowy.value = state.wet > 0.5 && state.molten < 0.5 && source.worlds.alive.snow !== false ? 1 : 0;
+      drawn = true;
+    };
+    let drawn = false, due = true;
+
+    b.group = new T.Group();
+    const shell = new T.SphereGeometry(1.8, 64, 32), ground = new T.Mesh(shell, b.groundMat), shapes = treeShapes(T);
+    ground.frustumCulled = false;
+    b.junk.push(shell, ...shapes);
+    b.group.add(ground);
+    // the same number of trees on every patch of the ball; which of them stand is up to the ground of the moment
+    const home = new Float32Array(LIVE_TREES * 4), grow = new Float32Array(LIVE_TREES * 4);
+    for (let i = 0; i < LIVE_TREES; i++) {
+      const y = 1 - (2 * (i + 0.5)) / LIVE_TREES, o = i * 2.399963 + hash(i, 5) * 0.5, r = Math.sqrt(1 - y * y), turn = hash(i, 9) * 6.28;
+      const x = r * Math.cos(o), z = r * Math.sin(o);
+      home.set([x, y, z, noise(x * 5 + 20, y * 5 + z * 7 + 40) * 0.6 + hash(i, 3) * 0.4], i * 4);
+      grow.set([Math.cos(turn), Math.sin(turn), mix(0.8, 1.25, hash(i, 7)), hash(i, 8)], i * 4);
+    }
+    const homes = new T.InstancedBufferAttribute(home, 4), grows = new T.InstancedBufferAttribute(grow, 4), woods = [];
+    for (const kind of [0, 1]) {
+      const geo = new T.InstancedBufferGeometry(), mat = b.treeMat.clone();
+      for (const k of ["position", "color"]) geo.setAttribute(k, shapes[kind].attributes[k]);
+      geo.setAttribute("aHome", homes);
+      geo.setAttribute("aGrow", grows);
+      geo.instanceCount = LIVE_TREES;
+      mat.uniforms = { ...u, uShape: { value: kind } };
+      const mesh = new T.Mesh(geo, mat);
+      mesh.frustumCulled = false;
+      b.junk.push(geo, mat);
+      woods.push(mesh);
+      b.group.add(mesh);
+    }
+    const size = new T.Vector2();
+    if (!going()) return b.junk.forEach((x) => x.dispose()), null;
+    return {
+      group: b.group,
+      rise() {},
+      refresh() { due = true; },
+      setHeight(relief) { b.height = clamp(relief / NORMAL_RELIEF, 0.08, 3.2); },
+      radius: () => 1,
+      frame(eye, focus, altitude, seconds) {
+        if (due) {
+          due = false;
+          work();
+        }
+        b.group.visible = drawn;
+        if (!calm()) u.uTime.value += seconds;
+        u.uStep.value = BALL_STEP * b.height;
+        renderer.getDrawingBufferSize(size);
+        u.uPixel.value = (2 * Math.tan((eye.fov * Math.PI) / 360)) / size.y;
+        u.uSize.value = mix(0.8, 0.5, 1 - smooth(0.25, 1.5, altitude));
+        for (const mesh of woods) mesh.visible = u.uLife.value > 0.02 && u.uHasOverlay.value < 0.5;
+      },
+      dispose() { b.junk.forEach((x) => x.dispose()); },
     };
   }
 
@@ -1876,6 +2279,25 @@ void main() {
     }
   }
 
+  // The same ground at another time: only what is drawn on it is new.
+  async function remark(s, next) {
+    const u = s.uniforms;
+    for (const [name, picture] of [["Marks", next.marks], ["Lines", next.borders]]) {
+      const old = u["u" + name].value, tex = picture ? await pictureOf(s, picture) : null;
+      u["u" + name].value = tex;
+      u["uHas" + name].value = tex ? 1 : 0;
+      if (old) old.dispose();
+    }
+    Object.assign(s.world, { marks: next.marks, borders: next.borders, time: next.time });
+    s.dom.set("time").value = next.time.value;
+    s.dom.find("[data-time] output").textContent = next.time.text(next.time.value);
+    if (next.labels) {
+      s.world.labels = next.labels;
+      buildLabels(s);
+    }
+    s.dirty = true;
+  }
+
   function bindMaps(s) {
     const { dom, world } = s, menu = dom.set("layer"), list = world.layers || [], time = world.time;
     dom.find("[data-layers]").hidden = !list.length;
@@ -1890,6 +2312,12 @@ void main() {
     };
     dom.find("[data-time]").hidden = !time;
     if (!time) return;
+    const play = dom.btn("play");
+    play.hidden = !time.play;
+    play.onclick = () => {
+      close();
+      time.play();
+    };
     const range = dom.set("time"), words = dom.find("[data-time] output");
     dom.find("[data-time] span").textContent = time.label || "Time";
     range.setAttribute("aria-label", time.label || "Time");
@@ -1903,11 +2331,14 @@ void main() {
       note(s, "Going to that time\u2026", 0.3);
       try {
         const next = await time.load(v);
-        if (state === s && s.going === ticket) open(next, s);
+        if (state !== s || s.going !== ticket) return;
+        if (world.ground === undefined || world.ground !== next.ground) return void open(next, s);
+        await remark(s, next);
+        note(s, "");
       } catch (err) {
         if (state !== s || s.going !== ticket) return;
         note(s, "");
-        range.value = time.value;
+        range.value = world.time.value;
         range.oninput();
         showCard(s, time.label || "Time", ["That time could not be shown: " + err.message]);
       }
@@ -1960,6 +2391,11 @@ void main() {
     setTrees(s, true);
     bindScreen(s);
     bindMaps(s);
+    if (world.marks) {
+      s.uniforms.uMarks.value = await pictureOf(s, world.marks);
+      s.uniforms.uHasMarks.value = 1;
+      if (mine !== token) return;
+    }
     if (world.borders) {
       s.uniforms.uLines.value = await pictureOf(s, world.borders);
       s.uniforms.uHasLines.value = 1;
@@ -2035,6 +2471,8 @@ void main() {
     open: (world) => open(world),
     close,
     globe,
+    live,
+    palette: () => PALETTE.map((c) => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16))),
     isOpen: () => state !== null,
     setLabels(list) {
       if (!state) return;
