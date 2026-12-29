@@ -118,6 +118,14 @@ def test_app_changes_the_drift_with_the_faults():
     owner = np.frombuffer(base64.b64decode(one["owners"][0]), np.uint8).reshape(180, 360)
     assert owner[90, 178] != owner[90, 182] and owner[90, 170] == owner[90, 178]
     assert a.drift_climate({"faults": [page_fault("diverge")], "t": 50})["image"]
+    # the ground of that step for the 3D views: every land cell has a height and a climate, the sea has neither
+    m = a.drift_climate({"faults": [page_fault("diverge")], "t": 50, "look": "model"})
+    land, high, kind = (np.frombuffer(base64.b64decode(m[k]), t) for k, t in (("land", "u1"), ("terrain", "<u2"), ("classes", "u1")))
+    assert land.size == high.size == kind.size == m["w"] * m["h"] and m["w"] == 2 * m["h"] and 0 < land.mean() < 1
+    assert (high[land == 1] > 0).all() and not high[land == 0].any()
+    assert (kind[land == 1] < 255).all() and (kind[land == 0] == 255).all()
+    with pytest.raises(ValueError):
+        a.drift_climate({"faults": [page_fault("diverge")], "t": 52, "look": "model"})
 
 
 def test_mountains_are_there_from_the_start():

@@ -5,6 +5,11 @@
  *   open(world)       shows the model; resolves when it can be used
  *   setLabels(list)   change the labels of the open model
  *   close(), isOpen()
+ *   globe(THREE, renderer, look, world, going)   the same land wrapped round a ball, for the 3D globe (viewer3d.js). The map
+ *                     must cover the whole planet, 2:1, north up, 180°W at the left. `look` holds the globe's own uniforms
+ *                     (sun, air, layer, borders), so its controls work here too. going() turning false stops the work.
+ *                     A promise of null when stopped, else of {group, rise(), frame(camera, focus, altitude, seconds),
+ *                     setHeight(relief), radius(lat, lon), dispose()}
  *
  * world
  *   w, h, land, metres   the map: its size, 1 where there is land, and the height of the ground in metres
@@ -21,6 +26,11 @@
  *   trails               function returning (a promise of) [{x, y}]: shows the "Trails" button
  *   labels               [{x, y, label, people, picked, color}]
  *   where(place)         the words for a place without a name, such as its latitude and longitude
+ *   layers               [{id, label, image, key, sea}]   as in viewer3d.js, but pictures of this map. sea: drawn on the water too
+ *   borders              picture of this map, clear but for the lines, or null
+ *   onGlobe              function: shows the "Globe" button, which closes this view first
+ *   time                 {label, max, step, value, text(v), load(v)}: a slider for the time. load resolves to the world of
+ *                        that time, which then takes the place of this one
  *   onPick(place)        place = {x, y (0..1), height (metres), liquid (bool), label}. Returns, or resolves to, lines
  *   name                 what this view is called on the screen
  *   quality              "high" | "medium" | "low". Without it: starts high and steps down when frames come slowly
@@ -42,6 +52,7 @@
   const FIELD = 1024;             // columns of the smooth field
   const COARSE = 48;              // grid cells along one tile, seen from far away and
   const FINE = 144;               // from close by
+  const EXTRA = 96;               // columns added to each side of a map that joins itself
   const TILES = 16;               // tiles across the model
   const BLOCK = 3.4;              // how deep the block under the sea goes
   const LIGHT = [-0.6, 0.74, -0.24]; // from the west and a little north, as hills are shaded on maps
@@ -69,7 +80,7 @@
     ammonia: ["#86a468", "#9dba7c", "#c3d8a2", "#f3f9e2"],
     "sulfuric acid": ["#bb9836", "#d2b04b", "#e8cf7c", "#fbf2cc"],
     lava: ["#c4330f", "#e4541a", "#ff9a35", "#ffe79a"],
-    none: ["#a98a69", "#b59775", "#c4a783", "#c4a783"],
+    none: ["#80654a", "#937556", "#b08e6b", "#b08e6b"],
   };
   const QUALITY = {
     high: { ratio: 2, shadow: 2048, fine: true, trees: 1 },
@@ -104,6 +115,14 @@
     g = g * g * (3 - 2 * g);
     const a = hash(i, j), b = hash(i + 1, j), c = hash(i, j + 1), d = hash(i + 1, j + 1);
     return a + (b - a) * f + (c - a) * g + (a - b - c + d) * f * g;
+  }
+
+  function noise3(x, y, z) {
+    const k = Math.floor(z);
+    let h = z - k;
+    h = h * h * (3 - 2 * h);
+    const a = noise(x + k * 57.31, y + k * 113.7), b = noise(x + (k + 1) * 57.31, y + (k + 1) * 113.7);
+    return a + (b - a) * h;
   }
 
   // -- from the map to smooth fields -----------------------------------------------------------------------------
@@ -172,16 +191,26 @@
     return Float32Array.from(out, Math.sqrt);
   }
 
+  // Takes `extra` columns off each side.
+  function trim(a, w, h, extra) {
+    if (!extra) return a;
+    const out = new a.constructor((w - 2 * extra) * h);
+    for (let y = 0; y < h; y++) out.set(a.subarray(y * w + extra, (y + 1) * w - extra), y * (w - 2 * extra));
+    return out;
+  }
+
   // Everything the model needs to know about the ground, at one size whatever the size of the map.
   function readGround(world) {
     const { w, h, land, metres } = world;
-    const fw = FIELD, fh = Math.max(64, Math.round((FIELD * h) / w)), n = fw * fh;
+    // a map that joins itself is worked on with a bit of its other side at each end, so that nothing shows at the join
+    const extra = world.wrap ? EXTRA : 0;
+    const fw = FIELD + 2 * extra, fh = Math.max(64, Math.round((FIELD * h) / w)), n = fw * fh;
     const cover = new Float32Array(n), high = new Float32Array(n);
     let top = 0, dryCells = 0;
     for (let y = 0; y < fh; y++) {
       const y0 = Math.floor((y * h) / fh), y1 = Math.max(y0 + 1, Math.floor(((y + 1) * h) / fh));
       for (let x = 0; x < fw; x++) {
-        const x0 = Math.floor((x * w) / fw), x1 = Math.max(x0 + 1, Math.floor(((x + 1) * w) / fw));
+        const X = (x - extra + FIELD) % FIELD, x0 = Math.floor((X * w) / FIELD), x1 = Math.max(x0 + 1, Math.floor(((X + 1) * w) / FIELD));
         let on = 0, e = 0, all = 0;
         for (let j = y0; j < y1; j++) for (let i = x0; i < x1; i++) {
           const p = j * w + i;
@@ -214,16 +243,17 @@
     const near = spread(spread(rise, fw, fh, 4), fw, fh, 4), broad = spread(spread(rise, fw, fh, 10), fw, fh, 10);
     for (let i = 0; i < n; i++) rise[i] = 0.2 * rise[i] + 0.5 * near[i] + 0.62 * broad[i];
     soften(rise, fw, fh, 5);
-    return { fw, fh, dist, rise, layerOf, empty: !dryCells, deep: (SIZE * h) / w, aspect: h / w };
+    const cut = (a) => trim(a, fw, fh, extra);
+    return { fw: FIELD, fh, wrap: extra > 0, dist: cut(dist), rise: cut(rise), layerOf, empty: !dryCells, deep: (SIZE * h) / w, aspect: h / w };
   }
 
   // Which biome each place shows: the commonest one around it, so that borders are round and clean.
   function readBiomes(world, ground) {
-    const bw = FIELD / 2, bh = ground.fh >> 1, n = bw * bh, count = PALETTE.length;
+    const extra = world.wrap ? EXTRA / 2 : 0, bw = FIELD / 2 + 2 * extra, bh = ground.fh >> 1, n = bw * bh, count = PALETTE.length;
     const best = new Float32Array(n), out = new Uint8Array(n);
     const layers = Array.from({ length: count }, () => null);
     for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
-      const k = world.biome[Math.floor(((y + 0.5) * world.h) / bh) * world.w + Math.floor(((x + 0.5) * world.w) / bw)];
+      const k = world.biome[Math.floor(((y + 0.5) * world.h) / bh) * world.w + Math.floor(((((x - extra + FIELD / 2) % (FIELD / 2)) + 0.5) * world.w) / (FIELD / 2))];
       if (k < count) (layers[k] = layers[k] || new Float32Array(n))[y * bw + x] = 1;
     }
     for (let k = 0; k < count; k++) {
@@ -234,12 +264,12 @@
         if (v > best[i]) { best[i] = v; out[i] = k; }
       }
     }
-    return { bw, bh, index: out };
+    return { bw, bh, extra, index: out };
   }
 
   // Layer numbers where bare rock and snow begin.
   function readLines(world, ground, biomes) {
-    const { bw, bh, index } = biomes, snow = new Float32Array(bw * bh), rock = new Float32Array(bw * bh);
+    const { bw, bh, extra, index } = biomes, snow = new Float32Array(bw * bh), rock = new Float32Array(bw * bh);
     for (let y = 0; y < bh; y++) {
       const la = world.lat ? Math.abs(world.lat[clamp(Math.floor(((y + 0.5) * world.lat.length) / bh), 0, world.lat.length - 1)]) : 40;
       const line = Math.max(600, 3500 - 2700 * Math.pow(Math.min(la, 75) / 60, 1.4));
@@ -249,24 +279,43 @@
         rock[y * bw + x] = k === 12 ? 0 : 2.4 + ground.layerOf(Math.max(420, line * 0.4 * dry));
       }
     }
-    return { snow: spread(snow, bw, bh, 3), rock: spread(rock, bw, bh, 3) };
+    const cut = (a) => trim(a, bw, bh, extra);
+    return { bw: bw - 2 * extra, bh, index: cut(index), snow: cut(spread(snow, bw, bh, 3)), rock: cut(spread(rock, bw, bh, 3)) };
   }
 
   // The field of layer numbers at a place (0..1 across and down). Below 0 is sea. `fine` adds detail seen up close.
   const at = { q: 0, d: 0 };
+  let nx = 0, ny = 0, nz = 0, ball = false;
+  // Noise at the place set last. On a ball it is read in space, so it neither joins badly nor bunches up at the poles.
+  const grain = (f, p, q) => (ball ? noise3(nx * f + p, ny * f + q, nz * f + p - q) : noise(nx * f + p, ny * f + q));
+  const cosOf = (g, z) => (g.ball ? Math.max(0.06, Math.cos((z / g.deep) * Math.PI)) : 1); // how much narrower a degree is there
+
   function layerAt(g, u, v, fine) {
-    const a = u * 64, b = v * 64 * g.aspect;
-    let wx = (noise(a, b) - 0.5) * 9 + (noise(a * 3.1 + 7, b * 3.1) - 0.5) * 4;
-    let wy = (noise(a + 40, b + 9) - 0.5) * 9 + (noise(a * 3.1, b * 3.1 + 70) - 0.5) * 4;
-    if (fine) {
-      wx += (noise(a * 11, b * 11 + 5) - 0.5) * 1.1;
-      wy += (noise(a * 11 + 31, b * 11) - 0.5) * 1.1;
+    ball = g.ball;
+    let thin = 1;
+    if (ball) {
+      const lon = (u - 0.5) * 2 * Math.PI, lat = (0.5 - v) * Math.PI, c = Math.cos(lat) * 10.19;
+      nx = Math.cos(lon) * c;
+      ny = Math.sin(lat) * 10.19;
+      nz = -Math.sin(lon) * c;
+      thin = Math.max(0.08, Math.cos(lat));
+    } else {
+      nx = u * 64;
+      ny = v * 64 * g.aspect;
     }
+    let wx = (grain(1, 0, 0) - 0.5) * 9 + (grain(3.1, 7, 0) - 0.5) * 4;
+    let wy = (grain(1, 40, 9) - 0.5) * 9 + (grain(3.1, 0, 70) - 0.5) * 4;
+    if (fine) {
+      wx += (grain(11, 0, 5) - 0.5) * 1.1;
+      wy += (grain(11, 31, 0) - 0.5) * 1.1;
+    }
+    wx /= thin;
     // a cubic spline through 4 x 4 cells: smooth in height and in slope
     const X = u * g.fw - 0.5 + wx, Y = v * g.fh - 0.5 + wy, i = Math.floor(X), j = Math.floor(Y), f = X - i, e = Y - j;
     const f2 = f * f, f3 = f2 * f, e2 = e * e, e3 = e2 * e;
     const w0 = (1 - 3 * f + 3 * f2 - f3) / 6, w1 = (4 - 6 * f2 + 3 * f3) / 6, w2 = (1 + 3 * f + 3 * f2 - 3 * f3) / 6, w3 = f3 / 6;
-    const x0 = clamp(i - 1, 0, g.fw - 1), x1 = clamp(i, 0, g.fw - 1), x2 = clamp(i + 1, 0, g.fw - 1), x3 = clamp(i + 2, 0, g.fw - 1);
+    const col = g.wrap ? (k) => ((k % g.fw) + g.fw) % g.fw : (k) => clamp(k, 0, g.fw - 1);
+    const x0 = col(i - 1), x1 = col(i), x2 = col(i + 1), x3 = col(i + 2);
     let d = 0, r = 0;
     for (let k = 0; k < 4; k++) {
       const o = clamp(j - 1 + k, 0, g.fh - 1) * g.fw;
@@ -276,11 +325,11 @@
     }
     at.d = d;
     if (d <= 0) return (at.q = Math.max(d * 0.5, -3));
-    const s = noise(a * 0.5 + 11, b * 0.5 + 3), beach = 1.2 + 7 * s * s * s;
+    const s = grain(0.5, 11, 3), beach = 1.2 + 7 * s * s * s;
     // gentle swells, so that a plain has a few steps too
-    let hill = 2.6 * noise(a * 0.55 + 90, b * 0.55) + 0.5 * noise(a * 2.6, b * 2.6 + 50) - 0.8;
-    if (fine) hill += (noise(a * 9 + 13, b * 9) - 0.5) * 0.1;
-    const mountain = r * (0.8 + 0.4 * noise(a * 0.8 + 3, b * 0.8 + 21)) * smooth(beach * 0.5, beach + 4, d);
+    let hill = 2.6 * grain(0.55, 90, 0) + 0.5 * grain(2.6, 0, 50) - 0.8;
+    if (fine) hill += (grain(9, 13, 0) - 0.5) * 0.1;
+    const mountain = r * (0.8 + 0.4 * grain(0.8, 3, 21)) * smooth(beach * 0.5, beach + 4, d);
     // flat ground stays clear of a whole number, where the edge of a step would be
     return (at.q = Math.min(1, d / beach) + Math.max(0.06 * smooth(beach, beach + 3, d), smooth(beach * 0.8, beach + 9, d) * hill + mountain));
   }
@@ -332,11 +381,13 @@
     }
   }
 
+  let cutting = null;             // the ground being cut
   function wall(a, b, layer) {
     const low = layer ? heightOf(layer - 1) : -BEACH * 2, high = heightOf(layer);
     const out = (p) => {
       const s = Math.hypot(p[3], p[4]) || 1e-6;
-      return [-p[3] / s, -p[4] / s, Math.min(0.075, 0.3 / s)];   // the foot stands out a little: a soft slant
+      const foot = Math.min(0.075, 0.3 / s), c = cosOf(cutting, p[1]);        // it stands out a little: a soft slant
+      return [-p[3] / s, -p[4] / s, foot / c, foot];
     };
     let p = a, q = b, np = out(p), nq = out(q);
     // walk so that the outside is on the right hand
@@ -344,8 +395,8 @@
     room(6);
     const up = 0.42;
     const topP = () => put(p[0], high, p[1], np[0], up, np[1], 1, 1, layer), topQ = () => put(q[0], high, q[1], nq[0], up, nq[1], 1, 1, layer);
-    const footP = () => put(p[0] + np[0] * np[2], low, p[1] + np[1] * np[2], np[0], up, np[1], 1, 0, layer);
-    const footQ = () => put(q[0] + nq[0] * nq[2], low, q[1] + nq[1] * nq[2], nq[0], up, nq[1], 1, 0, layer);
+    const footP = () => put(p[0] + np[0] * np[2], low, p[1] + np[1] * np[3], np[0], up, np[1], 1, 0, layer);
+    const footQ = () => put(q[0] + nq[0] * nq[2], low, q[1] + nq[1] * nq[3], nq[0], up, nq[1], 1, 0, layer);
     topP(); topQ(); footP();
     footP(); topQ(); footQ();
   }
@@ -429,10 +480,11 @@
       grid[o] = (U(x) - 0.5) * SIZE;
       grid[o + 1] = (V(y) - 0.5) * g.deep;
       grid[o + 2] = pad[p];
-      grid[o + 3] = (pad[p + 1] - pad[p - 1]) / (2 * dx);
+      grid[o + 3] = (pad[p + 1] - pad[p - 1]) / (2 * dx * cosOf(g, grid[o + 1]));
       grid[o + 4] = (pad[p + row] - pad[p - row]) / (2 * dz);
     }
     yield;
+    cutting = g;
     buffer.n = 0;
     for (let y = 0; y < cells; y++) {
       for (let x = 0; x < cells; x++) {
@@ -450,25 +502,163 @@
     }
     for (let k = 0; k < cells; k++) {
       const south = cells * c1;
-      side(grid, k * 5, (k + 1) * 5, 0, -1, tile.j === 0);
-      side(grid, (south + k) * 5, (south + k + 1) * 5, 0, 1, tile.j === s.tz - 1);
-      side(grid, k * c1 * 5, (k + 1) * c1 * 5, -1, 0, tile.i === 0);
-      side(grid, (k * c1 + cells) * 5, ((k + 1) * c1 + cells) * 5, 1, 0, tile.i === s.tx - 1);
+      side(grid, k * 5, (k + 1) * 5, 0, -1, !g.ball && tile.j === 0);
+      side(grid, (south + k) * 5, (south + k + 1) * 5, 0, 1, !g.ball && tile.j === s.tz - 1);
+      side(grid, k * c1 * 5, (k + 1) * c1 * 5, -1, 0, !g.ball && tile.i === 0);
+      side(grid, (k * c1 + cells) * 5, ((k + 1) * c1 + cells) * 5, 1, 0, !g.ball && tile.i === s.tx - 1);
     }
     const n = buffer.n, T = s.THREE, geo = new T.BufferGeometry();
-    geo.setAttribute("position", new T.BufferAttribute(buffer.pos.slice(0, n * 3), 3));
-    geo.setAttribute("normal", new T.BufferAttribute(buffer.nor.slice(0, n * 4), 4, true));
+    if (g.ball) bend(g, geo, T, n);
+    else geo.setAttribute("position", new T.BufferAttribute(buffer.pos.slice(0, n * 3), 3));
+    if (!g.ball) geo.setAttribute("normal", new T.BufferAttribute(buffer.nor.slice(0, n * 4), 4, true));
     geo.setAttribute("aInfo", new T.BufferAttribute(buffer.info.slice(0, n * 2), 2));
-    geo.computeBoundingSphere();
+    if (!g.ball) geo.computeBoundingSphere();
     return geo;
+  }
+
+  // The same pieces wrapped round a ball: the direction from its centre, and the place on the flat map beside it.
+  function bend(g, geo, T, n) {
+    const dir = new Float32Array(n * 3), nor = new Int8Array(n * 4);
+    for (let i = 0; i < n; i++) {
+      const lon = (buffer.pos[i * 3] / SIZE) * 2 * Math.PI, lat = (-buffer.pos[i * 3 + 2] / g.deep) * Math.PI;
+      const cl = Math.cos(lat), sl = Math.sin(lat), co = Math.cos(lon), so = Math.sin(lon);
+      dir[i * 3] = cl * co;
+      dir[i * 3 + 1] = sl;
+      dir[i * 3 + 2] = -cl * so;
+      // to the east, up, to the south; a little shorter, since a wall's is longer than one and has to fit in a byte
+      const e = buffer.nor[i * 4] * 0.9, u = buffer.nor[i * 4 + 1] * 0.9, o = buffer.nor[i * 4 + 2] * 0.9;
+      nor[i * 4] = -so * e + cl * co * u + sl * co * o;
+      nor[i * 4 + 1] = sl * u - cl * o;
+      nor[i * 4 + 2] = -co * e - cl * so * u - sl * so * o;
+      nor[i * 4 + 3] = buffer.nor[i * 4 + 3];
+    }
+    geo.setAttribute("position", new T.BufferAttribute(dir, 3));
+    geo.setAttribute("aSide", new T.BufferAttribute(nor, 4, true));
+    geo.setAttribute("aAt", new T.BufferAttribute(buffer.pos.slice(0, n * 3), 3));
   }
 
   // -- the look --------------------------------------------------------------------------------------------------
 
-  const GLSL_NOISE = `
+  // The colours are worked out by the same code for the table and for the ball. grain(k, o) is noise at a place, k times
+  // finer: read on the flat map, or in space on the ball, where a flat map would join badly and bunch up at the poles.
+  const GLSL = `
+uniform vec2 uModel; uniform sampler2D uOverlay, uLines; uniform float uHasOverlay, uHasLines, uOnSea;
+varying vec3 vAt;
+#ifdef BALL
+varying vec3 vBall;
+float h31(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float vn(vec3 x) { vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(h31(i), h31(i + vec3(1,0,0)), f.x), mix(h31(i + vec3(0,1,0)), h31(i + vec3(1,1,0)), f.x), f.y),
+    mix(mix(h31(i + vec3(0,0,1)), h31(i + vec3(1,0,1)), f.x), mix(h31(i + vec3(0,1,1)), h31(i + vec3(1,1,1)), f.x), f.y), f.z); }
+#define SPOT vBall
+#else
 float h21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
 float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
-  return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }`;
+  return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
+#define SPOT vAt.xz
+#endif
+#define grain(k, o) vn(SPOT * (k) + (o))
+// a layer's picture has north at the top
+vec4 pictureAt(sampler2D map, vec2 uv, vec2 dx, vec2 dy) { return textureGrad(map, vec2(uv.x, 1.0 - uv.y), dx, dy); }`;
+
+  const GLSL_LAND = `
+uniform sampler2D uBiome, uBare, uInk; uniform vec3 uTop[13]; uniform vec3 uSand, uRock, uRock2, uMesa, uMesa2, uSnow, uSoil, uRiver;
+uniform vec2 uCells; uniform float uTrails;
+varying vec2 vInfo; varying float vWall;
+${GLSL}
+ivec2 cell(vec2 p) {
+#ifdef BALL
+  p.x = mod(p.x, uCells.x);
+#endif
+  return clamp(ivec2(p), ivec2(0), ivec2(uCells) - 1);
+}
+// the biome with the most weight among the four nearest cells: a clean curved border at any zoom
+float biomeAt(vec2 uv) {
+  vec2 p = uv * uCells - 0.5, i = floor(p), f = p - i;
+  vec4 k = vec4(texelFetch(uBiome, cell(i), 0).r, texelFetch(uBiome, cell(i + vec2(1, 0)), 0).r,
+    texelFetch(uBiome, cell(i + vec2(0, 1)), 0).r, texelFetch(uBiome, cell(i + vec2(1, 1)), 0).r) * 255.0;
+  vec4 w = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+  float best = 0.0, out1 = k.x;
+  for (int n = 0; n < 4; n++) { float t = dot(w, vec4(equal(k, vec4(k[n])))); if (t > best) { best = t; out1 = k[n]; } }
+  return out1;
+}
+vec3 landColour() {
+  vec2 uv = vAt.xz / uModel + 0.5;
+  float px = length(fwidth(SPOT)) * 0.7;
+  float layer = vWall > 0.5 ? floor(vInfo.y + 0.5) : (vAt.y < 0.9 ? 0.0 : floor(vAt.y + 0.5));
+  vec2 wob = (vec2(grain(1.7, 0.0), grain(1.7, 19.0)) - 0.5) * 0.016;
+#ifdef BALL
+  wob.x /= max(0.12, cos((uv.y - 0.5) * 3.14159));
+#endif
+  int kind = int(biomeAt(uv + wob) + 0.5);
+  vec2 line = texture2D(uBare, uv).rg * 32.0 + (grain(0.45, 0.0) - 0.5) * 1.2;
+  float hilly = 1.0 + 0.018 * min(layer, 8.0);
+  vec3 ground = uTop[kind] * hilly;
+  vec3 stone = kind == 3 || kind == 4 || kind == 2 ? mix(uMesa, uMesa2, mod(layer, 2.0)) : mix(uRock, uRock2, mod(layer, 2.0));
+  bool snowy = layer >= line.r, rocky = layer >= line.g;
+  vec3 top = layer < 0.5 ? (kind == 12 ? uTop[12] : uSand) : snowy ? uSnow : rocky ? stone * hilly : ground;
+  top *= 0.965 + 0.07 * grain(2.3, 0.0);
+  vec4 over = uHasOverlay > 0.5 ? pictureAt(uOverlay, uv, dFdx(uv), dFdy(uv)) : vec4(0.0);
+  vec3 col = mix(top, over.rgb, over.a);
+  if (vWall > 0.5) {
+    vec3 earth = snowy ? mix(uSnow, uRock, 0.24) : mix(top * 0.66, uSoil, rocky ? 0.25 : 0.42);
+    earth = mix(earth, over.rgb * 0.7, over.a);
+    if (vInfo.x < -0.5) earth = mix(col, earth, 0.22);    // between tiles
+    else if (vInfo.x > 1.5) {                                  // the cut side of the model: bands of earth
+      float band = vAt.y * 0.9 + 0.7 * grain(0.5, 0.0);
+      earth = mix(uSoil, uRock, 0.35 + 0.35 * sin(floor(band) * 2.4)) * (vAt.y > layer - 0.7 ? 0.9 : 0.78);
+    } else earth *= 0.72 + 0.34 * vInfo.x;
+    col = earth;
+  } else {
+    float slope = max(vInfo.y, 0.001), part = vInfo.x - floor(vInfo.x + 0.0001);
+    float toFoot = (1.0 - part) / slope, toLip = part / slope;
+    // light gathers less where a wall rises, and the lip catches a little more of it
+    col *= mix(0.66, 1.0, smoothstep(0.0, 0.34, toFoot)) * mix(0.8, 1.0, smoothstep(0.0, max(0.05, px * 1.4), toFoot));
+    col *= 1.0 + 0.1 * (1.0 - smoothstep(0.03, max(0.075, px * 1.5), toLip));
+  }
+  vec3 marks = texture2D(uInk, uv).rgb;
+  float aa = clamp(px * 0.35, 0.04, 0.25);
+  float wet = layer > line.g ? 0.0 : max(marks.r, marks.b) * (1.0 - 0.6 * over.a);   // rivers begin below the bare rock
+  col = mix(col, col * 0.62, smoothstep(0.24 - aa, 0.24 + aa, wet) * 0.7);
+  col = mix(col, uRiver * (vWall > 0.5 ? 1.12 : 1.0), smoothstep(0.46 - aa, 0.46 + aa, wet));
+  if (uTrails > 0.0 && vWall < 0.5) {
+    col = mix(col, vec3(1.0, 0.93, 0.78), smoothstep(0.2 - aa, 0.2 + aa, marks.g) * uTrails * 0.85);
+    col = mix(col, vec3(0.47, 0.13, 0.06), smoothstep(0.52 - aa, 0.52 + aa, marks.g) * uTrails);
+  }
+  if (uHasLines > 0.5) { vec4 rim = pictureAt(uLines, uv, dFdx(uv), dFdy(uv)); col = mix(col, rim.rgb, rim.a); }
+  return col;
+}`;
+
+  const GLSL_SEA = `
+uniform sampler2D uShore, uInk; uniform vec3 uDeep, uOpen, uShallow, uFoam; uniform float uTime, uFlow, uTrails;
+${GLSL}
+vec3 seaColour(vec2 uv, vec2 dx, vec2 dy) {
+  float off = -texture2D(uShore, uv).r * 0.0977;          // distance to the shore in model units
+  float slow = uTime * 0.05;
+  float big = grain(0.11, slow * 0.4) * 0.6 + grain(0.27, -slow * 0.5) * 0.4;
+  float far = off + (big - 0.5) * 3.2;
+  vec3 col = mix(uOpen, uDeep, smoothstep(2.5, 9.0, far));
+  col = mix(uShallow, col, smoothstep(0.1, 2.3, off + (grain(0.9, 0.0) - 0.5) * 0.9));
+  // brush strokes of lighter water, drifting slowly
+#ifdef BALL
+  float stroke = vn(vec3(vBall.x * 0.22 + slow * 1.4, vBall.y * 0.75 + 3.0 * grain(0.16, 0.0), vBall.z * 0.22));
+#else
+  float stroke = vn(vec2(vAt.x * 0.22 + slow * 1.4, vAt.z * 0.75 + 3.0 * grain(0.16, 0.0)));
+#endif
+  col = mix(col, mix(uOpen, uShallow, 0.5), smoothstep(0.55, 0.95, stroke) * 0.4);
+  float wob = grain(2.4, slow) * 0.24;
+  float px = length(fwidth(SPOT)) * 0.7;
+  float edge = 1.0 - smoothstep(0.1, 0.1 + max(0.05, px), off - wob * 0.5);
+  float t = fract(uTime * 0.09 + grain(0.14, 0.0) * 1.6);
+  float ring = off - 0.2 - t * 0.95 - wob;
+  float wave = (1.0 - smoothstep(0.02, 0.05 + px, abs(ring))) * (1.0 - t) * smoothstep(0.0, 0.18, t) * smoothstep(0.3, 0.55, grain(1.1, 5.0));
+  vec4 over = uHasOverlay * uOnSea > 0.5 ? pictureAt(uOverlay, uv, dx, dy) : vec4(0.0);
+  col = mix(col, over.rgb, over.a);
+  col = mix(col, uFoam, clamp(edge * 0.8 + wave * 0.75, 0.0, 1.0) * uFlow * (1.0 - 0.7 * over.a));
+  if (uTrails > 0.0) { float m = textureGrad(uInk, uv, dx, dy).g; col = mix(col, uFoam, smoothstep(0.4, 0.6, m) * uTrails * 0.8); }
+  if (uHasLines > 0.5) { vec4 rim = pictureAt(uLines, uv, dx, dy); col = mix(col, rim.rgb, rim.a); }
+  return col;
+}`;
 
   // Lambert light and shadows are Three.js's own; only the colour under them is ours.
   function paint(material, uniforms, vertexHead, vertexBody, fragmentHead, fragmentBody) {
@@ -477,105 +667,40 @@ float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
       shader.vertexShader = vertexHead + shader.vertexShader.replace("#include <begin_vertex>", "#include <begin_vertex>\n" + vertexBody);
       shader.fragmentShader = fragmentHead + "\n" + shader.fragmentShader.replace("#include <color_fragment>", fragmentBody);
     };
-    material.customProgramCacheKey = () => "geodiorama" + fragmentBody.length;
+    material.customProgramCacheKey = () => "geodiorama" + fragmentHead.length;
     return material;
   }
 
   function landMaterial(s) {
     return paint(
-      new s.THREE.MeshLambertMaterial({ shadowSide: s.THREE.DoubleSide }),
-      s.uniforms,
+      new s.THREE.MeshLambertMaterial({ shadowSide: s.THREE.DoubleSide }), s.uniforms,
       "attribute vec2 aInfo; varying vec2 vInfo; varying vec3 vAt; varying float vWall;\n",
       "vInfo = aInfo; vAt = position; vWall = max(step(0.1, length(normal.xz)), step(aInfo.x, -0.5));",
-      `uniform sampler2D uBiome, uLines, uInk; uniform vec3 uTop[13]; uniform vec3 uSand, uRock, uRock2, uMesa, uMesa2, uSnow, uSoil, uRiver;
-uniform vec2 uModel, uCells; uniform float uTrails;
-varying vec2 vInfo; varying vec3 vAt; varying float vWall;
-${GLSL_NOISE}
-// the biome with the most weight among the four nearest cells: a clean curved border at any zoom
-float biomeAt(vec2 uv) {
-  vec2 p = uv * uCells - 0.5, i = floor(p), f = p - i; ivec2 hi = ivec2(uCells) - 1;
-  vec4 k = vec4(texelFetch(uBiome, clamp(ivec2(i), ivec2(0), hi), 0).r, texelFetch(uBiome, clamp(ivec2(i) + ivec2(1, 0), ivec2(0), hi), 0).r,
-    texelFetch(uBiome, clamp(ivec2(i) + ivec2(0, 1), ivec2(0), hi), 0).r, texelFetch(uBiome, clamp(ivec2(i) + ivec2(1, 1), ivec2(0), hi), 0).r) * 255.0;
-  vec4 w = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
-  float best = 0.0, out1 = k.x;
-  for (int n = 0; n < 4; n++) { float t = dot(w, vec4(equal(k, vec4(k[n])))); if (t > best) { best = t; out1 = k[n]; } }
-  return out1;
-}`,
-      `
-vec2 uv = vAt.xz / uModel + 0.5;
-float px = length(fwidth(vAt.xz)) * 0.7;
-float layer = vWall > 0.5 ? floor(vInfo.y + 0.5) : (vAt.y < 0.9 ? 0.0 : floor(vAt.y + 0.5));
-vec2 wob = vec2(vn(vAt.xz * 1.7), vn(vAt.xz * 1.7 + 19.0)) - 0.5;
-int kind = int(biomeAt(uv + wob * 0.016) + 0.5);
-vec2 line = texture2D(uLines, uv).rg * 32.0 + (vn(vAt.xz * 0.45) - 0.5) * 1.2;
-float hilly = 1.0 + 0.018 * min(layer, 8.0);
-vec3 ground = uTop[kind] * hilly;
-vec3 stone = kind == 3 || kind == 4 || kind == 2 ? mix(uMesa, uMesa2, mod(layer, 2.0)) : mix(uRock, uRock2, mod(layer, 2.0));
-bool snowy = layer >= line.r, rocky = layer >= line.g;
-vec3 top = layer < 0.5 ? (kind == 12 ? uTop[12] : uSand) : snowy ? uSnow : rocky ? stone * hilly : ground;
-top *= 0.965 + 0.07 * vn(vAt.xz * 2.3) ;
-vec3 col = top;
-float ink = 0.0;
-if (vWall > 0.5) {
-  vec3 earth = snowy ? mix(uSnow, uRock, 0.24) : mix(top * 0.66, uSoil, rocky ? 0.25 : 0.42);
-  if (vInfo.x < -0.5) earth = mix(top, earth, 0.22);    // between tiles
-  else if (vInfo.x > 1.5) {                                  // the cut side of the model: bands of earth
-    float band = vAt.y * 0.9 + 0.7 * vn(vAt.xz * 0.5);
-    earth = mix(uSoil, uRock, 0.35 + 0.35 * sin(floor(band) * 2.4)) * (vAt.y > layer - 0.7 ? 0.9 : 0.78);
-  } else earth *= 0.72 + 0.34 * vInfo.x;
-  col = earth;
-} else {
-  float slope = max(vInfo.y, 0.001), part = vInfo.x - floor(vInfo.x + 0.0001);
-  float toFoot = (1.0 - part) / slope, toLip = part / slope;
-  // light gathers less where a wall rises, and the lip catches a little more of it
-  col *= mix(0.66, 1.0, smoothstep(0.0, 0.34, toFoot)) * mix(0.8, 1.0, smoothstep(0.0, max(0.05, px * 1.4), toFoot));
-  col *= 1.0 + 0.1 * (1.0 - smoothstep(0.03, max(0.075, px * 1.5), toLip));
-}
-vec3 marks = texture2D(uInk, uv).rgb;
-float aa = clamp(px * 0.35, 0.04, 0.25);
-float wet = layer > line.g ? 0.0 : max(marks.r, marks.b);   // rivers begin below the bare rock
-col = mix(col, col * 0.62, smoothstep(0.24 - aa, 0.24 + aa, wet) * 0.7);
-col = mix(col, uRiver * (vWall > 0.5 ? 1.12 : 1.0), smoothstep(0.46 - aa, 0.46 + aa, wet));
-if (uTrails > 0.0 && vWall < 0.5) {
-  col = mix(col, vec3(1.0, 0.93, 0.78), smoothstep(0.2 - aa, 0.2 + aa, marks.g) * uTrails * 0.85);
-  col = mix(col, vec3(0.47, 0.13, 0.06), smoothstep(0.52 - aa, 0.52 + aa, marks.g) * uTrails);
-}
-diffuseColor.rgb = col;`
+      GLSL_LAND, "diffuseColor.rgb = landColour();"
     );
   }
 
   function seaMaterial(s) {
     return paint(
-      new s.THREE.MeshLambertMaterial(),
-      s.uniforms,
-      "varying vec3 vAt;\n",
-      "vAt = position;",
-      `uniform sampler2D uShore, uInk; uniform vec3 uDeep, uOpen, uShallow, uFoam; uniform vec2 uModel; uniform float uTime, uFlow, uTrails; varying vec3 vAt;
-${GLSL_NOISE}`,
-      `
-vec2 uv = vAt.xz / uModel + 0.5;
-float off = -texture2D(uShore, uv).r * 0.0977;          // distance to the shore in model units
-float slow = uTime * 0.05;
-float big = vn(vAt.xz * 0.11 + slow * 0.4) * 0.6 + vn(vAt.xz * 0.27 - slow * 0.5) * 0.4;
-float far = off + (big - 0.5) * 3.2;
-vec3 col = mix(uOpen, uDeep, smoothstep(2.5, 9.0, far));
-col = mix(uShallow, col, smoothstep(0.1, 2.3, off + (vn(vAt.xz * 0.9) - 0.5) * 0.9));
-// brush strokes of lighter water, drifting slowly
-float stroke = vn(vec2(vAt.x * 0.22 + slow * 1.4, vAt.z * 0.75 + 3.0 * vn(vAt.xz * 0.16)));
-col = mix(col, mix(uOpen, uShallow, 0.5), smoothstep(0.55, 0.95, stroke) * 0.4);
-float wob = vn(vAt.xz * 2.4 + slow) * 0.24;
-float px = length(fwidth(vAt.xz)) * 0.7;
-float edge = 1.0 - smoothstep(0.1, 0.1 + max(0.05, px), off - wob * 0.5);
-float t = fract(uTime * 0.09 + vn(vAt.xz * 0.14) * 1.6);
-float ring = off - 0.2 - t * 0.95 - wob;
-float wave = (1.0 - smoothstep(0.02, 0.05 + px, abs(ring))) * (1.0 - t) * smoothstep(0.0, 0.18, t) * smoothstep(0.3, 0.55, vn(vAt.xz * 1.1 + 5.0));
-col = mix(col, uFoam, clamp(edge * 0.8 + wave * 0.75, 0.0, 1.0) * uFlow);
-if (uTrails > 0.0) { float m = texture2D(uInk, uv).g; col = mix(col, uFoam, smoothstep(0.4, 0.6, m) * uTrails * 0.8); }
-diffuseColor.rgb = col;`
+      new s.THREE.MeshLambertMaterial(), s.uniforms, "varying vec3 vAt;\n", "vAt = position;",
+      GLSL_SEA, "vec2 spot = vAt.xz / uModel + 0.5; diffuseColor.rgb = seaColour(spot, dFdx(spot), dFdy(spot));"
     );
   }
 
-  function buildScene(s) {
+  // On a ball the cells get narrower towards the poles, so what lies east or west of a shore is nearer than on the map.
+  function narrow(shore, g) {
+    const { fw, fh } = g, was = shore.slice();
+    for (let y = 0, i = 0; y < fh; y++) {
+      const c = Math.max(0.06, Math.sin(((y + 0.5) / fh) * Math.PI)), up = y ? -fw : 0, down = y < fh - 1 ? fw : 0;
+      for (let x = 0; x < fw; x++, i++) {
+        const dx = was[x < fw - 1 ? i + 1 : i + 1 - fw] - was[x ? i - 1 : i - 1 + fw], dy = was[i + down] - was[i + up];
+        shore[i] = was[i] * Math.min(1, Math.hypot(dx, dy) / Math.max(1e-4, Math.hypot(dx / c, dy)));
+      }
+    }
+  }
+
+  // The colours and the small pictures that the shaders read, for the table and for the ball.
+  function mixPaints(s) {
     const T = s.THREE, world = s.world, g = s.ground;
     const sea = SEAS[world.liquid] || SEAS.water;
     const hex = (c) => new T.Color(c), rgb = (c) => new T.Color().setRGB(c[0] / 255, c[1] / 255, c[2] / 255, T.SRGBColorSpace);
@@ -595,15 +720,16 @@ diffuseColor.rgb = col;`
     const tex = (data, w, h, format, type, filter) => {
       const t = new T.DataTexture(data, w, h, format, type);
       t.minFilter = t.magFilter = filter;
+      if (g.wrap) t.wrapS = T.RepeatWrapping;
       t.needsUpdate = true;
       s.junk.push(t);
       return t;
     };
     const half = (a) => Uint16Array.from(a, (v) => T.DataUtils.toHalfFloat(v));
-    const { bw, bh, index } = s.biomes, lines = new Uint8Array(bw * bh * 4);
+    const { bw, bh, index } = s.cover, lines = new Uint8Array(bw * bh * 4);
     for (let i = 0; i < bw * bh; i++) {
-      lines[i * 4] = clamp(s.lines.snow[i] * 8, 0, 255);
-      lines[i * 4 + 1] = clamp(s.lines.rock[i] * 8, 0, 255);
+      lines[i * 4] = clamp(s.cover.snow[i] * 8, 0, 255);
+      lines[i * 4 + 1] = clamp(s.cover.rock[i] * 8, 0, 255);
     }
     // the shore as the land is really cut, crinkles and all
     const shore = new Float32Array(g.fw * g.fh);
@@ -611,9 +737,10 @@ diffuseColor.rgb = col;`
       layerAt(g, (x + 0.5) / g.fw, (y + 0.5) / g.fh, false);
       shore[i] = at.d;
     }
+    if (g.ball) narrow(shore, g);
     s.uniforms = {
       uBiome: { value: tex(index, bw, bh, T.RedFormat, T.UnsignedByteType, T.NearestFilter) },
-      uLines: { value: tex(lines, bw, bh, T.RGBAFormat, T.UnsignedByteType, T.LinearFilter) },
+      uBare: { value: tex(lines, bw, bh, T.RGBAFormat, T.UnsignedByteType, T.LinearFilter) },
       uShore: { value: tex(half(shore), g.fw, g.fh, T.RedFormat, T.HalfFloatType, T.LinearFilter) },
       uInk: { value: null },
       uTop: { value: tops },
@@ -623,9 +750,14 @@ diffuseColor.rgb = col;`
       uDeep: { value: hex(sea[0]) }, uOpen: { value: hex(sea[1]) }, uShallow: { value: hex(sea[2]) }, uFoam: { value: hex(sea[3]) },
       uModel: { value: new T.Vector2(SIZE, g.deep) }, uCells: { value: new T.Vector2(bw, bh) },
       uTime: { value: 3 }, uFlow: { value: world.liquid === "none" ? 0 : 1 }, uTrails: { value: 0 },
+      uOverlay: { value: null }, uHasOverlay: { value: 0 }, uOnSea: { value: 0 }, uLines: { value: null }, uHasLines: { value: 0 },
     };
     drawInk(s, null);
+  }
 
+  function buildScene(s) {
+    const T = s.THREE, g = s.ground, hex = (c) => new T.Color(c), sea = SEAS[s.world.liquid] || SEAS.water;
+    mixPaints(s);
     const sun = new T.DirectionalLight(0xffeed2, 2.45);
     sun.shadow.bias = -0.0006;
     sun.shadow.normalBias = 0.05;
@@ -700,13 +832,18 @@ diffuseColor.rgb = col;`
     const biggest = (world.rivers || []).filter((r) => r.x.length > 2).sort((a, b) => b.v[b.v.length - 1] - a.v[a.v.length - 1]).slice(0, 150);
     const least = biggest.length ? Math.log(Math.max(1e-6, biggest[biggest.length - 1].v.at(-1))) : 0;
     const most = biggest.length ? Math.log(Math.max(1e-6, biggest[0].v.at(-1))) : 1;
+    // near the poles of a ball a line to the north has to be drawn wider to come out as wide as one to the east
+    const wider = (r, i) => {
+      const dx = Math.abs(r.x[i] - r.x[i - 1]) * w, dy = Math.abs(r.y[i] - r.y[i - 1]) * h;
+      return s.ground.ball ? clamp(Math.hypot(dx, dy / cosOf(s.ground, (r.y[i] - 0.5) * s.ground.deep)) / Math.max(1e-6, Math.hypot(dx, dy)), 1, 6) : 1;
+    };
     g.strokeStyle = "#f00";
     for (const off of turns) for (const r of biggest) {
       const X = (i) => r.x[i] * w + off, Y = (i) => r.y[i] * h;
       for (let i = 1; i < r.x.length; i++) {
         const big = (Math.log(Math.max(1e-6, r.v[i])) - least) / Math.max(0.5, most - least);
         if (big < -0.05) continue;
-        g.lineWidth = unit * mix(0.15, 0.42, clamp(big, 0, 1));
+        g.lineWidth = unit * mix(0.15, s.ground.ball ? 0.3 : 0.42, clamp(big, 0, 1)) * wider(r, i);
         g.beginPath();
         g.moveTo((X(Math.max(0, i - 2)) + X(i - 1)) / 2, (Y(Math.max(0, i - 2)) + Y(i - 1)) / 2);
         g.quadraticCurveTo(X(i - 1), Y(i - 1), (X(i - 1) + X(i)) / 2, (Y(i - 1) + Y(i)) / 2);
@@ -724,6 +861,7 @@ diffuseColor.rgb = col;`
     }
     const t = new T.CanvasTexture(c);
     t.flipY = false;
+    if (s.ground.wrap) t.wrapS = T.RepeatWrapping;
     t.colorSpace = T.NoColorSpace;
     t.anisotropy = Math.min(4, s.renderer.capabilities.getMaxAnisotropy());
     if (s.uniforms.uInk.value) s.uniforms.uInk.value.dispose();
@@ -766,24 +904,26 @@ diffuseColor.rgb = col;`
 
   // Where trees could stand. The first ones are far apart and always shown; the rest fill in as you come closer.
   function plantTile(s, tile) {
-    const g = s.ground, { bw, bh, index } = s.biomes, out = [];
+    const g = s.ground, { bw, bh, index } = s.cover, out = [];
     const each = [[0.72, 0], [0.36, 1]], left = (tile.i / s.tx) * SIZE, up = (tile.j / s.tz) * g.deep, wide = SIZE / s.tx, deep = g.deep / s.tz;
     for (const [gap, rank] of each) {
       for (let y = Math.ceil(up / gap); y * gap < up + deep; y++) for (let x = Math.ceil(left / gap); x * gap < left + wide; x++) {
         const a = hash(x + rank * 5000, y), b = hash(x, y + 9000 + rank * 5000), c = hash(x + 777, y + 333 + rank);
         const px = (x + (a - 0.5) * 0.8) * gap, pz = (y + (b - 0.5) * 0.8) * gap, u = px / SIZE, v = pz / g.deep;
         if (u <= 0.002 || v <= 0.002 || u >= 0.998 || v >= 0.998) continue;
+        const thin = cosOf(g, pz - g.deep / 2);           // fewer towards the poles, where there is less room
+        if (thin < 1 && hash(x + 31, y + 77) > thin) continue;
         const cell = Math.min(bh - 1, Math.floor(v * bh)) * bw + Math.min(bw - 1, Math.floor(u * bw)), kind = TREES[index[cell]];
         if (!kind) continue;
         // woods have edges and clearings
         const wood = noise(px * 0.42 + 5, pz * 0.42) * 0.65 + noise(px * 1.1, pz * 1.1 + 9) * 0.35;
         if (wood > kind[0] * 0.62 + 0.2 || c > 0.35 + kind[0]) continue;
         const q = layerAt(g, u, v, false), layer = Math.floor(q);
-        if (q < 1.12 || layer >= s.lines.rock[cell] - 0.4) continue;
+        if (q < 1.12 || layer >= s.cover.rock[cell] - 0.4) continue;
         // only where it can stand level, for the coarse land and for the fine
-        const e = 0.17;
+        const e = 0.17, east = SIZE * thin;
         let level = Math.floor(layerAt(g, u, v, true)) === layer;
-        for (const [dx, dz] of [[e, 0], [-e, 0], [0, e], [0, -e]]) level = level && Math.floor(layerAt(g, u + dx / SIZE, v + dz / g.deep, dx > 0 || dz > 0)) === layer;
+        for (const [dx, dz] of [[e, 0], [-e, 0], [0, e], [0, -e]]) level = level && Math.floor(layerAt(g, u + dx / east, v + dz / g.deep, dx > 0 || dz > 0)) === layer;
         if (!level) continue;
         out.push({ x: px - SIZE / 2, z: pz - g.deep / 2, layer, rank: rank + c * 0.98, turn: a * 6.28, size: kind[3] * mix(0.82, 1.25, b), kind: kind[1][Math.floor(c * 7919) % kind[1].length], biome: index[cell], tone: a });
       }
@@ -791,11 +931,17 @@ diffuseColor.rgb = col;`
     return out.sort((p, q) => p.rank - q.rank);
   }
 
+  // The colour of one tree, no two quite alike.
+  function leafOf(s, p, c) {
+    c.set(TREES[p.biome][2]);
+    if (s.world.leaf) c.lerp((s.leaf = s.leaf || new s.THREE.Color().setRGB(...s.world.leaf.map((v) => v / 255), s.THREE.SRGBColorSpace)), 0.75);
+    return c.offsetHSL((p.tone - 0.5) * 0.045, 0, (p.tone - 0.5) * 0.07);
+  }
+
   function buildTrees(s) {
-    const T = s.THREE, shapes = treeShapes(T);
+    const T = s.THREE, shapes = treeShapes(T), c = new T.Color();
     const mat = new T.MeshLambertMaterial({ vertexColors: true, flatShading: true });
     s.junk.push(mat, ...shapes);
-    const leaf = s.world.leaf && new T.Color().setRGB(...s.world.leaf.map((v) => v / 255), T.SRGBColorSpace), c = new T.Color();
     for (const tile of s.tiles) {
       tile.trees = [0, 1, 2].map((kind) => {
         const list = tile.plants.filter((p) => p.kind === kind);
@@ -803,12 +949,7 @@ diffuseColor.rgb = col;`
         const mesh = new T.InstancedMesh(shapes[kind], mat, list.length);
         mesh.castShadow = mesh.receiveShadow = true;
         mesh.frustumCulled = false;                       // done by tile, in frame()
-        list.forEach((p, i) => {
-          c.set(TREES[p.biome][2]);
-          if (leaf) c.lerp(leaf, 0.75);
-          c.offsetHSL((p.tone - 0.5) * 0.045, 0, (p.tone - 0.5) * 0.07);
-          mesh.setColorAt(i, c);
-        });
+        list.forEach((p, i) => mesh.setColorAt(i, leafOf(s, p, c)));
         s.treeGroup.add(mesh);
         return { mesh, list };
       }).filter(Boolean);
@@ -858,7 +999,9 @@ diffuseColor.rgb = col;`
 .gdio-title { position: absolute; top: 14px; left: 16px; padding: 7px 13px; font-weight: 600; pointer-events: none; }
 .gdio-title span { margin-left: 8px; font-weight: 400; color: #c3d0d1; }
 .gdio-side { position: absolute; top: 14px; right: 16px; display: grid; gap: 8px; }
-.gdio-bar { position: absolute; left: 50%; bottom: max(14px, env(safe-area-inset-bottom)); transform: translateX(-50%); display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 14px; padding: 9px 14px; width: max-content; max-width: calc(100% - 24px); }
+.gdio-low { position: absolute; left: 0; right: 0; bottom: max(14px, env(safe-area-inset-bottom)); display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 0 12px; pointer-events: none; }
+.gdio-low > * { pointer-events: auto; }
+.gdio-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 14px; padding: 9px 14px; max-width: 100%; }
 .gdio-bar > div { display: flex; align-items: center; gap: 6px; }
 .gdio-bar label { display: flex; align-items: center; gap: 8px; color: #d7dfdd; white-space: nowrap; }
 .gdio-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 36px; min-height: 36px; padding: 0 12px; border: 1px solid rgba(255, 255, 255, .15); border-radius: 9px; background: rgba(255, 255, 255, .07); color: inherit; font: inherit; font-weight: 500; white-space: nowrap; cursor: pointer; transition: background-color .14s ease, border-color .14s ease; }
@@ -871,9 +1014,21 @@ diffuseColor.rgb = col;`
 .gdio-btn svg { width: 20px; height: 20px; }
 .gdio-bar input { width: 96px; height: 20px; margin: 0; accent-color: #ffcf73; cursor: pointer; }
 .gdio-bar input:hover { accent-color: #e5484d; }
+.gdio-bar select { min-height: 36px; padding: 0 8px; border: 1px solid rgba(255, 255, 255, .15); border-radius: 9px; background: #2a4751; color: inherit; font: inherit; cursor: pointer; }
+.gdio-bar select:hover { background: #e5484d; border-color: #e5484d; color: #fff; }
+.gdio-bar select:focus-visible { outline: 2px solid #ffd98a; outline-offset: 2px; }
+.gdio-bar [data-time] { flex: 1 0 100%; }
+.gdio-bar [data-time] label { width: 100%; }
+.gdio-bar [data-time] input { flex: 1; min-width: 60px; }
+.gdio-bar output { min-width: 150px; text-align: right; font-variant-numeric: tabular-nums; }
+.gdio-key { align-self: flex-start; display: flex; flex-wrap: wrap; gap: 2px 12px; max-width: min(420px, 100%); max-height: 22vh; overflow: auto; padding: 7px 11px; font-size: 12px; }
+.gdio-key:empty { display: none; }
+.gdio-key i { display: inline-block; width: 11px; height: 11px; margin: 0 5px -1px 0; border-radius: 3px; border: 1px solid rgba(255, 255, 255, .25); }
 .gdio-seg { gap: 0 !important; }
+.gdio-seg .gdio-btn { border-radius: 0; }
+.gdio-seg .gdio-btn + .gdio-btn { border-left: 0; }
 .gdio-seg .gdio-btn:first-child { border-radius: 9px 0 0 9px; }
-.gdio-seg .gdio-btn:last-child { border-radius: 0 9px 9px 0; border-left: 0; }
+.gdio-seg .gdio-btn.gdio-last { border-radius: 0 9px 9px 0; }
 .gdio-note { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 14px; padding: 24px; text-align: center; font-size: 15px; pointer-events: none; }
 .gdio-note p { max-width: 380px; margin: 0; padding: 12px 18px; }
 .gdio-note .gdio-btn { pointer-events: auto; background: rgba(20, 38, 46, .9); }
@@ -894,9 +1049,9 @@ diffuseColor.rgb = col;`
 .gdio-card h3 { margin: 0 26px 3px 0; font-size: 13.5px; }
 .gdio-card p { margin: 2px 0; color: #dbe3e1; }
 .gdio-card .gdio-btn { position: absolute; top: 5px; right: 5px; min-width: 28px; min-height: 28px; padding: 0; border: 0; background: none; font-size: 16px; }
-@media (pointer: coarse) { .gdio-btn { min-width: 44px; min-height: 44px; } .gdio-label { height: 34px; margin-top: -17px; } .gdio-bar input { height: 32px; } }
+@media (pointer: coarse) { .gdio-btn { min-width: 44px; min-height: 44px; } .gdio-label { height: 34px; margin-top: -17px; } .gdio-bar input { height: 32px; } .gdio-bar select { min-height: 44px; } }
 @media (max-width: 900px) { .gdio-title span { display: none; } }
-@media (max-width: 720px) { .gdio-bar { gap: 6px 10px; padding: 8px 10px; } .gdio-bar input { width: 84px; } .gdio-btn { padding: 0 9px; } .gdio-label { font-size: 13px; } }
+@media (max-width: 720px) { .gdio-bar { gap: 6px 10px; padding: 8px 10px; } .gdio-bar input { width: 84px; } .gdio-bar output { min-width: 0; } .gdio-key { max-height: 13vh; } .gdio-btn { padding: 0 9px; } .gdio-label { font-size: 13px; } }
 @media (prefers-reduced-motion: reduce) { .gdio-stage canvas, .gdio-labels, .gdio-track i, .gdio-btn { transition: none !important; } }
 `;
     document.head.appendChild(style);
@@ -919,10 +1074,13 @@ diffuseColor.rgb = col;`
   <button type="button" class="gdio-btn" data-do="north" aria-label="Turn north up" title="Turn north up"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l3.4 9H8.6z" fill="#ff7a6b"/><path d="M12 21l-3.4-9h6.8z" fill="#cfd8d8"/></svg></button>
 </div>
 <div class="gdio-card gdio-panel" role="status" aria-live="polite" hidden></div>
+<div class="gdio-low">
+<div class="gdio-key gdio-panel" role="group" aria-label="Legend"></div>
 <div class="gdio-bar gdio-panel" role="group" aria-label="View settings" hidden>
   <div class="gdio-seg" role="group" aria-label="Look from">
-    <button type="button" class="gdio-btn" data-do="tilted" aria-pressed="true">Tilted</button><button type="button" class="gdio-btn" data-do="above" aria-pressed="false">From above</button>
+    <button type="button" class="gdio-btn" data-do="tilted" aria-pressed="true">Tilted</button><button type="button" class="gdio-btn" data-do="above" aria-pressed="false">From above</button><button type="button" class="gdio-btn" data-do="globe" title="The same look round the 3D globe" hidden>Globe</button>
   </div>
+  <div data-layers hidden><label>Map <select data-set="layer"></select></label></div>
   <div>
     <label>Height <input type="range" data-set="height" min="0.4" max="2" step="0.05" value="1" aria-label="Height of the layers"></label>
     <label data-trees>Trees <input type="range" data-set="trees" min="0" max="1" step="0.05" value="1" aria-label="How many trees"></label>
@@ -932,13 +1090,15 @@ diffuseColor.rgb = col;`
     <button type="button" class="gdio-btn" data-do="trails" aria-pressed="false">Trails</button>
     <button type="button" class="gdio-btn" data-do="reset">Reset view</button>
   </div>
+  <div data-time hidden><label><span></span><input type="range" data-set="time" min="0"><output></output></label></div>
+</div>
 </div>
 <div class="gdio-note" role="status"><p class="gdio-panel"></p><div class="gdio-track"><i></i></div><button type="button" class="gdio-btn" data-do="close" hidden>Close</button></div>`;
     root.querySelector(".gdio-title b").textContent = name;
     document.body.appendChild(root);
     const $ = (q) => root.querySelector(q);
     return {
-      root, stage: $(".gdio-stage"), labels: $(".gdio-labels"), card: $(".gdio-card"), bar: $(".gdio-bar"), note: $(".gdio-note"), noteText: $(".gdio-note p"),
+      root, stage: $(".gdio-stage"), labels: $(".gdio-labels"), card: $(".gdio-card"), bar: $(".gdio-bar"), key: $(".gdio-key"), find: $, note: $(".gdio-note"), noteText: $(".gdio-note p"),
       track: $(".gdio-track"), fill: $(".gdio-track i"), noteClose: $(".gdio-note button"), needle: $("[data-do=north] svg"), btn: (k) => $(`[data-do=${k}]`), set: (k) => $(`[data-set=${k}]`),
     };
   }
@@ -1160,8 +1320,9 @@ diffuseColor.rgb = col;`
     s.renderer.shadowMap.needsUpdate = true;
   }
 
-  // Tiles in view get finer steps when you are close. One is cut at a time, a few milliseconds a frame.
-  function refine(s) {
+  // Tiles in view get finer steps when you are close: those less than `reach` away, by near(tile). One is cut at a time,
+  // a few milliseconds a frame.
+  function refine(s, near, reach) {
     const until = performance.now() + 7;
     if (s.job) {
       while (performance.now() < until) {
@@ -1176,9 +1337,8 @@ diffuseColor.rgb = col;`
       }
       return;
     }
-    if (!QUALITY[s.quality].fine || s.view.dist > 46) return;
-    const near = (t) => Math.hypot(t.x - s.view.x, t.z - s.view.z);
-    const next = s.tiles.filter((t) => t.mesh && t.seen && t.fine === undefined && near(t) < 30).sort((a, b) => near(a) - near(b))[0];
+    if (!QUALITY[s.quality].fine || !reach) return;
+    const next = s.tiles.filter((t) => t.mesh && t.seen && t.fine === undefined && near(t) < reach).sort((a, b) => near(a) - near(b))[0];
     if (!next) return;
     const kept = s.tiles.filter((t) => t.fine).sort((a, b) => near(b) - near(a));
     if (kept.length > 34) {
@@ -1226,7 +1386,7 @@ diffuseColor.rgb = col;`
       setTrees(s);
       look(s);
     }
-    refine(s);
+    refine(s, (t) => Math.hypot(t.x - v.x, t.z - v.z), v.dist > 46 ? 0 : 30);
     const flows = !still && s.quality !== "low" && s.uniforms.uFlow.value > 0;
     if (flows) s.uniforms.uTime.value += dt;
     if (!moving && !s.dirty && !flows) return;
@@ -1435,17 +1595,336 @@ diffuseColor.rgb = col;`
     s.dirty = true;
   }
 
+  // The land, tile by tile, without freezing the page. Resolves to false when going() says to stop.
+  async function cutAll(s, going, told) {
+    s.tx = TILES;
+    s.tz = Math.max(1, Math.round(TILES * s.ground.aspect));
+    const wide = SIZE / s.tx, deep = s.ground.deep / s.tz;
+    for (let j = 0; j < s.tz; j++) for (let i = 0; i < s.tx; i++) {
+      s.tiles.push({ i, j, x: (i + 0.5) * wide - SIZE / 2, z: (j + 0.5) * deep - s.ground.deep / 2, size: Math.hypot(wide, deep) / 2, trees: [], plants: [], fine: undefined });
+    }
+    let since = performance.now();
+    for (let k = 0; k < s.tiles.length; k++) {
+      const tile = s.tiles[k], work = cutTile(s, tile, COARSE, false);
+      let step = work.next();
+      while (!step.done) step = work.next();
+      tile.coarse = step.value;
+      if (tile.coarse) {
+        tile.mesh = new s.THREE.Mesh(tile.coarse, s.landMat);
+        tile.mesh.castShadow = tile.mesh.receiveShadow = true;
+        s.landGroup.add(tile.mesh);
+        if (s.world.trees !== false) tile.plants = plantTile(s, tile);
+      }
+      if (performance.now() - since > 24) {
+        if (told) told(k / s.tiles.length);
+        await frame();
+        if (!going()) return false;
+        since = performance.now();
+      }
+    }
+    return true;
+  }
+
+  // -- round a ball, for the 3D globe ----------------------------------------------------------------------------
+
+  const ROUND = SIZE / (2 * Math.PI);                     // radius of the ball in the units of the model
+  const BALL_STEP = 0.013;                                // height of a step in planet radii, at the globe's normal relief
+  const NORMAL_RELIEF = 0.09;
+
+  // Day and night, the air at the rim, and light on the walls that is lifted a little, as in a studio.
+  const GLSL_LIGHT = `
+uniform vec3 uSunDir, uAir; uniform float uAirAmount, uGlow;
+varying vec3 vWorld;
+vec3 shine(vec3 col, vec3 n, vec3 d, float glow, float haze) {
+  vec3 L = normalize(uSunDir), V = normalize(cameraPosition - vWorld);
+  float ndl = dot(d, L), day = smoothstep(-0.16, 0.34, ndl), amt = min(uAirAmount, 1.0);
+  vec3 light = mix(vec3(0.28, 0.33, 0.48), vec3(0.4, 0.43, 0.47), day) + vec3(1.0, 0.93, 0.82) * (day * 0.63 * max(dot(n, normalize(L + d * 0.7)) * 0.72 + 0.28, 0.0));
+  float dusk = smoothstep(-0.16, 0.04, ndl) * (1.0 - smoothstep(0.04, 0.34, ndl));
+  light *= mix(vec3(1.0), vec3(1.22, 0.93, 0.78), dusk * amt);
+  vec3 lit = max(col * light, col * glow);
+  float rim = pow(1.0 - max(dot(d, V), 0.0), 3.2);
+  return mix(lit, uAir * (day * 0.9 + 0.02), clamp(uAirAmount * rim * 0.6, 0.0, haze));
+}
+`;
+
+  function ballMaterials(b) {
+    const T = b.THREE, make = (vertexShader, fragmentShader) => {
+      const m = new T.ShaderMaterial({ uniforms: b.uniforms, defines: { BALL: 1 }, vertexShader, fragmentShader: `${fragmentShader}\n` });
+      b.junk.push(m);
+      return m;
+    };
+    const end = "\n  #include <colorspace_fragment>\n}";
+    b.landMat = make(`
+attribute vec4 aSide; attribute vec3 aAt; attribute vec2 aInfo;
+uniform float uStep;
+varying vec2 vInfo; varying vec3 vAt, vBall, vWorld, vN; varying float vWall;
+void main() {
+  vInfo = aInfo; vAt = aAt; vN = aSide.xyz; vBall = position * ${ROUND.toFixed(4)};
+  vWall = max(step(0.5, aSide.w), step(aInfo.x, -0.5));
+  vec4 p = modelMatrix * vec4(position * (1.0 + aAt.y * uStep), 1.0);
+  vWorld = p.xyz;
+  gl_Position = projectionMatrix * viewMatrix * p;
+}`, `varying vec3 vN;\n${GLSL_LAND}${GLSL_LIGHT}
+void main() {
+  gl_FragColor = vec4(shine(landColour(), normalize(vN), normalize(vBall), 0.0, 0.4), 1.0);${end}`);
+    b.landMat.side = T.DoubleSide;                        // so that no gap between two tiles can be looked through
+    b.seaMat = make(`
+varying vec3 vAt, vBall, vWorld;
+void main() {
+  vAt = vec3(0.0); vBall = position * ${ROUND.toFixed(4)};
+  vec4 p = modelMatrix * vec4(position, 1.0);
+  vWorld = p.xyz;
+  gl_Position = projectionMatrix * viewMatrix * p;
+}`, `${GLSL_SEA}${GLSL_LIGHT}
+void main() {
+  vec3 d = normalize(vBall);
+  float u = atan(-d.z, d.x) / 6.2831853 + 0.5, v = 0.5 - asin(clamp(d.y, -1.0, 1.0)) / 3.14159265;
+  // two ways to count u: take the one with no jump here, so mip levels stay right across 180 degrees
+  float u1 = fract(u), u2 = fract(u + 0.5) - 0.5, uu = fwidth(u1) <= fwidth(u2) + 1e-6 ? u1 : u2;
+  gl_FragColor = vec4(shine(seaColour(vec2(u, v), vec2(dFdx(uu), dFdx(v)), vec2(dFdy(uu), dFdy(v))), d, d, uGlow, 0.7), 1.0);${end}`);
+    b.treeMat = make(`
+attribute vec3 color, aTint; attribute vec4 aHome, aGrow;
+uniform float uStep, uShown, uTree;
+varying vec3 vWorld, vD, vC;
+void main() {
+  vec3 up = aHome.xyz, east = normalize(vec3(up.z, 0.0, -up.x)), south = cross(east, up);
+  float k = uTree * aGrow.z * smoothstep(0.0, 0.16, uShown - aGrow.w);
+  vec3 q = vec3(position.x * aGrow.x + position.z * aGrow.y, position.y * 1.12, position.z * aGrow.x - position.x * aGrow.y) * k;
+  vec4 p = modelMatrix * vec4(up * (1.0 + aHome.w * uStep - 0.0004) + (east * q.x + up * q.y + south * q.z) / ${ROUND.toFixed(4)}, 1.0);
+  vWorld = p.xyz; vD = up; vC = color * aTint;
+  gl_Position = projectionMatrix * viewMatrix * p;
+}`, `varying vec3 vD, vC;${GLSL_LIGHT}
+void main() {
+  vec3 n = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
+  if (dot(n, cameraPosition - vWorld) < 0.0) n = -n;
+  gl_FragColor = vec4(shine(vC, n, normalize(vD), 0.0, 0.4), 1.0);${end}`);
+  }
+
+  // One drawing per tile and kind of tree. The shader sets each on the ground and lets it grow, so nothing is moved here.
+  function buildBallTrees(b) {
+    const T = b.THREE, shapes = treeShapes(T), c = new T.Color();
+    b.junk.push(...shapes);
+    for (const tile of b.tiles) {
+      tile.trees = [0, 1, 2].map((kind) => {
+        const list = tile.plants.filter((p) => p.kind === kind), n = list.length;
+        if (!n) return null;
+        const geo = new T.InstancedBufferGeometry(), home = new Float32Array(n * 4), grow = new Float32Array(n * 4), tint = new Float32Array(n * 3);
+        for (const k of ["position", "color"]) geo.setAttribute(k, shapes[kind].attributes[k]);
+        list.forEach((p, i) => {
+          const lon = (p.x / SIZE) * 2 * Math.PI, lat = (-p.z / b.ground.deep) * Math.PI;
+          home.set([Math.cos(lat) * Math.cos(lon), Math.sin(lat), -Math.cos(lat) * Math.sin(lon), p.layer], i * 4);
+          grow.set([Math.cos(p.turn), Math.sin(p.turn), p.size, p.rank], i * 4);
+          leafOf(b, p, c).toArray(tint, i * 3);
+        });
+        geo.setAttribute("aHome", new T.InstancedBufferAttribute(home, 4));
+        geo.setAttribute("aGrow", new T.InstancedBufferAttribute(grow, 4));
+        geo.setAttribute("aTint", new T.InstancedBufferAttribute(tint, 3));
+        geo.instanceCount = n;
+        const mesh = new T.Mesh(geo, b.treeMat);
+        mesh.frustumCulled = false;
+        b.treeGroup.add(mesh);
+        return { mesh, list };
+      }).filter(Boolean);
+      tile.plants = null;
+    }
+  }
+
+  async function globe(T, renderer, look, world, going) {
+    const b = { THREE: T, renderer, world: { ...world, wrap: true }, junk: [], tiles: [], job: null, height: 1, rise: 1, slow: 0, quality: "high" };
+    const pause = async () => (await frame(), going());
+    b.ground = readGround(b.world);
+    b.ground.ball = true;
+    if (!(await pause())) return null;
+    b.cover = readLines(b.world, b.ground, readBiomes(b.world, b.ground));
+    if (!(await pause())) return null;
+    mixPaints(b);
+    const u = b.uniforms;
+    for (const k of ["uSunDir", "uAir", "uAirAmount", "uOverlay", "uHasOverlay", "uLines", "uHasLines", "uOnSea"]) u[k] = look[k];
+    Object.assign(u, { uStep: { value: BALL_STEP }, uGlow: { value: world.liquid === "lava" ? 0.85 : 0 }, uShown: { value: 1 }, uTree: { value: 1 } });
+    b.group = new T.Group();
+    b.landGroup = new T.Group();
+    b.treeGroup = new T.Group();
+    ballMaterials(b);
+    const ball = new T.SphereGeometry(1, 256, 128), sea = new T.Mesh(ball, b.seaMat);
+    sea.frustumCulled = false;
+    b.junk.push(ball);
+    b.group.add(sea, b.landGroup, b.treeGroup);
+    const dispose = () => {
+      dropTiles(b);
+      b.junk.forEach((x) => x.dispose());
+      u.uInk.value.dispose();
+    };
+    if (!(await cutAll(b, going))) return dispose(), null;
+    buildBallTrees(b);
+    const small = Math.min(global.innerWidth, global.innerHeight) < 600 || (global.navigator.hardwareConcurrency || 8) < 4;
+    if (small) b.quality = "medium";
+    let peak = 0;
+    for (const tile of b.tiles) {
+      const lon = (tile.x / SIZE) * 2 * Math.PI, lat = (-tile.z / b.ground.deep) * Math.PI;
+      tile.way = new T.Vector3(Math.cos(lat) * Math.cos(lon), Math.sin(lat), -Math.cos(lat) * Math.sin(lon));
+      tile.wide = tile.size / ROUND;
+      if (tile.mesh) tile.mesh.frustumCulled = false;     // done by tile, in frame()
+      if (tile.coarse) for (let i = 1, a = tile.coarse.attributes.aAt.array; i < a.length; i += 3) peak = Math.max(peak, a[i]);
+    }
+    const seen = new T.Frustum(), m = new T.Matrix4(), ring = new T.Sphere(), eye = new T.Vector3();
+    const step = () => BALL_STEP * b.height * b.rise;
+    return {
+      group: b.group,
+      rise() { b.rise = calm() ? 1 : 0.001; b.age = 0; },
+      setHeight(relief) { b.height = clamp(relief / NORMAL_RELIEF, 0.08, 3.2); },
+      radius(lat, lon) {
+        const q = layerAt(b.ground, (((lon / 360 + 0.5) % 1) + 1) % 1, clamp(0.5 - lat / 180, 0, 1), false);
+        return 1 + heightOf(q) * step();
+      },
+      frame(camera, focus, altitude, seconds) {
+        if (b.rise < 1) {
+          b.age = Math.min(1, b.age + seconds / 1.25);
+          b.rise = b.age >= 1 ? 1 : Math.max(0.001, 1 - Math.pow(1 - b.age, 3) * (1 - 0.25 * Math.sin(b.age * 7)));
+        }
+        u.uStep.value = step();
+        if (!calm() && b.quality !== "low") u.uTime.value += seconds;
+        const close = 1 - smooth(0.25, 1.5, altitude), shown = 2 * QUALITY[b.quality].trees * mix(0.5, 1, close);
+        u.uShown.value = shown;
+        u.uTree.value = mix(0.72, 0.36, close) * b.rise;
+        b.treeGroup.visible = u.uHasOverlay.value < 0.5;  // a layer is easier to read on bare ground
+        // only the tiles this side of the horizon and inside the picture
+        const top = 1 + (peak + 2) * step(), far = eye.copy(camera.position).length();
+        const brink = Math.acos(clamp(1 / far, -1, 1)) + Math.acos(1 / top);
+        eye.divideScalar(far);
+        camera.updateMatrixWorld();
+        seen.setFromProjectionMatrix(m.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+        for (const t of b.tiles) {
+          if (!t.mesh) continue;
+          ring.center.copy(t.way).multiplyScalar((1 + top) / 2);
+          ring.radius = t.wide + (top - 1);
+          t.seen = Math.acos(clamp(eye.dot(t.way), -1, 1)) < brink + t.wide && seen.intersectsSphere(ring);
+          t.mesh.visible = t.seen;
+          for (const { mesh, list } of t.trees) {
+            mesh.visible = t.seen;
+            if (t.shown === shown) continue;
+            let n = 0;
+            while (n < list.length && list[n].rank < shown) n++;
+            mesh.geometry.instanceCount = n;
+          }
+          t.shown = shown;
+        }
+        refine(b, (t) => Math.acos(clamp(focus.dot(t.way), -1, 1)) * ROUND, altitude > 0.9 ? 0 : 14);
+        // three slow seconds in a row: draw less
+        if (b.rise === 1 && !b.job) b.slow = seconds > 0.034 ? b.slow + seconds : Math.max(0, b.slow - seconds * 2);
+        if (b.slow > 3 && b.quality !== "low") {
+          b.slow = 0;
+          b.quality = b.quality === "high" ? "medium" : "low";
+        }
+      },
+      dispose,
+    };
+  }
+
+  function dropTiles(s) {
+    for (const t of s.tiles) {
+      if (t.coarse) t.coarse.dispose();
+      if (t.fine) t.fine.dispose();
+      for (const { mesh } of t.trees) (mesh.isInstancedMesh ? mesh : mesh.geometry).dispose();
+    }
+  }
+
+  // -- the page's maps on the ground, and the time ---------------------------------------------------------------
+
+  // A picture of the map: canvas, picture or address.
+  async function pictureOf(s, src) {
+    const T = s.THREE;
+    if (typeof src === "string") {
+      const im = new Image();
+      im.src = src;
+      await im.decode();
+      src = im;
+    }
+    const t = src.getContext ? new T.CanvasTexture(src) : new T.Texture(src);
+    t.colorSpace = T.SRGBColorSpace;
+    t.anisotropy = Math.min(4, s.renderer.capabilities.getMaxAnisotropy());
+    t.needsUpdate = true;
+    s.junk.push(t);
+    return t;
+  }
+
+  async function showLayer(s, id) {
+    const layer = (s.world.layers || []).find((l) => l.id === id), u = s.uniforms, menu = s.dom.set("layer");
+    s.layer = layer ? id : "";
+    menu.value = s.layer;
+    const show = (tex) => {
+      u.uOverlay.value = tex;
+      u.uHasOverlay.value = tex ? 1 : 0;
+      u.uOnSea.value = layer && layer.sea ? 1 : 0;
+      s.dom.find("[data-trees]").hidden = Boolean(tex) || !s.tiles.some((t) => t.trees.length);
+      s.treeGroup.visible = !tex;                         // a map is easier to read on bare ground
+      s.dom.key.replaceChildren(...((tex && layer.key && layer.key()) || []));
+      s.shadowsDue = s.dirty = true;
+    };
+    if (!layer) return show(null);
+    menu.setAttribute("aria-busy", "true");
+    try {
+      if (!s.pictures.has(id)) s.pictures.set(id, pictureOf(s, await (typeof layer.image === "function" ? layer.image() : layer.image)));
+      const tex = await s.pictures.get(id);
+      if (state === s && s.layer === id) show(tex);
+    } catch (err) {
+      s.pictures.delete(id);
+      if (state !== s || s.layer !== id) return;
+      showLayer(s, "");
+      showCard(s, layer.label || id, ["This map could not be drawn: " + err.message]);
+    } finally {
+      menu.removeAttribute("aria-busy");
+    }
+  }
+
+  function bindMaps(s) {
+    const { dom, world } = s, menu = dom.set("layer"), list = world.layers || [], time = world.time;
+    dom.find("[data-layers]").hidden = !list.length;
+    menu.replaceChildren(...[{ id: "", label: "None" }, ...list].map((l) => new Option(l.label || l.id, l.id)));
+    menu.onchange = () => showLayer(s, menu.value);
+    const ball = dom.btn("globe");
+    ball.hidden = !world.onGlobe;
+    (world.onGlobe ? ball : dom.btn("above")).classList.add("gdio-last");
+    ball.onclick = () => {
+      close();
+      world.onGlobe();
+    };
+    dom.find("[data-time]").hidden = !time;
+    if (!time) return;
+    const range = dom.set("time"), words = dom.find("[data-time] output");
+    dom.find("[data-time] span").textContent = time.label || "Time";
+    range.setAttribute("aria-label", time.label || "Time");
+    range.max = time.max;
+    range.step = time.step || 1;
+    range.value = time.value;
+    words.textContent = time.text(time.value);
+    range.oninput = () => (words.textContent = time.text(+range.value));
+    range.onchange = async () => {
+      const ticket = (s.going = {}), v = +range.value;
+      note(s, "Going to that time\u2026", 0.3);
+      try {
+        const next = await time.load(v);
+        if (state === s && s.going === ticket) open(next, s);
+      } catch (err) {
+        if (state !== s || s.going !== ticket) return;
+        note(s, "");
+        range.value = time.value;
+        range.oninput();
+        showCard(s, time.label || "Time", ["That time could not be shown: " + err.message]);
+      }
+    };
+  }
+
   // -- opening and closing ---------------------------------------------------------------------------------------
 
-  async function build(s, mine) {
+  // was: the same view at another time, whose settings are kept.
+  async function build(s, mine, was) {
     const T = (s.THREE = await global.GeoViewer3D.loadThree());
     if (mine !== token) return;
-    const world = s.world;
+    const { world, dom } = s;
     note(s, "Shaping the land…", 0.08);
     await frame();
     s.ground = readGround(world);
-    s.biomes = readBiomes(world, s.ground);
-    s.lines = readLines(world, s.ground, s.biomes);
+    s.cover = readLines(world, s.ground, readBiomes(world, s.ground));
     note(s, "Shaping the land…", 0.2);
     await frame();
     if (mine !== token) return;
@@ -1466,62 +1945,51 @@ diffuseColor.rgb = col;`
     buildScene(s);
     resize(s);
 
-    // the land, tile by tile, without freezing the page
-    s.tx = TILES;
-    s.tz = Math.max(1, Math.round(TILES * s.ground.aspect));
-    const wide = SIZE / s.tx, deep = s.ground.deep / s.tz;
-    for (let j = 0; j < s.tz; j++) for (let i = 0; i < s.tx; i++) {
-      s.tiles.push({ i, j, x: (i + 0.5) * wide - SIZE / 2, z: (j + 0.5) * deep - s.ground.deep / 2, size: Math.hypot(wide, deep) / 2, trees: [], plants: [], fine: undefined });
-    }
-    let since = performance.now();
-    for (let k = 0; k < s.tiles.length; k++) {
-      const tile = s.tiles[k], work = cutTile(s, tile, COARSE, false);
-      let step = work.next();
-      while (!step.done) step = work.next();
-      tile.coarse = step.value;
-      if (tile.coarse) {
-        tile.mesh = new T.Mesh(tile.coarse, s.landMat);
-        tile.mesh.castShadow = tile.mesh.receiveShadow = true;
-        s.landGroup.add(tile.mesh);
-        if (world.trees !== false) tile.plants = plantTile(s, tile);
-      }
-      if (performance.now() - since > 24) {
-        note(s, "Shaping the land…", 0.2 + (0.8 * k) / s.tiles.length);
-        await frame();
-        if (mine !== token) return;
-        since = performance.now();
-      }
-    }
+    if (!(await cutAll(s, () => mine === token, (k) => note(s, "Shaping the land…", 0.2 + 0.8 * k)))) return;
     buildTrees(s);
     s.peaks = findPeaks(s);
 
     const small = Math.min(global.innerWidth, global.innerHeight) < 600 || (global.navigator.hardwareConcurrency || 8) < 4;
-    setQuality(s, QUALITY[world.quality] ? world.quality : small ? "medium" : "high");
-    s.want = home(s, TILT);
+    setQuality(s, QUALITY[world.quality] ? world.quality : was ? was.quality : small ? "medium" : "high");
+    s.want = was ? { ...was.want } : home(s, TILT);
     s.view = { ...s.want };
-    if (!calm()) Object.assign(s.view, { dist: s.want.dist * 1.16, turn: -0.22 });
+    if (!was && !calm()) Object.assign(s.view, { dist: s.want.dist * 1.16, turn: -0.22 });
     s.jump = true;
     aim(s);
     s.jump = false;
     setTrees(s, true);
     bindScreen(s);
+    bindMaps(s);
+    if (world.borders) {
+      s.uniforms.uLines.value = await pictureOf(s, world.borders);
+      s.uniforms.uHasLines.value = 1;
+      if (mine !== token) return;
+    }
+    if (was) {
+      showTilt(s);
+      dom.set("height").value = s.height;
+      dom.set("trees").value = s.density;
+      dom.btn("labels").setAttribute("aria-pressed", String(s.named));
+      if (was.layer) showLayer(s, was.layer);
+    }
     buildLabels(s);
-    s.dom.bar.hidden = s.ground.empty;
+    s.dom.bar.hidden = s.ground.empty && !world.time;
     note(s, s.ground.empty ? "There is no land here yet. Draw some on the map, then open this again." : "");
     s.dom.root.classList.add("gdio-ready");
-    canvas.focus({ focusVisible: false });
+    (was ? dom.set("time") : canvas).focus({ focusVisible: false });
     s.last = performance.now();
     s.raf = requestAnimationFrame((t) => tick(s, t));
   }
 
-  async function open(world) {
+  async function open(world, was) {
     close();
     injectStyles();
     const mine = ++token, before = document.activeElement;
     const s = (state = {
       world, dom: buildScreen(world.name || "Model"), junk: [], undo: [], tiles: [], labels: [], peaks: [], height: 1, density: 1, named: true,
-      grown: 0, rise: 0, lift: 0, slow: 0, quality: "high", dirty: true, shadowsDue: true, raf: 0, picked: null, job: null,
+      grown: 0, rise: 0, lift: 0, slow: 0, quality: "high", dirty: true, shadowsDue: true, raf: 0, picked: null, job: null, layer: "", pictures: new Map(),
     });
+    if (was) Object.assign(s, { height: was.height, density: was.density, named: was.named, quality: was.quality });
     // the page behind neither gets the focus nor the keys
     const behind = [...document.body.children].filter((el) => el !== s.dom.root && !el.inert);
     behind.forEach((el) => (el.inert = true));
@@ -1531,7 +1999,7 @@ diffuseColor.rgb = col;`
         e.preventDefault();
         if (s.dom.card.hidden) close();
         else hideCard(s);
-      } else if (s.onKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.target.tagName !== "INPUT") s.onKey(e);
+      } else if (s.onKey && !e.ctrlKey && !e.metaKey && !e.altKey && !/^(INPUT|SELECT)$/.test(e.target.tagName)) s.onKey(e);
     };
     global.addEventListener("keydown", onKey, true);
     s.undo.push(() => {
@@ -1542,7 +2010,7 @@ diffuseColor.rgb = col;`
     s.dom.root.querySelectorAll("[data-do=close]").forEach((b) => (b.onclick = close));
     note(s, "Shaping the land…", 0.02);
     try {
-      await build(s, mine);
+      await build(s, mine, was);
     } catch (err) {
       if (mine === token && state === s) note(s, err.message || "The model could not be made.");
     }
@@ -1555,11 +2023,7 @@ diffuseColor.rgb = col;`
     state = null;
     cancelAnimationFrame(s.raf);
     s.undo.forEach((fn) => fn());
-    for (const t of s.tiles) {
-      if (t.coarse) t.coarse.dispose();
-      if (t.fine) t.fine.dispose();
-      for (const { mesh } of t.trees) mesh.dispose();
-    }
+    dropTiles(s);
     s.junk.forEach((x) => x.dispose());
     if (s.uniforms && s.uniforms.uInk.value) s.uniforms.uInk.value.dispose();
     if (s.sun) s.sun.dispose();
@@ -1568,8 +2032,9 @@ diffuseColor.rgb = col;`
   }
 
   global.GeoDiorama = {
-    open,
+    open: (world) => open(world),
     close,
+    globe,
     isOpen: () => state !== null,
     setLabels(list) {
       if (!state) return;
