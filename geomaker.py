@@ -8739,8 +8739,8 @@ function filmLand(){if(!filmFrame(W,H,[0,0,W,H],true,true,true))return null;cons
 const filmReady=t=>{const F=tl.film;if(!F.head)return false;const i=GeoMovie.bracket(F.head.times,t)[0];return!!(F.keys[i]&&F.keys[i+1])};
 // The spinning globe: the whole planet's colours, and its heights for the relief.
 // The globe gets a 2-D copy of the colours: given the WebGL canvas itself it kept showing the first frame.
-function filmGlobe(){const F=tl.film;F.high||=Object.assign(document.createElement("canvas"),{width:512,height:256});F.color||=Object.assign(document.createElement("canvas"),{width:1440,height:720});
- if(F.model){if(!filmFrame(1024,512,[0,0,1024,512],true,true))return false;F.high.getContext("2d").drawImage(F.draw.canvas,0,0,512,256);return true}      // the Diorama draws the rest itself
+function filmGlobe(all){const F=tl.film;F.high||=Object.assign(document.createElement("canvas"),{width:512,height:256});F.color||=Object.assign(document.createElement("canvas"),{width:1440,height:720});
+ if(F.model&&!all){if(!filmFrame(1024,512,[0,0,1024,512],true,true))return false;F.high.getContext("2d").drawImage(F.draw.canvas,0,0,512,256);return true}      // the Diorama draws the rest itself
  if(!filmFrame(1440,720,[0,0,1440,720],true,true))return false;F.high.getContext("2d").drawImage(F.draw.canvas,0,0,512,256);
  if(!filmFrame(1440,720,[0,0,1440,720],true))return false;F.color.getContext("2d").drawImage(F.draw.canvas,0,0);return true}
 function filmShow(){const globe=window.GeoViewer3D?.isOpen();if(globe){if(filmGlobe())window.GeoViewer3D.refresh()}else drawOver()}
@@ -9164,7 +9164,7 @@ async function openGlobe(colour,high,opts){dThen=opts.then||null;const fresh=!wi
  if(fresh){c.focus();const p=opts.pins.find(p=>p.picked);if(p)window.GeoViewer3D.flyTo(p.lat,p.lon)}}
 $("#view3d").onclick=async e=>{if(e)dioOn=false;
  // While the movie runs, the globe shows its frames and nothing has to be made.
- if(tl?.movie&&(tl.play||tlHeld())){await loadViewer();if(filmGlobe()){if(!tl.play)tlPaint(tl.film.color.getContext("2d"),1440,720,2);await openGlobe(tl.film.color,tl.film.high,globeOpts(!tl.play))}return}
+ if(tl?.movie&&(tl.play||tlHeld())){await loadViewer();if(filmGlobe(!tl.play)){if(!tl.play)tlPaint(tl.film.color.getContext("2d"),1440,720,2);await openGlobe(tl.film.color,tl.film.high,globeOpts(!tl.play))}return}
  work("Preparing the globe",async()=>{await follow(true);if(stale||!world)await newWorld();await loadViewer();let colour=map,high;
  if(view==="species"){const n=$("#lt").value/5;high=new Image;if(life){high.src="data:image/png;base64,"+life.out.heights[n];await high.decode()}else high=toGlobe(groundPicture(),"#000");await openGlobe(lifePicture(2048,1024),high,globeOpts(true));return}
  if(result){colour=await satPicture({when:"year",clouds:false,ice:0,seed:mSeed});high=new Image;high.src="data:image/png;base64,"+result.height16;await high.decode()}else{drawNow();high=groundPicture()}

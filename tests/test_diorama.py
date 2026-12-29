@@ -159,7 +159,11 @@ def test_what_moves():
           await until(() => GeoDiorama.isOpen(), "the screen"); await shown(); const layers = [...d("[data-set=layer]").options].map(o => o.value), hidden = d("[data-do=play]").hidden;
           d("[data-do=play]").click(); await until(() => gliding?.model, "the moving model"); return {layers, hidden, open: GeoDiorama.isOpen()}""")
         assert got == {"layers": ["", "age"], "hidden": False, "open": False}
-        got = run("""gliding.at = 39.9; await until(() => !gliding, "the end"); await styled(); const at = sphere("[data-value=time]").textContent; GeoViewer3D.close(); driftHide(); return {at, page: $("#dt").value}""")
+        run('gliding.at = 39.9; await until(() => !gliding, "the end");')
+        for _ in range(8):           # slow where the processor has to draw
+            if run('await sleep(5000); return !busy && !sphere("[data-action=model]").hasAttribute("aria-busy")'):
+                break
+        got = run("""await styled(); const at = sphere("[data-value=time]").textContent; GeoViewer3D.close(); driftHide(); return {at, page: $("#dt").value}""")
         assert got == {"at": "200 million years from now", "page": "200"}
 
         # Species: their own time, ground and ranges.
