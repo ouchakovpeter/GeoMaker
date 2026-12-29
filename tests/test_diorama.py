@@ -139,3 +139,58 @@ def test_on_the_globe_and_in_time():
           for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (Math.hypot(x / W - .5, y / H - .5) < .1) land[y * W + x] = 1; terrainChanged();
           const p = dioPlanet(await dioWorld()), n = p.w * p.h, mid = (p.h / 2) * p.w + p.w / 2; return {wide: p.w / p.h, size: p.land.length === n && p.metres.length === n, mid: p.land[mid], pole: p.land[0], top: Math.round(p.lat[0])}""")
         assert got == {"wide": 2, "size": True, "mid": 1, "pole": 0, "top": 90}
+
+
+def test_what_moves():
+    """Play: the plates, the species that live on them and the timeline, each drawn anew all the time, then still again."""
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_globe_page import browser
+    with browser() as (run, _):
+        run("""await generate({seed: 7}); await until(() => !busy && world && result, "the world"); $("#viewDio").click(); await until(() => window.GeoDiorama?.isOpen(), "the screen");
+          window.d = s => document.querySelector("#geodiorama-overlay " + s); window.sphere = s => document.querySelector("#geoviewer3d-overlay " + s);
+          window.shown = () => until(() => d(".gdio-stage canvas") && d(".gdio-note").hidden || d(".gdio-note button") && !d(".gdio-note button").hidden, "the model");
+          window.styled = () => until(() => !busy && sphere("[data-action=model]") && sphere("[data-action=model]").getAttribute("aria-pressed") === "true" && !sphere("[data-action=model]").hasAttribute("aria-busy"), "the globe");
+          await shown();""")
+        if not run('return !!d(".gdio-stage canvas")'):
+            pytest.skip("the model did not open here (no network or WebGL)")
+
+        # The plates glide on the globe, and the page keeps up. Paused, the model of that step stands there.
+        got = run("""GeoDiorama.close(); $("#dRun").click(); await until(() => !busy && !$("#dPane").hidden, "the drift"); $("#dt").value = 190; $("#dt").oninput(); $("#viewDio").click();
+          await until(() => GeoDiorama.isOpen(), "the screen"); await shown(); const layers = [...d("[data-set=layer]").options].map(o => o.value), hidden = d("[data-do=play]").hidden;
+          d("[data-do=play]").click(); await until(() => gliding?.model, "the moving model"); return {layers, hidden, open: GeoDiorama.isOpen()}""")
+        assert got == {"layers": ["", "age"], "hidden": False, "open": False}
+        got = run("""gliding.at = 39.9; await until(() => !gliding, "the end"); await styled(); const at = sphere("[data-value=time]").textContent; GeoViewer3D.close(); driftHide(); return {at, page: $("#dt").value}""")
+        assert got == {"at": "200 million years from now", "page": "200"}
+
+        # Species: their own time, ground and ranges.
+        got = run("""setView("species"); await sleep(1200); await until(() => !busy, "the page"); $("#lAdd").onclick(); const i = land.findIndex((v, i) => v && land[i + 9] && Math.abs(world.lat[i / W | 0]) < 30);
+          specs[0].lat = world.lat[i / W | 0]; specs[0].lon = (i % W + 4) / W * 360 - 180; $("#lRun").onclick(); await until(() => life && !busy, "their history");
+          const day = await lifeWorld(0), later = await lifeWorld(50), inked = c => c.getContext("2d").getImageData(0, 0, c.width, c.height).data.some((v, i) => i % 4 === 3 && v);
+          return {marks: inked(day.marks), moved: day.land.some((v, i) => v !== later.land[i]), at: later.time.value, still: $("#lt").value}""")
+        assert got == {"marks": True, "moved": True, "at": 50, "still": "0"}
+
+
+def test_the_movie_as_a_model():
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_globe_page import browser
+    with browser() as (run, _):
+        run('await generate({seed: 12}); await until(() => !busy && world && result, "the world");')
+        run('$("#tlBtn").click(); await until(() => tl?.m && !busy, "the timeline", 25000);')
+        for _ in range(12):
+            if run('await sleep(3000); return tl.film.keys.filter(Boolean).length >= (tl.film.head?.times.length ?? 1e9)'):
+                break
+        if not run("return !!tl.film.draw && !!tl.film.head"):
+            pytest.skip("the movie cannot be drawn here (no WebGL)")
+        # The ground of a moment: land where the movie's own height picture has land. All melted: slabs on the melt.
+        got = run("""await loadDiorama(); tl.film.settle = 1; tl.movie = true; tl.play = true; dioOn = true;
+          const read = () => { const c = Object.assign(document.createElement("canvas"), {width: 256, height: 128}), g = c.getContext("2d"); g.drawImage(tl.film.draw.canvas, 0, 0, 256, 128); return g.getImageData(0, 0, 256, 128).data; };
+          tl.T = tl.now; filmFrame(1024, 512, [0, 0, 1024, 512], true, true); const dry = read(); filmFrame(1024, 512, [0, 0, 1024, 512], true, false, false, 2); const ground = read();
+          let same = 0, land1 = 0; for (let i = 0; i < dry.length; i += 4) { same += (dry[i] > 1) === (ground[i] > 8); land1 += ground[i] > 8; }
+          const now = {...tl.film.draw.state}; tl.T = 0; filmFrame(1024, 512, [0, 0, 1024, 512], true, false, false, 2); const slabs = read(); let solid = 0; for (let i = 0; i < slabs.length; i += 4) solid += slabs[i] > 8;
+          return {same: same / (256 * 128), land: land1 > 0, now, then: tl.film.draw.state.molten, solid: solid / (256 * 128)}""")
+        assert got["same"] > .97 and got["land"] and got["now"]["wet"] == got["now"]["life"] == 1 and got["now"]["molten"] == 0
+        assert got["then"] == 1 and .02 < got["solid"] < .6
+        # On the globe it is used while the movie plays.
+        got = run("""tl.T = tl.now; if (!window.GeoViewer3D.isOpen()) { filmGlobe(); await openGlobe(tl.film.color, tl.film.high, globeOpts(false)); }
+          await until(() => tl.film.model || document.querySelector("#geoviewer3d-overlay .gv3d-card:not([hidden])"), "the model", 25000); const on = tl.film.model; GeoViewer3D.close(); return {on, off: tl.film.model}""")
+        assert got == {"on": True, "off": False}

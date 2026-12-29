@@ -15,7 +15,8 @@
  *                     {worlds: {alive, bare, dry, melt}, draw()}. The worlds need only the keys that say what they look like.
  *                     draw() returns null or {ground, kinds, marks, picture, crust, state: {wet, life, molten}}: canvases of
  *                     the whole planet. ground: with `crust`, the root of the height (1 = 9,000 m, 0 the sea) and two noises
- *                     fixed to the crust, else the height and how much is land. kinds: the biomes, in the colours of
+ *                     fixed to the crust, else the height and how far inside the land it is (0.5 the shore, 1 and 0 50 cells of
+ *                     1,024 away), so that two of them can be mixed into the coast half way. kinds: the biomes, in the colours of
  *                     palette(). marks: laid over all of it, picture: over the land alone, both or either null
  *   palette()         one pure [r, g, b] per biome, for `kinds`
  *
@@ -44,6 +45,7 @@
  *                        that time, which then takes the place of this one. With play(): a "Play" button, which closes
  *                        this view first
  *   onPick(place)        place = {x, y (0..1), height (metres), liquid (bool), label}. Returns, or resolves to, lines
+ *   onRest(place)        the pointer rests on place = {x, y, layer (id of the map on show or "")}. Returns lines for it
  *   name                 what this view is called on the screen
  *   quality              "high" | "medium" | "low". Without it: starts high and steps down when frames come slowly
  *
@@ -1051,6 +1053,7 @@ vec3 seaColour(vec2 uv, vec2 dx, vec2 dy) {
 .gdio-title { position: absolute; top: 14px; left: 16px; padding: 7px 13px; font-weight: 600; pointer-events: none; }
 .gdio-title span { margin-left: 8px; font-weight: 400; color: #c3d0d1; }
 .gdio-side { position: absolute; top: 14px; right: 16px; display: grid; gap: 8px; }
+.gdio-tip { position: absolute; left: 0; top: 0; max-width: 260px; padding: 6px 10px; border-radius: 9px; white-space: pre-line; font-size: 12px; pointer-events: none; }
 .gdio-low { position: absolute; left: 0; right: 0; bottom: max(14px, env(safe-area-inset-bottom)); display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 0 12px; pointer-events: none; }
 .gdio-low > * { pointer-events: auto; }
 .gdio-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 14px; padding: 9px 14px; max-width: 100%; }
@@ -1126,6 +1129,7 @@ vec3 seaColour(vec2 uv, vec2 dx, vec2 dy) {
   <button type="button" class="gdio-btn" data-do="north" aria-label="Turn north up" title="Turn north up"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l3.4 9H8.6z" fill="#ff7a6b"/><path d="M12 21l-3.4-9h6.8z" fill="#cfd8d8"/></svg></button>
 </div>
 <div class="gdio-card gdio-panel" role="status" aria-live="polite" hidden></div>
+<div class="gdio-tip gdio-panel" hidden></div>
 <div class="gdio-low">
 <div class="gdio-key gdio-panel" role="group" aria-label="Legend"></div>
 <div class="gdio-bar gdio-panel" role="group" aria-label="View settings" hidden>
@@ -1141,6 +1145,7 @@ vec3 seaColour(vec2 uv, vec2 dx, vec2 dy) {
     <button type="button" class="gdio-btn" data-do="labels" aria-pressed="true">Labels</button>
     <button type="button" class="gdio-btn" data-do="trails" aria-pressed="false">Trails</button>
     <button type="button" class="gdio-btn" data-do="reset">Reset view</button>
+    <button type="button" class="gdio-btn" data-do="save" title="Save what you see as a picture (PNG)">Save picture</button>
   </div>
   <div data-time hidden><label><span></span><input type="range" data-set="time" min="0"><output></output></label><button type="button" class="gdio-btn" data-do="play">Play</button></div>
 </div>
@@ -1150,7 +1155,7 @@ vec3 seaColour(vec2 uv, vec2 dx, vec2 dy) {
     document.body.appendChild(root);
     const $ = (q) => root.querySelector(q);
     return {
-      root, stage: $(".gdio-stage"), labels: $(".gdio-labels"), card: $(".gdio-card"), bar: $(".gdio-bar"), key: $(".gdio-key"), find: $, note: $(".gdio-note"), noteText: $(".gdio-note p"),
+      root, stage: $(".gdio-stage"), labels: $(".gdio-labels"), card: $(".gdio-card"), tip: $(".gdio-tip"), bar: $(".gdio-bar"), key: $(".gdio-key"), find: $, note: $(".gdio-note"), noteText: $(".gdio-note p"),
       track: $(".gdio-track"), fill: $(".gdio-track i"), noteClose: $(".gdio-note button"), needle: $("[data-do=north] svg"), btn: (k) => $(`[data-do=${k}]`), set: (k) => $(`[data-set=${k}]`),
     };
   }
@@ -1499,6 +1504,24 @@ vec3 seaColour(vec2 uv, vec2 dx, vec2 dy) {
     showTilt(s);
   }
 
+  // The view as it stands, on the same soft background, as a PNG.
+  function savePicture(s) {
+    const from = s.renderer.domElement, c = document.createElement("canvas"), g = c.getContext("2d"), w = (c.width = from.width), h = (c.height = from.height);
+    const back = g.createRadialGradient(w / 2, h * 0.34, 0, w / 2, h * 0.34, Math.max(w, h));
+    [[0, "#6f9a97"], [0.38, "#3f6a70"], [0.72, "#22414b"], [1, "#162c36"]].forEach(([k, v]) => back.addColorStop(k, v));
+    g.fillStyle = back;
+    g.fillRect(0, 0, w, h);
+    s.renderer.render(s.scene, s.camera);      // its picture can only be copied in the same breath
+    g.drawImage(from, 0, 0);
+    c.toBlob((blob) => {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${(s.world.name || "model").toLowerCase()}.png`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    });
+  }
+
   function bindScreen(s) {
     const { dom } = s, canvas = s.renderer.domElement, down = new Map();
     let press = null, pinch = null;
@@ -1520,9 +1543,29 @@ vec3 seaColour(vec2 uv, vec2 dx, vec2 dy) {
       pinch = down.size === 2 ? two() : null;
       dom.stage.classList.add("gdio-drag");
     });
+    const hush = () => {
+      clearTimeout(s.resting);
+      dom.tip.hidden = true;
+    };
+    s.undo.push(hush);
+    listen(canvas, "pointerleave", hush);
+    listen(canvas, "wheel", hush, { passive: true });
     listen(canvas, "pointermove", (e) => {
       const p = down.get(e.pointerId);
-      if (!p) return;
+      hush();
+      if (!p) {                      // resting on a place reads it, as on the flat map
+        if (e.pointerType !== "mouse" || !s.world.onRest) return;
+        s.resting = setTimeout(() => {
+          const place = state === s && hit(s, e.clientX, e.clientY), lines = place ? s.world.onRest({ ...place, layer: s.layer }) : [];
+          if (!lines.length) return;
+          const box = dom.root.getBoundingClientRect();
+          dom.tip.textContent = lines.slice(0, 4).join("\n");
+          dom.tip.hidden = false;
+          dom.tip.style.left = `${Math.min(e.clientX + 14, box.width - dom.tip.offsetWidth - 8)}px`;
+          dom.tip.style.top = `${Math.min(e.clientY + 14, box.height - dom.tip.offsetHeight - 8)}px`;
+        }, 90);
+        return;
+      }
       const dx = e.clientX - p.x, dy = e.clientY - p.y;
       p.x = e.clientX;
       p.y = e.clientY;
@@ -1588,6 +1631,7 @@ vec3 seaColour(vec2 uv, vec2 dx, vec2 dy) {
     dom.btn("tilted").onclick = () => setTilt(s, TILT);
     dom.btn("above").onclick = () => setTilt(s, 0);
     dom.btn("reset").onclick = goHome;
+    dom.btn("save").onclick = () => savePicture(s);
     dom.btn("labels").onclick = () => {
       s.named = !s.named;
       dom.btn("labels").setAttribute("aria-pressed", String(s.named));
@@ -1907,8 +1951,8 @@ void main() {
   vec4 g = texture2D(uGround, vUv);
   if (uCrust > 0.5) { float on = step(0.01, g.r); gl_FragColor = vec4(on, on * LAYER(g.r * g.r * 9000.0), g.g, g.b); return; }
   float lat = (0.5 - vUv.y) * PI, lon = (vUv.x - 0.5) * 2.0 * PI; vec3 d = vec3(cos(lat) * cos(lon), sin(lat), -cos(lat) * sin(lon));
-  float on = smoothstep(0.4, 0.6, g.g);
-  gl_FragColor = vec4(on, on * LAYER(g.r / max(g.g, 0.02) * 9000.0), 0.35 + 0.3 * vn(d * 5.6), vn(d * 5.1 + 40.0));
+  float on = smoothstep(0.493, 0.507, g.g);
+  gl_FragColor = vec4(on, on * LAYER(max(g.r * 9000.0, 40.0)), 0.35 + 0.3 * vn(d * 5.6), vn(d * 5.1 + 40.0));
 }`;
   // 2: a soft version of it, along the rows or the columns. uReach: cells of 1024 the bell curve is wide
   const PASS_SOFT = `varying vec2 vUv; uniform sampler2D uFrom; uniform vec2 uWay; uniform float uReach;
@@ -2198,7 +2242,17 @@ void main() {
       woods.push(mesh);
       b.group.add(mesh);
     }
-    const size = new T.Vector2();
+    const size = new T.Vector2(), sharp = renderer.getPixelRatio();
+    let slow = 16, last = 0;
+    // a graphics card that can't keep up draws fewer pixels
+    const pace = () => {
+      const now = performance.now(), gap = now - last, ratio = renderer.getPixelRatio();
+      last = now;
+      if (gap < 500) slow += (gap - slow) * 0.05;
+      if (slow < 36 || ratio <= 0.7) return;
+      slow = 16;
+      renderer.setPixelRatio(ratio * 0.8);
+    };
     if (!going()) return b.junk.forEach((x) => x.dispose()), null;
     return {
       group: b.group,
@@ -2207,6 +2261,7 @@ void main() {
       setHeight(relief) { b.height = clamp(relief / NORMAL_RELIEF, 0.08, 3.2); },
       radius: () => 1,
       frame(eye, focus, altitude, seconds) {
+        pace();
         if (due) {
           due = false;
           work();
@@ -2219,7 +2274,7 @@ void main() {
         u.uSize.value = mix(0.8, 0.5, 1 - smooth(0.25, 1.5, altitude));
         for (const mesh of woods) mesh.visible = u.uLife.value > 0.02 && u.uHasOverlay.value < 0.5;
       },
-      dispose() { b.junk.forEach((x) => x.dispose()); },
+      dispose() { if (renderer.getPixelRatio() !== sharp) renderer.setPixelRatio(sharp); b.junk.forEach((x) => x.dispose()); },
     };
   }
 
