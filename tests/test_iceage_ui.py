@@ -112,6 +112,11 @@ def test_on_the_page_the_coast_moves_with_the_year_on_the_map_and_the_globe():
           return [$("#wbWhen").textContent, $("#wbKey").textContent,
                   [...document.querySelectorAll(".wbPane select")].some(s => s.getAttribute("aria-label") === "Where in the ice age cycle the history starts")]""")
         assert "years ago · sea" in got[0] and "lower" in got[0] and "Land bridges now join" in got[1] and got[2], got
+        # the model of the map stands on that year's coasts, under its ice
+        got = run("""const d = await dioWorld(), was = dioBiomes(), dry = [0, 0]; let iced = 0, bare = 0;
+          d.land.forEach((v, i) => { dry[0] += v; dry[1] += land[i]; iced += v && d.biome[i] === 12 && was[i] !== 12; bare += v && d.biome[i] === 255; });
+          return [dry[0] > dry[1], iced > 0, bare, d.time.label, d.time.value]""")
+        assert got == [True, True, 0, "Year", 500]
         try:
             run('$("#view3d").click(); await until(ready, "the globe", 25000);')
         except RuntimeError as exc:

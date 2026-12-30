@@ -632,13 +632,14 @@ else window.GeoWorld = (() => {
     iceCanvas = canvasFor(W, H);
     const k = iceCanvas.getContext("2d");
     k.drawImage(part(now, today, DRY), 0, 0); k.drawImage(part(today, now, DROWNED), 0, 0);
-    drawIce(k, f.ice, today, now);
+    for (const c of icePictures(f.ice, today, now)) k.drawImage(c, 0, 0);
     return iceCanvas;
   }
   // Ice sheets and frozen sea, pixel by pixel from the temperatures: edges follow height, latitude and the coast.
-  function drawIce(k, { limit, cooling }, today, dry) {
+  // Two pictures: the sea's, then the land's. None while the temperatures are not here.
+  function icePictures({ limit, cooling }, today, dry) {
     const b = hist.iceBase;
-    if (!b) return;
+    if (!b) return [];
     const sheet = canvasFor(b.w, b.h), sea = canvasFor(b.w, b.h);
     const one = sheet.getContext("2d").createImageData(b.w, b.h), two = sea.getContext("2d").createImageData(b.w, b.h);
     const on = new Uint32Array(one.data.buffer), fro = new Uint32Array(two.data.buffer);
@@ -655,12 +656,12 @@ else window.GeoWorld = (() => {
         if (frost) fro[i] = (0xeee2d2 | Math.round(frost * 120) << 24) >>> 0;
       }
     }
-    for (const [small, image, mask, how] of [[sea, two, dry, "destination-out"], [sheet, one, today, "destination-in"]]) {
+    return [[sea, two, dry, "destination-out"], [sheet, one, today, "destination-in"]].map(([small, image, mask, how]) => {
       small.getContext("2d").putImageData(image, 0, 0);
       const full = canvasFor(W, H), c = full.getContext("2d");
       c.drawImage(small, 0, 0, W, H); c.globalCompositeOperation = how; c.drawImage(mask, 0, 0);
-      k.drawImage(full, 0, 0);
-    }
+      return full;
+    });
   }
   // The bridges that are dry in the year on show, between the largest lands, named by the user's regions or their size.
   function bridgesNow() {
@@ -2343,7 +2344,32 @@ body.wb :is(button,select,summary,.wbCheck,input[type=color],input[type=checkbox
         window.GeoViewer3D.setOptions({ seaMask, pins: now.pins, borders: now.borders });
       } };
     }
-    return { pins, borders, names, pick, live };
+    // The year on show for the model of the map (static/diorama.js), in this map's own cells. ground: a word that stays the
+    // same as long as land and ice do. land, ice: 0 or 1 a cell, null where they are today's. marks: a picture to lay over it.
+    async function model() {
+      const m = shown() && moment(), f = m && near();
+      if (!f) return null;
+      const marks = canvasFor(W, H), k = marks.getContext("2d"), out = { ground: String(runNo), land: null, ice: null, marks,
+        time: { label: "Year", max: hist.upto, step: 10, value: Math.round(at()), text: yearWords, set: setYear } };
+      if (f.ice) {
+        await shore(0); await shore(f.ice.level);
+        const today = ready(0), dry = ready(f.ice.level);
+        if (today && dry) {
+          const solid = c => { const d = c.getContext("2d").getImageData(0, 0, W, H).data; return Uint8Array.from({ length: W * H }, (_, i) => d[4 * i + 3] > 110 ? 1 : 0); };
+          const [sea, sheet] = icePictures(f.ice, today, dry);
+          out.ground += ` ${f.ice.level} ${f.ice.limit} ${f.ice.cooling}`;
+          out.land = solid(dry);
+          if (sheet) { out.ice = solid(sheet); k.drawImage(sea, 0, 0); }
+        }
+      }
+      if (f.sky) k.drawImage(sky(f), 0, 0);
+      k.globalAlpha = bordered() ? .25 : 1;
+      for (const layer of peopleLayers(m)) k.drawImage(layer.full, 0, 0);
+      k.globalAlpha = 1;
+      if (f.lands && bordered()) k.drawImage(landsPicture(f), 0, 0);
+      return out;
+    }
+    return { pins, borders, names, pick, live, model };
   }
   return { toggle, globe };
 })();

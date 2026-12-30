@@ -9,6 +9,7 @@
  *   flyTo(lat, lon, altitude)   degrees; altitude in planet radii, optional
  *   refresh()         the canvases given to open() were drawn on again
  *   close(), isOpen()
+ *   loadThree()       Three.js, loaded once for every 3D view of the page (diorama.js uses it too)
  *
  * Options
  *   onPlay        function: shows the "Play / pause history" button
@@ -19,9 +20,10 @@
  *   air           planet.py's atmosphere name ("thick co2" tints the sky)
  *   tilt          axial tilt in degrees: shows the season slider
  *   heightMetres  metres that white stands for in the height picture. Default 9000
- *   layers        [{id, label, image, key}]  image: picture, canvas or URL drawn over the ground (its alpha counts),
+ *   layers        [{id, label, image, key, sea}]  image: picture, canvas or URL drawn over the ground (its alpha counts),
  *                 or a function returning one (or a promise of one), called when first shown.
  *                 key (optional): a function returning the elements of the layer's legend
+ *                 sea: false keeps the picture off the sea of the `model`
  *   pins          [{lat, lon, label, ...}]   latitude and longitude in degrees. Names that would overlap are left out,
  *                 the most important first: picked and yours, then pins without `people`, then by `people`. Optional:
  *                 r (dot radius in px from far away, it grows a little up close), color
@@ -33,6 +35,11 @@
  *   rings         {inner, outer, depth}: edges in planet radii (drawn true to size) and optical depth. null: none
  *   moons         [{name, radius, distance, tilt}]: planet radii and degrees. Sizes are true (the smallest are drawn
  *                 larger); distances are drawn much nearer than true, and the globe says so
+ *   time          {max, value, text(v), set(v)}: a slider for the time. Optional: label, step (else "Year" and 10)
+ *   model         {label, on, make(THREE, renderer, look, going)}: another way to draw the ground, with a button of its own.
+ *                 make resolves to {group, rise(), frame(camera, focus, altitude, seconds), setHeight(relief),
+ *                 radius(lat, lon), dispose()}, or null when going() turned false (see globe() in diorama.js). `look`
+ *                 holds the uniforms of the globe: sun, air, layer and borders. on: shown from the start
  */
 (function (global) {
   "use strict";
@@ -736,6 +743,11 @@
   outline-offset: 2px;
 }
 
+.gv3d-btn[aria-busy="true"] {
+  opacity: 0.6;
+  cursor: progress;
+}
+
 .gv3d-control[hidden],
 .gv3d-btn[hidden],
 .gv3d-menu[hidden] {
@@ -1182,6 +1194,7 @@
         uLines: { value: null },
         uHasHeight: { value: 0 },
         uHasOverlay: { value: 0 },
+        uOnSea: { value: 1 }, // for the model alone
         uHasLines: { value: 0 },
         uDisplace: { value: 0 },
         uBias: { value: 0 },
@@ -1279,7 +1292,7 @@
         "&deg;</span>",
       "  </label>",
       '  <label class="gv3d-control" data-time hidden>',
-      '    <span class="gv3d-control-label">Year</span>',
+      '    <span class="gv3d-control-label" data-name="time">Year</span>',
       '    <input type="range" class="gv3d-slider" data-control="time" min="0" step="10">',
       '    <span class="gv3d-control-value" data-value="time"></span>',
       "  </label>",
@@ -1296,6 +1309,7 @@
       '    <div class="gv3d-layers" role="group" aria-label="Layers"></div>',
       "  </details>",
       '  <button type="button" class="gv3d-btn" data-action="play" hidden>Play / pause history</button>',
+      '  <button type="button" class="gv3d-btn" data-action="model" aria-pressed="false" hidden></button>',
       '  <button type="button" class="gv3d-btn" data-action="spin" aria-pressed="false">Auto-spin</button>',
       '  <button type="button" class="gv3d-btn" data-action="grid" aria-pressed="false">Lat/Lon grid</button>',
       '  <button type="button" class="gv3d-btn" data-action="north">Reset north</button>',
@@ -1328,12 +1342,14 @@
       seasonSlider: overlay.querySelector('[data-control="season"]'),
       time: overlay.querySelector("[data-time]"),
       timeSlider: overlay.querySelector('[data-control="time"]'),
+      timeName: overlay.querySelector('[data-name="time"]'),
       timeVal: overlay.querySelector('[data-value="time"]'),
       seasonVal: overlay.querySelector('[data-value="season"]'),
       reliefSlider: overlay.querySelector('[data-control="relief"]'),
       reliefVal: overlay.querySelector('[data-value="relief"]'),
       sunSlider: overlay.querySelector('[data-control="sun"]'),
       sunVal: overlay.querySelector('[data-value="sun"]'),
+      modelBtn: overlay.querySelector('[data-action="model"]'),
       spinBtn: overlay.querySelector('[data-action="spin"]'),
       gridBtn: overlay.querySelector('[data-action="grid"]'),
       northBtns: overlay.querySelectorAll('[data-action="north"]'),
@@ -1401,6 +1417,7 @@
     u.uRelief.value = m.active;
     u.uDisplace.value = m.displace;
     u.uBias.value = m.bias;
+    if (s.model) s.model.setHeight(s.relief);
     if (s.atmo) {
       // the air stays at the ground: an exaggerated peak may stick out of it
       const scale = clamp(m.peakRadius - 0.01, 1.0, 1.02);
@@ -1576,6 +1593,7 @@
   }
 
   function surfaceRadius(s, lat, lon) {
+    if (s.model) return s.model.radius(lat, lon);
     const m = getReliefMetrics(s.relief, s.hasHeight);
     return 1 + m.bias + m.displace * (m.displace ? heightAt(s, lat, lon) || 0 : 0);
   }
@@ -1611,7 +1629,7 @@
     const origin = s._raycaster.ray.origin;
     const dir = s._raycaster.ray.direction;
     const b = origin.dot(dir);
-    let radius = 1 + getReliefMetrics(s.relief, s.hasHeight).bias;
+    let radius = s.model ? 1 : 1 + getReliefMetrics(s.relief, s.hasHeight).bias;
     let out = null;
     for (let pass = 0; pass < 2; pass++) {
       const disc = b * b - origin.dot(origin) + radius * radius;
@@ -1849,6 +1867,7 @@
         if (state !== s || s.layer !== id || s.layerCache !== cache || !tex) return;
         u.uOverlay.value = tex;
         u.uHasOverlay.value = 1;
+        u.uOnSea.value = layer.sea === false ? 0 : 1;
         s.dom.key.replaceChildren(...((layer.key && layer.key()) || []));
       },
       function (err) {
@@ -1870,6 +1889,68 @@
       );
     });
     s.layerCache = new Map();
+  }
+
+  function dropModel(s) {
+    if (!s.model) return;
+    s.scene.remove(s.model.group);
+    s.model.dispose();
+    s.model = null;
+    s.globeMesh.visible = true;
+    s.camera.near = 0.002;
+    s.camera.updateProjectionMatrix();
+    updateRelief(s);
+  }
+
+  // The other way to draw the ground. The one on show stays until the new one is ready.
+  function showModel(s, on) {
+    const model = s.opts.model;
+    const btn = s.dom.modelBtn;
+    const token = (s.modelToken = {});
+    btn.hidden = !model;
+    btn.removeAttribute("aria-busy");
+    if (!model || !on) dropModel(s);
+    if (!model) return; // s.modelOn is kept, so it comes back after the movie
+    s.modelOn = on;
+    btn.textContent = model.label;
+    btn.setAttribute("aria-pressed", String(on));
+    // the first entry of the layer menu is the ground itself, whichever way it is drawn
+    const ground = s.dom.layers.firstElementChild;
+    if (ground) ground.textContent = on ? model.label : s.opts.base || "Satellite";
+    if (ground && ground.getAttribute("aria-pressed") === "true") s.dom.menuName.textContent = ground.textContent;
+    if (!on) return;
+    const going = function () {
+      return state === s && s.modelToken === token;
+    };
+    btn.setAttribute("aria-busy", "true");
+    Promise.resolve()
+      .then(function () {
+        return model.make(s.THREE, s.renderer, s.globeMat.uniforms, going);
+      })
+      .then(
+        function (made) {
+          if (!going()) {
+            if (made) made.dispose();
+            return;
+          }
+          btn.removeAttribute("aria-busy");
+          if (!made) return;
+          const first = !s.model;
+          dropModel(s);
+          s.model = made;
+          s.scene.add(made.group);
+          s.globeMesh.visible = false;
+          if (first) made.rise();
+          updateRelief(s);
+        },
+        function (err) {
+          if (!going()) return;
+          s.modelOn = false;
+          btn.removeAttribute("aria-busy");
+          btn.setAttribute("aria-pressed", "false");
+          fillCard(s, model.label, ["Could not draw this view: " + (err && err.message)]);
+        }
+      );
   }
 
   // Puts the options onto the open globe. `changed` names the keys that are new.
@@ -1912,6 +1993,8 @@
     const time = opts.time;
     s.dom.time.hidden = !time;
     if (time) {
+      s.dom.timeName.textContent = time.label || "Year";
+      s.dom.timeSlider.step = time.step || 10;
       s.dom.timeSlider.max = time.max;
       s.dom.timeSlider.value = time.value;
       s.dom.timeVal.textContent = time.text(+time.value);
@@ -1950,6 +2033,7 @@
       showLayer(s, s.layer);
     }
     if (changed.has("moons") || changed.has("rings")) buildSky(s);
+    if (changed.has("model")) showModel(s, s.modelOn === null ? Boolean(opts.model && opts.model.on) : s.modelOn);
     if (changed.has("borders")) buildBorders(s);
     if (changed.has("pins")) buildPins(s);
     updateRelief(s);
@@ -2001,7 +2085,12 @@
 
     // Prevent camera from clipping inside displaced terrain
     const m = getReliefMetrics(s.relief, s.hasHeight);
-    const minSurfaceR = m.peakRadius + 0.02;
+    const to = s.model && camPos.length() < 1.6 && camPos.clone().normalize();
+    const minSurfaceR = !s.model
+      ? m.peakRadius + 0.02
+      : !to
+        ? 1
+        : s.model.radius((Math.asin(clamp(to.y, -1, 1)) * 180) / Math.PI, (Math.atan2(-to.z, to.x) * 180) / Math.PI) + 0.02;
     if (camPos.length() < minSurfaceR) {
       camPos.normalize().multiplyScalar(minSurfaceR);
     }
@@ -2357,6 +2446,12 @@
       s.heading += (s.targetHeading - s.heading) * damp;
 
       updateCamera(s);
+      if (s.model) {
+        // steps far away are as thin as the shore: the nearer the near plane is to the ground, the better depths are told apart
+        s.camera.near = Math.max(0.002, (s.camera.position.length() - 1.2) * 0.5);
+        s.camera.updateProjectionMatrix();
+        s.model.frame(s.camera, s._vFocus, s.altitude, dt);
+      }
       placePins(s);
       s.renderer.render(s.scene, s.camera);
     }
@@ -2530,6 +2625,10 @@
       dom.seasonSlider.removeEventListener("input", onSeasonInput);
     });
 
+    dom.modelBtn.onclick = function () {
+      if (s.globeMat) showModel(s, !s.modelOn);
+    };
+
     function onSpinClick() {
       s.autoSpin = !s.autoSpin;
       dom.spinBtn.setAttribute("aria-pressed", String(s.autoSpin));
@@ -2600,6 +2699,8 @@
 
     dropLayers(s);
     if (s.scene) dropSky(s);
+    if (s.model) s.model.dispose();
+    s.model = null;
     ["colorTex", "heightTex", "seaTex", "linesTex"].forEach(function (key) {
       if (s[key]) {
         s[key].dispose();
@@ -2672,6 +2773,9 @@
         changed: new Set(["seaMask", "layers", "borders", "pins"]),
         sky: [],
         skySeen: false,
+        model: null, // the other way to draw the ground, while it is on show
+        modelOn: null, // whether it was asked for; null: not said yet
+        modelToken: null,
         season: 0,
         seaTex: null,
         linesTex: null,
@@ -2712,7 +2816,7 @@
     const s = state;
     if (third && typeof third === "object") {
       s.opts = Object.assign({}, third);
-      ["seaMask", "layers", "borders", "pins", "moons", "rings"].forEach(function (k) {
+      ["seaMask", "layers", "borders", "pins", "moons", "rings", "model"].forEach(function (k) {
         s.changed.add(k);
       });
     } else {
@@ -2767,6 +2871,7 @@
   global.GeoViewer3D = {
     open: open,
     close: close,
+    loadThree: loadThree,
     setOptions: function (more) {
       if (!state || !more) return;
       Object.assign(state.opts, more);
@@ -2788,6 +2893,7 @@
     refresh: function () {
       if (!state) return;
       state.pixels.clear();
+      if (state.model && state.model.refresh) state.model.refresh();
       [state.colorTex, state.heightTex].forEach(function (tex) {
         if (!tex) return;
         tex.generateMipmaps = false;
